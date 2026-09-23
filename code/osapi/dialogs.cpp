@@ -443,7 +443,7 @@ namespace os
 		{
 			Global_warning_count++;
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(SCP_RELEASE_LOGGING)
 			SCP_string msg;
 			va_list args;
 
@@ -451,7 +451,12 @@ namespace os
 			vsprintf(msg, format, args);
 			va_end(args);
 
+#ifndef NDEBUG
 			WarningImpl(filename, line, msg);
+#else
+			filename = util::get_file_part(filename);
+			mprintf(("WARNING: \"%s\" at %s:%d\n", msg.c_str(), filename, line));
+#endif
 #endif
 		}
 

@@ -223,6 +223,7 @@ struct insignia_draw_data
 struct queued_buffer_draw
 {
 	size_t transform_buffer_offset = 0;
+	size_t skin_matrix_base = 0;
 	size_t uniform_buffer_offset = 0;
 
 	model_material render_material;
@@ -299,6 +300,12 @@ public:
 };
 
 void model_render_only_glowpoint_lights(const model_render_params* interp, int model_num, int model_instance_num, const matrix* orient, const vec3d* pos);
+
+void model_init_skin_bind_transforms(polymodel* pm);
+SCP_vector<matrix4> model_build_skin_matrices(const polymodel* pm,
+	const polymodel_instance* pmi,
+	const matrix4& root_transform,
+	const vec3d& scale);
 float model_render_get_point_activation(const glow_point_bank* bank, const glow_point_bank_override* gpo);
 void model_render_glowpoint_add_light(int point_num, const vec3d* pos, const matrix* orient, const glow_point_bank* bank, const glow_point_bank_override* gpo, const polymodel* pm, const polymodel_instance* pmi, const ship* shipp);
 void model_render_immediate(const model_render_params* render_info, int model_num, const matrix* orient, const vec3d* pos, int render = MODEL_RENDER_ALL, bool sort = true);

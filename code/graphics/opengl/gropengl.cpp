@@ -1628,6 +1628,8 @@ bool gr_opengl_is_capable(gr_capability capability)
 	case gr_capability::CAPABILITY_RAYTRACED_SHADOWS:
 		// Raytraced shadows are only implemented for the Vulkan backend.
 		return false;
+	case gr_capability::CAPABILITY_GPU_SKINNING:
+		return GL_skinning_supported;
 	}
 
 
@@ -1645,6 +1647,9 @@ bool gr_opengl_get_property(gr_property prop, void* dest)
 		return true;
 	case gr_property::MAX_ANISOTROPY:
 		*((float*)dest) = GL_state.Constants.GetMaxAnisotropy();
+		return true;
+	case gr_property::MAX_TEXTURE_BUFFER_TEXELS:
+		*((int*)dest) = GL_max_texture_buffer_size;
 		return true;
 	default:
 		return false;

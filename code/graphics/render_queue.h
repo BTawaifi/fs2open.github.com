@@ -11,6 +11,7 @@ class model_batch_buffer
 	SCP_vector<matrix4> Submodel_matrices;
 
 	size_t Current_offset = 0;
+	size_t Skin_matrix_base = 0;
 
 public:
 	void reset();
@@ -18,6 +19,8 @@ public:
 	size_t get_buffer_offset() const;
 	void set_num_models(int n_models);
 	void set_model_transform(const matrix4 &transform, int model_id);
+	void add_skin_matrices(const SCP_vector<matrix4>& matrices);
+	size_t get_skin_matrix_base() const;
 
 	void submit_buffer_data();
 
@@ -90,6 +93,16 @@ public:
 	void start_model_batch(int n_models)
 	{
 		_batchBuffer.set_num_models(n_models);
+	}
+
+	void add_skin_matrices(const SCP_vector<matrix4>& matrices)
+	{
+		_batchBuffer.add_skin_matrices(matrices);
+	}
+
+	size_t get_skin_matrix_base() const
+	{
+		return _batchBuffer.get_skin_matrix_base();
 	}
 
 	void add_submodel_to_batch(int model_num)

@@ -17,7 +17,13 @@ enum VertexAttributeLocation : uint32_t {
 	VATTRIB_UVEC         = 7,   // vec3
 	VATTRIB_MODEL_MATRIX = 8,   // Occupies locations 8-11
 
-	NUM_VERTEX_ATTRIBS   = 9,
+	// OpenGL-only (GPU skinning is not implemented for the Vulkan backend; see
+	// CAPABILITY_GPU_SKINNING), but shares this location space so opengl_vert_attrib::attrib_id
+	// can stay a plain alias of VertexAttributeLocation.
+	VATTRIB_BONE_INDICES = 12,
+	VATTRIB_BONE_WEIGHTS = 13,
+
+	NUM_VERTEX_ATTRIBS   = 14,
 };
 
 // Shared shader type info — matches the original opengl_shader_type_t layout.

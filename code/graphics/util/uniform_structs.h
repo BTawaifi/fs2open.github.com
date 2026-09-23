@@ -123,7 +123,7 @@ struct model_uniform_data {
 	int sMiscmapIndex;
 	float alphaMult;
 	int flags;
-	float pad;
+	int skin_matrix_base;
 };
 
 const size_t model_uniform_data_size = sizeof(model_uniform_data);
@@ -136,7 +136,8 @@ struct shadow_uniform_data {
 	vec4 clip_equation;
 	int use_clip_plane;
 	int buffer_matrix_offset;
-	float pad[2];
+	int skin_matrix_base;
+	float pad;
 };
 
 const size_t shadow_uniform_data_size = sizeof(shadow_uniform_data);

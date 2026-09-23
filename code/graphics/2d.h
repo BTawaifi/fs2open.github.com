@@ -301,6 +301,8 @@ struct vertex_format_data
 		RADIUS,
 		UVEC,
 		MATRIX4,
+		BONE_INDICES,
+		BONE_WEIGHTS,
 	};
 
 	vertex_format format_type;
@@ -370,7 +372,8 @@ enum class gr_capability {
 	CAPABILITY_INSTANCED_RENDERING,
 	CAPABILITY_FAST_SHADOWS,
 	CAPABILITY_QUERIES_REUSABLE,
-	CAPABILITY_RAYTRACED_SHADOWS
+	CAPABILITY_RAYTRACED_SHADOWS,
+	CAPABILITY_GPU_SKINNING
 };
 
 struct gr_capability_def {
@@ -385,7 +388,8 @@ enum class gr_property
 {
 	UNIFORM_BUFFER_OFFSET_ALIGNMENT,
 	UNIFORM_BUFFER_MAX_SIZE,
-	MAX_ANISOTROPY
+	MAX_ANISOTROPY,
+	MAX_TEXTURE_BUFFER_TEXELS
 };
 
 struct gr_buffer_handle_tag {
@@ -460,11 +464,11 @@ class poly_list {
 		bool operator()(const uint a, const uint b);
 	};
 public:
-	poly_list(): n_verts(0), vert(NULL), norm(NULL), tsb(NULL), submodels(NULL), sorted_indices(NULL), currently_allocated(0) {}
+	poly_list(): n_verts(0), vert(NULL), norm(NULL), tsb(NULL), submodels(NULL), source_vertices(NULL), sorted_indices(NULL), currently_allocated(0) {}
 	~poly_list();
 	poly_list& operator=(const poly_list&);
 
-	void allocate(int size);
+	void allocate(int size, bool allocate_source_vertices = false);
 	void make_index_buffer(SCP_vector<int> &vertex_list);
 	void calculate_tangent();
 	int n_verts;
@@ -472,6 +476,7 @@ public:
 	vec3d *norm;
 	tsb_t *tsb;
 	int *submodels;
+	uint *source_vertices;
 
 	uint *sorted_indices;
 
@@ -1518,6 +1523,7 @@ void gr_pline_special(SCP_vector<vec3d> *pts, int thickness,int resize_mode=GR_R
 #define VB_FLAG_LARGE_INDEX	(1<<10)
 #define VB_FLAG_MODEL_ID	(1<<11)
 #define VB_FLAG_TRANS		(1<<12)
+#define VB_FLAG_SKINNED		(1<<13)
 
 /**
 * @brief Prints the current time

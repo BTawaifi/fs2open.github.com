@@ -39,6 +39,10 @@ struct opengl_vert_attrib {
 	static constexpr attrib_id RADIUS       = VATTRIB_RADIUS;
 	static constexpr attrib_id UVEC         = VATTRIB_UVEC;
 	static constexpr attrib_id MODEL_MATRIX = VATTRIB_MODEL_MATRIX;
+	// GPU skinning is OpenGL-only (see CAPABILITY_GPU_SKINNING); these locations are never
+	// bound by the Vulkan backend.
+	static constexpr attrib_id BONE_INDICES = VATTRIB_BONE_INDICES;
+	static constexpr attrib_id BONE_WEIGHTS = VATTRIB_BONE_WEIGHTS;
 	static constexpr attrib_id NUM_ATTRIBS  = NUM_VERTEX_ATTRIBS;
 
 	attrib_id attribute_id;

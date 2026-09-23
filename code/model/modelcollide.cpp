@@ -13,6 +13,7 @@
 #define MODEL_LIB
 
 #include "cmdline/cmdline.h"
+#include "globalincs/systemvars.h"
 #include "graphics/tmapper.h"
 #include "math/fvi.h"
 #include "math/vecmat.h"
@@ -1080,6 +1081,37 @@ NoHit:
 
 }
 
+float model_instance_collision_radius(const polymodel* pm, const polymodel_instance* pmi)
+{
+	float radius = pm->rad;
+	if (pmi == nullptr || !(pm->flags & PM_FLAG_SKINNED)) {
+		return radius;
+	}
+
+	// model_collide() calls this on every broad-phase check against a skinned model (per shot,
+	// per beam segment, per ship pair, per turret line-of-fire...), so cache per instance per frame
+	// rather than re-walking every submodel's parent chain on each call.
+	if (pmi->collision_radius_frame == Framecount) {
+		return pmi->collision_radius;
+	}
+
+	for (int i = 0; i < pm->n_models; ++i) {
+		const auto& submodel = pm->submodel[i];
+		if (pmi->submodel[i].blown_off || submodel.flags[Model::Submodel_flags::No_collisions]
+			|| !submodel.flags[Model::Submodel_flags::Collide_invisible]) {
+			continue;
+		}
+
+		vec3d center;
+		model_instance_local_to_global_point(&center, &vmd_zero_vector, pm, pmi, i);
+		radius = std::max(radius, vm_vec_mag(&center) + submodel.rad);
+	}
+
+	pmi->collision_radius = radius;
+	pmi->collision_radius_frame = Framecount;
+	return radius;
+}
+
 MONITOR(NumFVI)
 
 // See model.h for usage.   I don't want to put the
@@ -1132,7 +1164,7 @@ int model_collide(mc_info *mc_info_obj)
 		model_radius = Mc_pm->submodel[first_submodel].rad;
 	} else {
 		first_submodel = Mc_pm->detail[0];
-		model_radius = Mc_pm->rad;
+		model_radius = model_instance_collision_radius(Mc_pm, Mc_pmi);
 	}
 
 	if ( Mc->flags & MC_CHECK_SPHERELINE ) {

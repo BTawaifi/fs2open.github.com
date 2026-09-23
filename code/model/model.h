@@ -208,7 +208,10 @@ struct polymodel_instance
 
 	std::shared_ptr<model_texture_replace> texture_replace = nullptr;
 
-	int objnum;								// id of the object using this pmi, or -1 if no object (e.g. skybox) 
+	int objnum;								// id of the object using this pmi, or -1 if no object (e.g. skybox)
+
+	mutable int collision_radius_frame = -1;	// Framecount this instance's collision_radius was last computed on
+	mutable float collision_radius = 0.0f;
 };
 
 #define MAX_MODEL_SUBSYSTEMS		200				// used in ships.cpp (only place?) for local stack variable DTP; bumped to 200
@@ -429,6 +432,18 @@ struct bsp_collision_tree {
 	bool used;
 };
 
+// one SKIN chunk record: up to 4 bone submodel indices + blend weights
+// for a single DEFPOINTS source vertex
+struct model_skin_vertex {
+	uint bone_indices[4] = {};
+	float weights[4] = {};
+};
+
+struct model_skin_section {
+	int mesh_submodel = -1;
+	SCP_vector<model_skin_vertex> vertices;
+};
+
 class bsp_info
 {
 public:
@@ -505,6 +520,10 @@ public:
 	// buffers used by HT&L
 	vertex_buffer buffer;
 	vertex_buffer trans_buffer;
+
+	// per-DEFPOINTS-source-vertex bone weights from the SKIN chunk; null for rigid submodels
+	std::shared_ptr<model_skin_vertex[]> skin_vertices;
+	uint skin_vertex_count = 0;
 
 	std::shared_ptr<vertex[]> outline_buffer;
 	uint n_verts_outline;
@@ -782,6 +801,7 @@ typedef struct insignia {
 #define PM_FLAG_TRANS_BUFFER			(1<<2)					// render transparency buffer
 #define PM_FLAG_BATCHED					(1<<3)					// this model can be batch rendered
 #define PM_FLAG_HAS_INTRINSIC_MOTION	(1<<4)					// whether this model has an intrinsic rotation or translation submodel somewhere
+#define PM_FLAG_SKINNED					(1<<5)					// model has valid SKIN chunk data (GPU skinning)
 
 // Goober5000
 class texture_info
@@ -953,8 +973,13 @@ public:
 	std::shared_ptr<glow_point_bank[]> glow_point_banks;			// array of glow objects -Bobboau
 
 	indexed_vertex_source vert_source;
-	
+
 	vertex_buffer detail_buffers[MAX_MODEL_DETAIL_LEVELS];
+
+	// GPU skinning bind pose (identity-rotation submodel offsets composed to model space);
+	// empty for rigid models. Indexed by submodel number.
+	SCP_vector<matrix4> skin_bind_transforms;
+	SCP_vector<matrix4> skin_inverse_bind_transforms;
 };
 
 struct model_read_deferred_tasks {
@@ -1521,7 +1546,7 @@ void model_draw_dock_points_htl(int model_num);
 
 bool model_interp_config_buffer(indexed_vertex_source *vert_src, vertex_buffer *vb, bool update_ibuffer_only);
 bool model_interp_pack_buffer(indexed_vertex_source *vert_src, vertex_buffer *vb);
-void model_interp_submit_buffers(indexed_vertex_source *vert_src, size_t vertex_stride);
+void model_interp_submit_buffers(indexed_vertex_source *vert_src, size_t vertex_stride, bool use_vertex_byte_offset);
 void model_allocate_interp_data(uint n_verts = 0, uint n_norms = 0);
 
 void glowpoint_init();

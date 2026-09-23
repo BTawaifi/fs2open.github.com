@@ -48,6 +48,7 @@
 #include "def_files/data/effects/model_shader_flags.h"
 
 #include <algorithm>
+#include <climits>
 #include <stack>
 #include <map>
 
@@ -110,8 +111,9 @@ static bool ss_warning_shown_mismatch = false;	// ditto but for a different warn
 // 21.17 adds support for engine thruster banks linked to specific engine subsystems
 // FreeSpace 2 shipped at POF version 21.17
 // Descent: FreeSpace shipped at POF version 20.14
+// 23.02 adds the SKIN chunk (per-vertex bone weights for GPU skinning)
 // See also https://wiki.hard-light.net/index.php/POF_data_structure
-#define PM_LATEST_VERTLIM_VERSION	2301
+#define PM_LATEST_VERTLIM_VERSION	2302
 #define PM_FIRST_VERTLIM_VERSION	2300
 
 #define PM_LATEST_ALIGNED_VERSION	2201
@@ -1179,7 +1181,7 @@ void create_vertex_buffer(polymodel *pm, const model_read_deferred_tasks& deferr
 	pm->flags |= PM_FLAG_BATCHED;
 
 	// ... and then finalize buffer
-	model_interp_submit_buffers(&pm->vert_source, stride);
+	model_interp_submit_buffers(&pm->vert_source, stride, (pm->flags & PM_FLAG_SKINNED) != 0);
 
 	model_interp_process_shield_mesh(pm);
 }
@@ -1526,6 +1528,121 @@ void resolve_submodel_index(const polymodel *pm, const char *requester, const ch
 	submodel_index = -1;
 }
 
+// Reads a SKIN chunk (see docs/fso-skinning-spec.md): u32 version, u32 section count,
+// then per section i32 mesh submodel + u32 vert count + 32-byte weight records.
+// Bounded by the chunk length; returns false on any structural inconsistency.
+bool model_parse_skin_chunk(CFILE* fp, int payload_length, SCP_vector<model_skin_section>& sections)
+{
+	const int start = cftell(fp);
+	if (payload_length < 8 || start < 0 || payload_length > INT_MAX - start) {
+		return false;
+	}
+
+	const int end = start + payload_length;
+	const uint skin_version = static_cast<uint>(cfread_int(fp));
+	const uint section_count = static_cast<uint>(cfread_int(fp));
+
+	if (skin_version != 1) {
+		return false;
+	}
+
+	for (uint s = 0; s < section_count; ++s) {
+		const int section_start = cftell(fp);
+		if (section_start < 0 || section_start > end || end - section_start < 8) {
+			return false;
+		}
+
+		model_skin_section section;
+		section.mesh_submodel = cfread_int(fp);
+		const uint vertex_count = static_cast<uint>(cfread_int(fp));
+
+		const int vertex_start = cftell(fp);
+		if (vertex_start < 0 || vertex_start > end || vertex_count > static_cast<uint>((end - vertex_start) / 32)) {
+			return false;
+		}
+
+		section.vertices.resize(vertex_count);
+		for (auto& vert : section.vertices) {
+			for (auto& bone : vert.bone_indices) {
+				bone = static_cast<uint>(cfread_int(fp));
+			}
+			for (auto& weight : vert.weights) {
+				weight = cfread_float(fp);
+			}
+		}
+		if (cftell(fp) != vertex_start + static_cast<int>(vertex_count) * 32) {
+			return false;
+		}
+
+		sections.push_back(std::move(section));
+	}
+
+	return true;
+}
+
+// Validates parsed SKIN sections against the finished submodel table and attaches them.
+// Any invalid section drops ALL skin data (model still loads and renders rigid).
+bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& sections)
+{
+	if (sections.empty()) {
+		return true;
+	}
+
+	SCP_vector<bool> seen(pm->n_models, false);
+
+	for (auto& section : sections) {
+		if (section.mesh_submodel < 0 || section.mesh_submodel >= pm->n_models || seen[section.mesh_submodel]) {
+			Warning(LOCATION, "Dropping invalid SKIN data from model %s: bad or duplicate section for submodel %d.",
+				pm->filename, section.mesh_submodel);
+			return false;
+		}
+		seen[section.mesh_submodel] = true;
+
+		const auto& sm = pm->submodel[section.mesh_submodel];
+		int bsp_opcode = 0;
+		uint bsp_vertex_count = 0;
+		if (sm.bsp_data && sm.bsp_data_size >= 12) {
+			memcpy(&bsp_opcode, sm.bsp_data.get(), sizeof(bsp_opcode));
+			memcpy(&bsp_vertex_count, sm.bsp_data.get() + 8, sizeof(bsp_vertex_count));
+		}
+		if (bsp_opcode != OP_DEFPOINTS || section.vertices.size() != bsp_vertex_count) {
+			Warning(LOCATION, "Dropping invalid SKIN data from model %s: vertex count mismatch for submodel %d.",
+				pm->filename, section.mesh_submodel);
+			return false;
+		}
+
+		for (auto& vert : section.vertices) {
+			float total = 0.0f;
+			for (int j = 0; j < 4; ++j) {
+				if (vert.bone_indices[j] >= static_cast<uint>(pm->n_models) || !std::isfinite(vert.weights[j]) || vert.weights[j] < 0.0f) {
+					Warning(LOCATION, "Dropping invalid SKIN data from model %s: bad bone index or weight in submodel %d.",
+						pm->filename, section.mesh_submodel);
+					return false;
+				}
+				total += vert.weights[j];
+			}
+			if (!std::isfinite(total) || total <= 0.0f) {
+				Warning(LOCATION, "Dropping invalid SKIN data from model %s: zero or invalid weight total in submodel %d.",
+					pm->filename, section.mesh_submodel);
+				return false;
+			}
+			for (auto& weight : vert.weights) {
+				weight /= total;
+			}
+		}
+	}
+
+	for (auto& section : sections) {
+		auto& sm = pm->submodel[section.mesh_submodel];
+		sm.skin_vertex_count = static_cast<uint>(section.vertices.size());
+		sm.skin_vertices = std::shared_ptr<model_skin_vertex[]>(new model_skin_vertex[section.vertices.size()]);
+		std::copy(section.vertices.begin(), section.vertices.end(), sm.skin_vertices.get());
+	}
+
+	pm->flags |= PM_FLAG_SKINNED;
+	return true;
+}
+
 modelread_status read_model_file_no_subsys(polymodel * pm, const char* filename, ErrorType error_type, model_read_deferred_tasks& subsystemParseList)
 {
 	CFILE *fp;
@@ -1615,6 +1732,9 @@ modelread_status read_model_file_no_subsys(polymodel * pm, const char* filename,
 	// keep track of any submodels we might notice
 	SCP_vector<SCP_string> look_at_submodel_names;
 	SCP_vector<SCP_string> dock_parent_submodel_names;
+
+	// SKIN sections are validated and attached after the chunk loop (chunk order is not guaranteed)
+	SCP_vector<model_skin_section> skin_sections;
 
 	while (!cfeof(fp)) {
 
@@ -2823,6 +2943,13 @@ modelread_status read_model_file_no_subsys(polymodel * pm, const char* filename,
 				pm->flags |= PM_FLAG_AUTOCEN;
 				break;
 
+			case ID_SKIN:
+				if (!model_parse_skin_chunk(fp, len, skin_sections)) {
+					Warning(LOCATION, "Malformed SKIN chunk in model %s; ignoring skin data.", pm->filename);
+					skin_sections.clear();
+				}
+				break;
+
 			default:
 				mprintf(("Unknown chunk <%c%c%c%c>, len = %d\n",id,id>>8,id>>16,id>>24,len));
 				cfseek(fp,len,SEEK_CUR);
@@ -2837,6 +2964,10 @@ modelread_status read_model_file_no_subsys(polymodel * pm, const char* filename,
 	}
 
 	// Now that we've processed all the chunks, resolve the submodel indexes if we have any...
+
+	// PM_FLAG_SKINNED is engine-managed; never trust it from the POF header obj_flags
+	pm->flags &= ~PM_FLAG_SKINNED;
+	model_attach_skin_sections(pm, skin_sections);
 
 	// first do some sanity checking to detect model errors
 	for (i = 0; i < pm->n_detail_levels; i++) {
@@ -3386,6 +3517,42 @@ int model_load(const  char* filename, ship_info* sip, ErrorType error_type, bool
 				pm->submodel[i].live_debris[pm->submodel[i].num_live_debris++] = j;
 				pm->submodel[j].flags.set(Model::Submodel_flags::Is_live_debris);
 			}
+		}
+	}
+
+	if (pm->flags & PM_FLAG_SKINNED) {
+		bool drop_skin = false;
+		int max_texture_buffer_texels = 0;
+
+		// GPU skinning (samplerBuffer-based transform/skin path) is only implemented for the
+		// OpenGL backend; fall back to the rigid vertex path exactly like the texel-limit case
+		// below rather than building a skinned vertex buffer the active backend can't render.
+		if (!gr_is_capable(gr_capability::CAPABILITY_GPU_SKINNING)) {
+			Warning(LOCATION,
+				"Dropping SKIN data from model %s: GPU skinning is not supported by the active graphics backend.",
+				pm->filename);
+			drop_skin = true;
+		} else {
+			const auto required_texels = static_cast<uint64_t>(pm->n_models) * 8u;
+			if (!gr_get_property(gr_property::MAX_TEXTURE_BUFFER_TEXELS, &max_texture_buffer_texels) ||
+				required_texels > static_cast<uint64_t>(max_texture_buffer_texels)) {
+				Warning(LOCATION,
+					"Dropping SKIN data from model %s: %llu transform-buffer texels required, %d available.",
+					pm->filename,
+					static_cast<unsigned long long>(required_texels),
+					max_texture_buffer_texels);
+				drop_skin = true;
+			}
+		}
+
+		if (drop_skin) {
+			pm->flags &= ~PM_FLAG_SKINNED;
+			for (i = 0; i < pm->n_models; ++i) {
+				pm->submodel[i].skin_vertices.reset();
+				pm->submodel[i].skin_vertex_count = 0;
+			}
+		} else {
+			model_init_skin_bind_transforms(pm);
 		}
 	}
 
