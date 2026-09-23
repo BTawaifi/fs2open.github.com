@@ -449,12 +449,71 @@ float model_render_params::get_alpha_mult() const
 	return Alpha_mult;
 }
 
+// Called once per submodel per skinned instance per render pass (main + shadow), so this walks the
+// parent chain via recursion rather than building a temporary SCP_vector<int> per call.
+static matrix4 model_get_submodel_transform(const polymodel* pm,
+	const polymodel_instance* pmi,
+	int submodel_num,
+	const matrix4& root_transform)
+{
+	matrix4 parent_transform = (pm->submodel[submodel_num].parent >= 0)
+		? model_get_submodel_transform(pm, pmi, pm->submodel[submodel_num].parent, root_transform)
+		: root_transform;
+
+	matrix orient = vmd_identity_matrix;
+	vec3d offset = pm->submodel[submodel_num].offset;
+	if (pmi != nullptr) {
+		orient = pmi->submodel[submodel_num].canonical_orient;
+		vm_vec_add2(&offset, &pmi->submodel[submodel_num].canonical_offset);
+	}
+
+	matrix4 local_transform;
+	matrix4 composed_transform;
+	vm_matrix4_set_transform(&local_transform, &orient, &offset);
+	vm_matrix4_x_matrix4(&composed_transform, &parent_transform, &local_transform);
+	return composed_transform;
+}
+
+void model_init_skin_bind_transforms(polymodel* pm)
+{
+	pm->skin_bind_transforms.resize(pm->n_models);
+	pm->skin_inverse_bind_transforms.resize(pm->n_models);
+
+	matrix4 identity;
+	vm_matrix4_set_identity(&identity);
+	for (int i = 0; i < pm->n_models; ++i) {
+		pm->skin_bind_transforms[i] = model_get_submodel_transform(pm, nullptr, i, identity);
+		Verify(vm_inverse_matrix4(&pm->skin_inverse_bind_transforms[i], &pm->skin_bind_transforms[i]));
+	}
+}
+
+SCP_vector<matrix4> model_build_skin_matrices(const polymodel* pm,
+	const polymodel_instance* pmi,
+	const matrix4& root_transform,
+	const vec3d& scale)
+{
+	Assertion(pm->skin_inverse_bind_transforms.size() == static_cast<size_t>(pm->n_models),
+		"SKIN bind transforms were not initialized for model %s.", pm->filename);
+
+	SCP_vector<matrix4> skin_matrices(pm->n_models);
+	for (int i = 0; i < pm->n_models; ++i) {
+		auto current = model_get_submodel_transform(pm, pmi, i, root_transform);
+		vm_vec_scale(&current.vec.rvec, scale.xyz.x);
+		vm_vec_scale(&current.vec.uvec, scale.xyz.y);
+		vm_vec_scale(&current.vec.fvec, scale.xyz.z);
+		vm_matrix4_x_matrix4(&skin_matrices[i], &current, &pm->skin_inverse_bind_transforms[i]);
+	}
+
+	return skin_matrices;
+}
+
 void model_batch_buffer::reset()
 {
 	Submodel_matrices.clear();
 
 	Current_offset = 0;
 	Prev_stride = 0;
+	Skin_matrix_base = 0;
 }
 
 void model_batch_buffer::set_num_models(int n_models)
@@ -465,6 +524,7 @@ void model_batch_buffer::set_num_models(int n_models)
 
 	Current_offset = Submodel_matrices.size();
 	Prev_stride = Gr_motion_vectors_active ? n_models : 0;
+	Skin_matrix_base = 0;
 
 	Submodel_matrices.insert(Submodel_matrices.end(), n_models + Prev_stride, init_mat);
 }
@@ -486,6 +546,17 @@ int model_batch_buffer::get_prev_stride() const
 	return Prev_stride;
 }
 
+void model_batch_buffer::add_skin_matrices(const SCP_vector<matrix4>& matrices)
+{
+	Skin_matrix_base = Submodel_matrices.size() - Current_offset;
+	Submodel_matrices.insert(Submodel_matrices.end(), matrices.begin(), matrices.end());
+}
+
+size_t model_batch_buffer::get_skin_matrix_base() const
+{
+	return Skin_matrix_base;
+}
+
 void model_batch_buffer::add_matrix(const matrix4 &mat)
 {
 	Submodel_matrices.push_back(mat);
@@ -500,6 +571,25 @@ void model_batch_buffer::submit_buffer_data()
 {
 	if ( Submodel_matrices.empty() ) {
 		return;
+	}
+
+	// The per-model SKIN load check (modelread.cpp) only bounds one model's own matrices against
+	// MAX_TEXTURE_BUFFER_TEXELS. This buffer accumulates transform (and skin) matrices for every
+	// batched object in the whole scene, so a frame with many objects/skinned ships can still
+	// exceed the GPU's texture buffer limit even though each model passed its individual check.
+	int max_texture_buffer_texels = 0;
+	if ( gr_get_property(gr_property::MAX_TEXTURE_BUFFER_TEXELS, &max_texture_buffer_texels) ) {
+		const size_t texels_per_matrix = sizeof(matrix4) / sizeof(vec4);
+		const uint64_t required_texels = static_cast<uint64_t>(Submodel_matrices.size()) * texels_per_matrix;
+
+		if ( required_texels > static_cast<uint64_t>(max_texture_buffer_texels) ) {
+			const size_t max_matrices = static_cast<size_t>(max_texture_buffer_texels) / texels_per_matrix;
+			Warning(LOCATION,
+				"Model transform batch (%llu texels) exceeds GPU texture buffer limit (%d texels); truncating this frame's batch to avoid corrupt transform/skin data.",
+				static_cast<unsigned long long>(required_texels),
+				max_texture_buffer_texels);
+			Submodel_matrices.resize(max_matrices);
+		}
 	}
 
 	// the graphics backends copy the data before returning, so it can be passed directly
@@ -552,6 +642,8 @@ void model_draw_list::add_buffer_draw(const model_material *render_material, con
 		draw_data.render_material.set_shadow_receiving(Shadow_quality != ShadowQuality::Disabled);
 	}
 
+	const bool has_skinning = (buffer->flags & VB_FLAG_SKINNED) != 0;
+
 	if (tmap_flags & TMAP_FLAG_BATCH_TRANSFORMS && buffer->flags & VB_FLAG_MODEL_ID) {
 		vm_matrix4_set_identity(&draw_data.transform);
 		vm_matrix4_set_identity(&draw_data.prev_transform);
@@ -562,14 +654,19 @@ void model_draw_list::add_buffer_draw(const model_material *render_material, con
 		draw_data.scale.xyz.z = 1.0f;
 
 		draw_data.transform_buffer_offset = _batchBuffer.get_buffer_offset();
+		draw_data.skin_matrix_base = has_skinning ? _batchBuffer.get_skin_matrix_base() : 0;
 
-		draw_data.render_material.set_batching(true);
+		draw_data.render_material.set_batching(true, has_skinning);
 	} else {
 		draw_data.transform = get_transform();
 		draw_data.prev_transform = _prev_transforms.get_transform();
 		draw_data.scale = _scale;
 		draw_data.transform_buffer_offset = INVALID_SIZE;
-		draw_data.render_material.set_batching(false);
+		draw_data.skin_matrix_base = 0;
+		// Skin matrices are only ever populated via add_skin_matrices() in the batched path above,
+		// so a non-batched draw (e.g. outline-only rendering of a skinned model) must not claim
+		// skinning here or the shader will sample bone data that was never uploaded this frame.
+		draw_data.render_material.set_batching(false, false);
 	}
 
 	draw_data.sdr_flags = draw_data.render_material.get_shader_flags();
@@ -819,7 +916,8 @@ void model_draw_list::build_uniform_buffer() {
 												   queued_draw.scale,
 												   queued_draw.transform_buffer_offset,
 												   queued_draw.prev_transform,
-												   queued_draw.prev_transform_stride);
+												   queued_draw.prev_transform_stride,
+												   queued_draw.skin_matrix_base);
 		queued_draw.uniform_buffer_offset = _dataBuffer.getCurrentAlignerOffset();
 	}
 
@@ -1029,7 +1127,9 @@ void model_render_buffers(model_draw_list* scene, model_material *rendering_mate
 
 	if ( tmap_flags & TMAP_FLAG_BATCH_TRANSFORMS && (mn >= 0) && (mn < pm->n_models) ) {
 		scene->add_submodel_to_batch(mn);
-		return;
+		if (!render_as_thruster && buffer != &submodel->trans_buffer) {
+			return;
+		}
 	}
 
 	int elapsed_time = model_render_determine_elapsed_time(obj_num, model_flags);
@@ -2902,7 +3002,8 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 
 	rendering_material.set_depth_bias(0);
 
-	if ( !(model_flags & MR_NO_BATCH) && pm->flags & PM_FLAG_BATCHED
+	const bool skinned = (pm->flags & PM_FLAG_SKINNED) != 0;
+	if ( (!(model_flags & MR_NO_BATCH) || skinned) && pm->flags & PM_FLAG_BATCHED
 		&& !(is_outlines_only || is_outlines_only_htl) ) {
 		// always set batched rendering on if supported
 		tmap_flags |= TMAP_FLAG_BATCH_TRANSFORMS;
@@ -2910,6 +3011,9 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 
 	if ( (tmap_flags & TMAP_FLAG_BATCH_TRANSFORMS) ) {
 		scene->start_model_batch(pm->n_models);
+		if (skinned) {
+			scene->add_skin_matrices(model_build_skin_matrices(pm, pmi, scene->get_transform(), interp->get_warp_scale()));
+		}
 		model_render_buffers(scene, &rendering_material, interp, &pm->detail_buffers[detail_level], pm, -1, detail_level, tmap_flags);
 	}
 		
@@ -2946,8 +3050,10 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 		}
 	}
 	
-	// make sure batch rendering is unconditionally off.
-	tmap_flags &= ~TMAP_FLAG_BATCH_TRANSFORMS;
+	// Skinned per-submodel passes still need the shared skin matrix block.
+	if (!skinned) {
+		tmap_flags &= ~TMAP_FLAG_BATCH_TRANSFORMS;
+	}
 
 	if ( pm->flags & PM_FLAG_TRANS_BUFFER && !(is_outlines_only || is_outlines_only_htl) ) {
 		trans_buffer = true;
@@ -2981,6 +3087,9 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 			i = pm->submodel[i].next_sibling;
 		}
 	}
+
+	// Insignias and later auxiliary draws are not part of the model batch.
+	tmap_flags &= ~TMAP_FLAG_BATCH_TRANSFORMS;
 
 	// MARKED!
 	if ( !( model_flags & MR_NO_TEXTURING ) && !( model_flags & MR_NO_INSIGNIA) ) {

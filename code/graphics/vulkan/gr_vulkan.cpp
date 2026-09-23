@@ -143,6 +143,11 @@ bool vulkan_is_capable(gr_capability capability)
 		return true;
 	case gr_capability::CAPABILITY_FSR:
 		return vulkan_upscaler_available();
+	case gr_capability::CAPABILITY_GPU_SKINNING:
+		// GPU skinning is only implemented for the OpenGL backend (see skinning.sdr and
+		// the samplerBuffer-based transform/skin path in main-v.sdr); SKIN models fall
+		// back to the rigid vertex path under Vulkan.
+		return false;
 	}
 	return false;
 }

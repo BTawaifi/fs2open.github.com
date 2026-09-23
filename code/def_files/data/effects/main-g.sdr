@@ -90,6 +90,7 @@ layout (std140) uniform modelData {
 	float alphaMult;
 
 	int flags;
+	int skin_matrix_base;
 };
 
 in VertexOutput {

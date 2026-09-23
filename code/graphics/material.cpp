@@ -685,9 +685,10 @@ float model_material::get_animated_effect_time() const
 	return Animated_timer;
 }
 
-void model_material::set_batching(bool enabled)
+void model_material::set_batching(bool enabled, bool has_skinning)
 {
 	Batched = enabled;
+	Skinned = has_skinning;
 }
 
 bool model_material::is_batched() const
@@ -781,6 +782,8 @@ int model_material::get_shader_runtime_early_flags() const {
     int flags = 0;
     if (is_batched())
         flags |= MODEL_SDR_FLAG_TRANSFORM;
+    if (Skinned)
+        flags |= MODEL_SDR_FLAG_SKINNING;
     return flags;
 }
 

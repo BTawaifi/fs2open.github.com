@@ -98,6 +98,7 @@ uniform modelData {
 	int sMiscmapIndex;
 	float alphaMult;
 	int flags;
+	int skin_matrix_base;
 
 #ifdef VULKAN
 	mat4 prevModelMatrix;

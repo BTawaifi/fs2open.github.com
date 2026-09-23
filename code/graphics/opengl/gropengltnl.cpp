@@ -77,6 +77,8 @@ size_t opengl_get_geometry_bytes()
 
 GLint GL_max_elements_vertices = 4096;
 GLint GL_max_elements_indices = 4096;
+GLint GL_max_texture_buffer_size = 0;
+bool GL_skinning_supported = false;
 
 GLuint Shadow_map_depth_texture = 0;
 GLuint Shadow_map_raw_sampler = 0;
@@ -108,6 +110,8 @@ static opengl_vertex_bind GL_array_binding_data[] =
 		{ vertex_format_data::RADIUS,		1, GL_FLOAT,			GL_FALSE, opengl_vert_attrib::RADIUS	},
 		{ vertex_format_data::UVEC,			3, GL_FLOAT,			GL_FALSE, opengl_vert_attrib::UVEC		},
 		{ vertex_format_data::MATRIX4,		16, GL_FLOAT,			GL_FALSE, opengl_vert_attrib::MODEL_MATRIX },
+		{ vertex_format_data::BONE_INDICES,	4, GL_FLOAT,			GL_FALSE, opengl_vert_attrib::BONE_INDICES },
+		{ vertex_format_data::BONE_WEIGHTS,	4, GL_FLOAT,			GL_FALSE, opengl_vert_attrib::BONE_WEIGHTS },
 	};
 
 struct opengl_buffer_object {
@@ -581,6 +585,13 @@ size_t opengl_get_shadow_map_bytes()
 
 void opengl_tnl_init()
 {
+	glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &GL_max_texture_buffer_size);
+	GL_skinning_supported = GL_max_texture_buffer_size >= 8;
+	if (!GL_skinning_supported) {
+		mprintf(("GPU skinning disabled: GL_MAX_TEXTURE_BUFFER_SIZE=%d; SKIN models must use the rigid vertex path.\n",
+			GL_max_texture_buffer_size));
+	}
+
 	Transform_buffer_handle = opengl_create_texture_buffer_object();
 
 	if (Shadow_quality != ShadowQuality::Disabled) {
@@ -642,16 +653,21 @@ void opengl_render_model_program(model_material* material_info, indexed_vertex_s
 	Assertion(vert_source->Ibuffer_handle.isValid(), "The index values must be located in a GPU buffer!");
 
 	// basic setup of all data
+	const bool skinned = (bufferp->flags & VB_FLAG_SKINNED) != 0;
 	opengl_bind_vertex_layout(bufferp->layout,
 		opengl_buffer_get_id(GL_ARRAY_BUFFER, vert_source->Vbuffer_handle),
-		opengl_buffer_get_id(GL_ELEMENT_ARRAY_BUFFER, vert_source->Ibuffer_handle));
+		opengl_buffer_get_id(GL_ELEMENT_ARRAY_BUFFER, vert_source->Ibuffer_handle),
+		skinned ? vert_source->Vertex_offset : 0);
+	const auto base_vertex = skinned
+		? static_cast<GLint>(bufferp->vertex_num_offset)
+		: static_cast<GLint>(vert_source->Base_vertex_offset + bufferp->vertex_num_offset);
 
 	if (Cmdline_drawelements) {
 		glDrawElementsBaseVertex(GL_TRIANGLES,
 								 (GLsizei) datap->n_verts,
 								 element_type,
 								 ibuffer + datap->index_offset,
-								 (GLint) (vert_source->Base_vertex_offset + bufferp->vertex_num_offset));
+								 base_vertex);
 	} else {
 		glDrawRangeElementsBaseVertex(GL_TRIANGLES,
 									  datap->i_first,
@@ -659,7 +675,7 @@ void opengl_render_model_program(model_material* material_info, indexed_vertex_s
 									  (GLsizei) datap->n_verts,
 									  element_type,
 									  ibuffer + datap->index_offset,
-									  (GLint) (vert_source->Base_vertex_offset + bufferp->vertex_num_offset));
+									  base_vertex);
 	}
 
 	GL_state.Texture.SetShaderMode(GL_FALSE);
@@ -686,7 +702,12 @@ void gr_opengl_render_shadow_draw(gr_buffer_handle ubo_handle, size_t ubo_offset
 		return;
 	}
 
-	int shader_handle = gr_opengl_maybe_create_shader(SDR_TYPE_SHADOW_MAP_GEN, gr_is_capable(gr_capability::CAPABILITY_FAST_SHADOWS) ? 0 : SDR_FLAG_SHADOW_FALLBACK);
+	uint shader_flags = gr_is_capable(gr_capability::CAPABILITY_FAST_SHADOWS) ? 0 : SDR_FLAG_SHADOW_FALLBACK;
+	if (buffer->flags & VB_FLAG_SKINNED) {
+		shader_flags |= MODEL_SDR_FLAG_SKINNING;
+	}
+
+	int shader_handle = gr_opengl_maybe_create_shader(SDR_TYPE_SHADOW_MAP_GEN, shader_flags);
 	opengl_shader_set_current(shader_handle);
 
 	GL_state.Texture.SetShaderMode(GL_TRUE);
@@ -709,13 +730,17 @@ void gr_opengl_render_shadow_draw(gr_buffer_handle ubo_handle, size_t ubo_offset
 	// Enable clip distance; actual clipping is gated by the use_clip_plane uniform in the shader
 	GL_state.ClipDistance(0, true);
 
+	const bool skinned = (buffer->flags & VB_FLAG_SKINNED) != 0;
 	opengl_bind_vertex_layout(buffer->layout,
 		opengl_buffer_get_id(GL_ARRAY_BUFFER, vert_src->Vbuffer_handle),
-		opengl_buffer_get_id(GL_ELEMENT_ARRAY_BUFFER, vert_src->Ibuffer_handle));
+		opengl_buffer_get_id(GL_ELEMENT_ARRAY_BUFFER, vert_src->Ibuffer_handle),
+		skinned ? vert_src->Vertex_offset : 0);
 
 	auto ibuffer = reinterpret_cast<GLubyte*>(vert_src->Index_offset);
 	GLenum element_type = (datap->flags & VB_FLAG_LARGE_INDEX) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-	auto base_vertex = static_cast<GLint>(vert_src->Base_vertex_offset + buffer->vertex_num_offset);
+	auto base_vertex = skinned
+		? static_cast<GLint>(buffer->vertex_num_offset)
+		: static_cast<GLint>(vert_src->Base_vertex_offset + buffer->vertex_num_offset);
 
 	//Funnily enough, both the modern shadow rendering (using shader_viewport_layer_array), and the super-old fallback without shader5 use the same instanced draw call
 	if (gr_is_capable(gr_capability::CAPABILITY_FAST_SHADOWS) || !GLAD_GL_ARB_gpu_shader5) {
