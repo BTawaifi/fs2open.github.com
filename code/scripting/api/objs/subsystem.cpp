@@ -23,9 +23,19 @@ namespace scripting {
 namespace api {
 
 ship_subsys_h::ship_subsys_h() : objh(), ss(nullptr) {}
-ship_subsys_h::ship_subsys_h(object* objp_in, ship_subsys* sub) : objh(objp_in), ss(sub) {}
+ship_subsys_h::ship_subsys_h(object* objp_in, ship_subsys* sub) : objh(objp_in), ss(sub)
+{
+	if (objp_in && objp_in->type == OBJ_SHIP && ss) {
+		generation = ship_subsystem_generation(&Ships[objp_in->instance]);
+	}
+}
 
-bool ship_subsys_h::isValid() const { return objh.isValid() && objh.objp()->type == OBJ_SHIP && ss != nullptr; }
+bool ship_subsys_h::isValid() const
+{
+	const auto* live = objh.objp_or_null();
+	return live && live->type == OBJ_SHIP && ss != nullptr &&
+		ship_subsystem_generation(&Ships[live->instance]) == generation;
+}
 
 void ship_subsys_h::serialize(lua_State* /*L*/, const scripting::ade_table_entry& /*tableEntry*/, const luacpp::LuaValue& value, ubyte* data, int& packet_size) {
 	ship_subsys_h subsys;
@@ -281,7 +291,9 @@ ADE_VIRTVAR(HitpointsLeft, l_Subsystem, "number", "Subsystem hitpoints left", "n
 
 		ship *shipp = &Ships[sso->objh.objp()->instance];
 		if (f <= -1.0f && sso->ss->current_hits <= 0.0f) {
-			do_subobj_destroyed_stuff(shipp, sso->ss, NULL);
+			if (!do_subobj_destroyed_stuff(shipp, sso->ss, nullptr)) {
+				return ade_set_error(L, "f", 0.0f);
+			}
 		} else if (was_destroyed && sso->ss->current_hits > 0.0f && sso->ss->max_hits > 0.0f) {
 			restore_subsystem_submodels(shipp, sso->ss);
 		}

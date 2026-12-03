@@ -74,12 +74,15 @@ extern void shipfx_warpin_start( object *objp );
 // During a ship warp in, this gets called each frame to move the ship
 extern void shipfx_warpin_frame( object *objp, float frametime );
 
-// When a ship warps out, this gets called to start the effect
-extern void shipfx_warpout_start( object *objp );
+// ScriptHandled means a Lua override owns the departure, not that the native effect refused to start.
+enum class WarpoutStartResult { Started, ScriptHandled, Rejected };
+WarpoutStartResult shipfx_warpout_start(object* objp);
 
 // During a ship warp out, this gets called each frame to move the ship
 extern void shipfx_warpout_frame( object *objp, float frametime );
 void shipfx_abort_warpout(object* objp);
+// True while this object belongs to a live Alcubierre docking assembly.
+bool shipfx_alcubierre_owns_dock_member(const object* objp);
 
 // True while the ship's own Alcubierre departure is still charging: the field has not started to carry it, so the
 // departure can be cancelled.

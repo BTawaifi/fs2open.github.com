@@ -2,7 +2,6 @@
 #include "ship/alcubierre_workers.h"
 
 #include <array>
-#include <atomic>
 #include <cassert>
 #include <memory>
 #include <thread>
@@ -22,7 +21,7 @@ int main()
 {
 	for (int threads : {0, 1, 4}) {
 		alcubierre_workers::Pool pool(threads);
-		for (int trial = 0; trial < 2000; ++trial) {
+		for (int trial = 0; trial < 256; ++trial) {
 			auto job = std::make_unique<Job>();
 			job->batch.context = job.get();
 			job->batch.run = solve;

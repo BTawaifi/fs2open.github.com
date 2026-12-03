@@ -99,7 +99,7 @@ uniform modelData {
 	int sMiscmapIndex;
 	float alphaMult;
 	int flags;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	int warpActive;
 #endif
 
@@ -150,7 +150,8 @@ layout(location = 0) in VertexOutput {
 	float fogDist;
 	vec4 velocityCurClip;
 	vec4 velocityPrevClip;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+// Keep the stock model interface compatible with individual legacy shader overrides.
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	vec2 warpData;
 #endif
 
@@ -200,7 +201,7 @@ in VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	vec2 warpData;
 #endif
 

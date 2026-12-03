@@ -402,6 +402,9 @@ gr_alpha_blend material_determine_blend_mode(int base_bitmap, bool is_transparen
 
 gr_zbuffer_type material_determine_depth_mode(bool depth_testing, bool is_transparent);
 
+// Optional mission-load shader precompilation; never renders a scene or allocates lens targets.
+void material_prewarm_alcubierre_shaders_if_requested();
+
 void material_set_interface(material* mat_info, int texture, bool blended, float alpha);
 void material_set_rocket_interface(interface_material* mat_info,
 	int texture,

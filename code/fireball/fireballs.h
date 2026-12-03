@@ -111,6 +111,7 @@ typedef struct fireball {
 	gamesnd_id warp_close_sound_index;
 	float	warp_open_duration;
 	float	warp_close_duration;
+	sound_handle alcubierre_open_sound = sound_handle::invalid();
 	int		alcubierre_transit = -1;	// FBF_WARP_ALCUBIERRE: which transit this bubble renders
 
 	// the sound multiplier is based on the ship class, but we lose that while the warp is closing

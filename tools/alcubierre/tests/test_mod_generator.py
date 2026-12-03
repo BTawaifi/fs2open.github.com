@@ -63,9 +63,11 @@ class EvidenceValidityTest(unittest.TestCase):
                 (run / "perf.csv").write_text("must not parse\n", encoding="ascii")
             (error / "valid.txt").write_text("valid\n", encoding="ascii")
             (root / f"{error.name}.error.txt").write_text("simulated failure\n", encoding="ascii")
-            subprocess.run([sys.executable, str(Path(__file__).with_name("matrix_summary.py")), str(root)],
-                           check=True, capture_output=True)
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name("matrix_summary.py")), str(root)],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 1)
             report = (root / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("No valid timing runs.", report)
             self.assertIn(f"{missing.name} INVALID: no validity marker", report)
             self.assertIn(f"{error.name} INVALID: runner error", report)
 

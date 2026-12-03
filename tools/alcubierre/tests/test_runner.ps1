@@ -46,14 +46,22 @@ New-Item -ItemType Directory -Path $dir | Out-Null
 Set-Content (Join-Path $dir 'run.txt') 'exit=0 killed=False'
 ('fake perf' * 100) -replace 'fake perf', "fake perf`n" | Set-Content (Join-Path $dir 'perf.csv')
 Set-Content (Join-Path $dir 'stdout.txt') "Alcubierre lens config: ALCUBIERRE_LENS_RES=$LensRes"
-throw 'simulated early runner failure'
+if ($Case -eq 'a') { throw 'simulated early runner failure' }
+$outcome = if ($Case -eq 'b') { 'scene timeout' } else { 'scene finished' }
+Set-Content (Join-Path $dir 'test-log.txt') "52.0000 f4000 quit $outcome"
 '@ | Set-Content -LiteralPath $runCase
-    # The fresh marker is the contract; the independent Python test covers summary parsing.
+    # The Python test covers summary status; these fixtures exercise the PowerShell validity gate.
     function python { $global:LASTEXITCODE = 0 }
     $matrixRoot = Join-Path $work 'matrix-output'
-    & $matrix -OutRoot $matrixRoot -Cases a -Apis opengl -Modes full -Repeats 1
+    & $matrix -OutRoot $matrixRoot -Cases a,b,c -Apis opengl -Modes full -Repeats 1
     if ((Get-Content (Join-Path $matrixRoot 't-a-full-opengl-r1/valid.txt') -Raw) -notmatch '^INVALID: runner error') {
         throw 'Runner error did not veto success-looking artifacts'
+    }
+    if ((Get-Content (Join-Path $matrixRoot 't-b-full-opengl-r1/valid.txt') -Raw) -notmatch 'scene timeout or script error') {
+        throw 'A scene-level timeout with exit 0 counted as a successful run'
+    }
+    if ((Get-Content (Join-Path $matrixRoot 't-c-full-opengl-r1/valid.txt') -Raw).Trim() -ne 'valid') {
+        throw 'A completed scene with clean artifacts was not accepted'
     }
     'Runner timeout and stale evidence tests passed.'
 } finally {

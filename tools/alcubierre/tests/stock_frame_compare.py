@@ -33,13 +33,20 @@ def compare(a, b):
 
 
 root = sys.argv[1]
+incomplete = False
 for api in ('opengl', 'vulkan'):
     base = sorted(glob.glob(os.path.join(root, 'base-%s-r*.png' % api)))
     new = sorted(glob.glob(os.path.join(root, 'new-%s-r*.png' % api)))
     print('== %s: %d baseline frames, %d new frames' % (api, len(base), len(new)))
+    if not base or len(base) != len(new):
+        incomplete = True
+        continue
     for i in range(len(base)):
         for j in range(i + 1, len(base)):
             print('  noise floor %s vs %s: %s' % (os.path.basename(base[i]), os.path.basename(base[j]), compare(load(base[i]), load(base[j]))))
     for b in base:
         for n in new:
             print('  %s vs %s: %s' % (os.path.basename(b), os.path.basename(n), compare(load(b), load(n))))
+
+if incomplete:
+    sys.exit('Stock A/B evidence is missing or unbalanced.')

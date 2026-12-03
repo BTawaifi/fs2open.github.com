@@ -157,6 +157,12 @@ struct model_uniform_data {
 	float pad2;
 };
 
+// warp_active occupies the last word of the original std140 padding before the
+// Vulkan-only matrices; omitting its GLSL declaration in stock shaders must not move them.
+static_assert(offsetof(model_uniform_data, prevModelMatrix) % 16 == 0 &&
+	offsetof(model_uniform_data, warp_active) + sizeof(int) == offsetof(model_uniform_data, prevModelMatrix),
+	"warp_active must fit inside the legacy model UBO padding");
+
 // Hull image lattice for Alcubierre transits (MODEL.md section 6). It has its own uniform block, bound only for the
 // draws of a transiting hull; model_uniform_data::warp_active says whether a draw has one.
 struct model_warp_data {

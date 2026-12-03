@@ -2425,6 +2425,10 @@ ADE_FUNC(warpIn, l_Ship, NULL, "Warps ship in", "boolean", "True if successful, 
 	if(!objh->isValid())
 		return ADE_RETURN_NIL;
 
+	if (shipfx_alcubierre_owns_dock_member(objh->objp())) {
+		return ADE_RETURN_FALSE;
+	}
+
 	if (object_is_docked(objh->objp()))
 	{
 		// Ships that are docked need a designated dock leader to bring the entire group in.  The dock leader is, de facto, the arriving ship;
@@ -2449,6 +2453,10 @@ ADE_FUNC(warpOut, l_Ship, NULL, "Warps ship out", "boolean", "True if successful
 
 	if(!objh->isValid())
 		return ADE_RETURN_NIL;
+
+	if (shipfx_alcubierre_owns_dock_member(objh->objp())) {
+		return ADE_RETURN_FALSE;
+	}
 
 	shipfx_warpout_start(objh->objp());
 
@@ -2929,6 +2937,11 @@ ADE_FUNC(setDocked, l_Ship, "ship dockee_ship, [string | number docker_point, st
 		dock_find_object_at_dockpoint(dockee_objh->objp(), dockee_point) != nullptr)
 	{
 		// at least one of the specified dockpoints is occupied
+		return ADE_RETURN_FALSE;
+	}
+
+	if (shipfx_alcubierre_owns_dock_member(docker_objh->objp()) ||
+	    shipfx_alcubierre_owns_dock_member(dockee_objh->objp())) {
 		return ADE_RETURN_FALSE;
 	}
 

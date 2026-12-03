@@ -9,6 +9,7 @@
 */
 
 #include <cmath>
+#include <limits>
 
 #include <csetjmp>
 #include <algorithm>
@@ -131,6 +132,14 @@ int	Ship_auto_repair = 1;		// flag to indicate auto-repair of subsystem should o
 
 int	Num_wings = 0;
 ship	Ships[MAX_SHIPS];
+
+// Ship slots and subsystem pool addresses may be reused during a synchronous Lua hook.
+static std::uint64_t Ship_subsystem_generations[MAX_SHIPS]{};
+
+std::uint64_t ship_subsystem_generation(const ship* shipp)
+{
+	return Ship_subsystem_generations[shipp - Ships];
+}
 
 ship	*Player_ship;
 std::shared_ptr<model_texture_replace> Player_cockpit_textures;
@@ -2235,6 +2244,23 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		params = *inherit_from;
 	params.direction = direction;
 
+	// Leave headroom for animation offsets and the engine's signed timestamp clock.
+	// Keep the legacy float multiply/truncation for ordinary, in-range table values.
+	constexpr int max_warp_time_ms = std::numeric_limits<int>::max() / 4;
+	const auto parse_time_ms = [&](int& value) {
+		float seconds = 0.0f;
+		stuff_float(&seconds);
+		if (std::isfinite(seconds) && seconds > 0.0f) {
+			const float millis = seconds * 1000.0f;
+			if (static_cast<double>(millis) <= max_warp_time_ms) {
+				value = static_cast<int>(millis);
+				return;
+			}
+		}
+		error_display(0, "%s is not a positive duration within the supported range on %s '%s'; value ignored",
+			str, info_type_name, info_name);
+	};
+
 	sprintf(str, "%s type:", prefix);
 	if (optional_string(str))
 	{
@@ -2269,57 +2295,50 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		sprintf(str, "%s engage time:", prefix);
 		if (optional_string(str))
 		{
-			float t_time;
-			stuff_float(&t_time);
-			if (t_time > 0.0f)
-				params.warpout_engage_time = fl2i(t_time*1000.0f);
-			else
-				error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+			parse_time_ms(params.warpout_engage_time);
 		}
 	}
 
 	sprintf(str, "%s speed:", prefix);
 	if (optional_string(str))
 	{
-		float speed;
+		float speed = 0.0f;
 		stuff_float(&speed);
-		if (speed > 0.0f)
+		if (std::isfinite(speed) && speed > 0.0f)
 			params.speed = speed;
 		else
-			error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+			error_display(0, "%s is not finite and positive on %s '%s'; value ignored", str, info_type_name, info_name);
 	}
 
 	sprintf(str, "%s time:", prefix);
 	if (optional_string(str))
 	{
-		float t_time;
-		stuff_float(&t_time);
-		if (t_time > 0.0f)
-			params.time = fl2i(t_time*1000.0f);
-		else
-			error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+		parse_time_ms(params.time);
 	}
 
 	sprintf(str, "%s %s exp:", prefix, direction == WarpDirection::WARP_IN ? "decel" : "accel");
 	if (optional_string(str))
 	{
-		float accel_exp;
+		float accel_exp = 0.0f;
 		stuff_float(&accel_exp);
-		if (accel_exp >= 0.0f)
+		if (std::isfinite(accel_exp) && accel_exp >= 0.0f)
 			params.accel_exp = accel_exp;
 		else
-			error_display(0, "%s specified as less than 0 on %s '%s'; value ignored", str, info_type_name, info_name);
+			error_display(0, "%s is not finite and non-negative on %s '%s'; value ignored", str, info_type_name, info_name);
 	}
 
 	sprintf(str, "%s radius:", prefix);
 	if (optional_string(str))
 	{
-		float rad;
+		float rad = 0.0f;
 		stuff_float(&rad);
-		if (rad > 0.0f)
+		// Beyond the engine's normal scene scales: reject giant radii before they reach optical or collision math.
+		constexpr float max_warp_radius = 1.0e7f;
+		if (std::isfinite(rad) && rad > 0.0f && rad <= max_warp_radius)
 			params.radius = rad;
 		else
-			error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+			error_display(0, "%s is not a positive radius within the supported range on %s '%s'; value ignored",
+				str, info_type_name, info_name);
 	}
 
 	sprintf(str, "%s animation:", prefix);
@@ -2343,12 +2362,12 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		sprintf(str, "$Player warpout speed:");
 		if (optional_string(str))
 		{
-			float speed;
+			float speed = 0.0f;
 			stuff_float(&speed);
-			if (speed > 0.0f)
+			if (std::isfinite(speed) && speed > 0.0f)
 				params.warpout_player_speed = speed;
 			else
-				error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+				error_display(0, "%s is not finite and positive on %s '%s'; value ignored", str, info_type_name, info_name);
 		}
 	}
 
@@ -8392,6 +8411,7 @@ void ship_end_render_cockpit_display(size_t cockpit_display_num)
 
 static void ship_subsystems_delete(ship *shipp)
 {
+	++Ship_subsystem_generations[shipp - Ships];
 	if ( NOT_EMPTY(&shipp->subsys_list) )
 	{
 		ship_subsys *systemp, *temp;
@@ -11533,6 +11553,8 @@ void change_ship_type(int n, int ship_type, int by_sexp)
 	if (sp->ship_info_index == ship_type)
 		return;
 
+	// Invalidate cached model/subsystem references before replacing the model or running warp hooks.
+	++Ship_subsystem_generations[n];
 	int objnum = sp->objnum;
 	auto ship_entry = ship_registry_get(sp->ship_name);
 
@@ -15753,7 +15775,9 @@ void ship_set_subsystem_strength( ship *shipp, int type, float strength )
 
 			// maybe blow up subsys
 			if (ssp->current_hits <= 0) {
-				do_subobj_destroyed_stuff(shipp, ssp, nullptr);
+				if (!do_subobj_destroyed_stuff(shipp, ssp, nullptr)) {
+					return;
+				}
 			} else if (was_destroyed) {
 				restore_subsystem_submodels(shipp, ssp);
 			}

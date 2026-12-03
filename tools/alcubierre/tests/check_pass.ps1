@@ -48,8 +48,14 @@ Invoke-Section 'quick' {
     Set-Content (Join-Path $q 'summary.md') $summary
     Write-Host (Join-Path $q 'summary.md')
 }
+$bufferVisualCases = 'j1:off', 'j1:on', 'j2:off', 'j2:on', 'j3:off', 'j3:on', 'j4:off', 'j4:on', 'j5:on', 'j7:off', 'j7:on',
+    'k1:off', 'k1:on', 'k2:off', 'k2:on', 'k3:off', 'k3:on', 'k4:off', 'k4:on', 'k5:off', 'k5:on', 'kf1:off', 'kf1:on', 'kf3:off', 'kf3:on',
+    'kb1:off', 'kb1:on', 'kb3:off', 'kb3:on', 'm1:off', 'm1:on', 'm2:on'
 Invoke-Section 'missions' {
-    & (Join-Path $here 'run_all_cases.ps1') -Exe $NewExe -Prefix m -OutRoot (Join-Path $root 'missions') | Out-Null
+    # The full pass gets denser evidence for the same cases in the buffer section.
+    $skip = @()
+    if ($Sections -contains 'buffer') { $skip = $bufferVisualCases }
+    & (Join-Path $here 'run_all_cases.ps1') -Exe $NewExe -Prefix m -OutRoot (Join-Path $root 'missions') -SkipCases $skip | Out-Null
 }
 Invoke-Section 'hz60' {
     & (Join-Path $here 'run_matrix.ps1') -OutRoot (Join-Path $root 'check-hz60') -Cases g2, g3, g6, g8 -Apis opengl, vulkan -Modes adaptive `
@@ -75,7 +81,8 @@ Invoke-Section 'lattice' {
 }
 Invoke-Section 'stock' {
     $stockDir = Join-Path $root 'stock'
-    New-Item -ItemType Directory -Force $stockDir | Out-Null
+    if (Test-Path -LiteralPath $stockDir) { throw "Stock evidence already exists: $stockDir. Choose a fresh Batch." }
+    New-Item -ItemType Directory -Path $stockDir | Out-Null
     $lines = @()
     foreach ($rep in 1..3) {
         foreach ($api in 'opengl', 'vulkan') {
@@ -87,16 +94,14 @@ Invoke-Section 'stock' {
     }
     Set-Content (Join-Path $root 'stock-summary.txt') $lines
     & python (Join-Path $here 'stock_frame_compare.py') $stockDir *> (Join-Path $root 'stock-frame-compare.txt')
+    if ($LASTEXITCODE -ne 0) { throw "Stock A/B comparison failed; see stock-frame-compare.txt in $root." }
 }
 Invoke-Section 'buffer' {
     # Static metric buffer (MODEL.md section 13): strain, damage, s, demand and shove per crossing with the buffer off and on,
     # and the timing of the g2 lens scene with and without a braced cruiser in its wall (uncapped Adaptive, both APIs, old exe
     # on the plain g2 scene for the same session).
     $bufRoot = Join-Path $root 'buffer'
-    $visual = 'j1:off', 'j1:on', 'j1:auto', 'j2:off', 'j2:on', 'j3:off', 'j3:on', 'j4:off', 'j4:on', 'j5:on', 'j7:off', 'j7:on',
-        'k1:off', 'k1:on', 'k2:off', 'k2:on', 'k3:off', 'k3:on', 'k4:off', 'k4:on', 'k5:off', 'k5:on', 'kf1:off', 'kf1:on', 'kf3:off', 'kf3:on',
-        'kb1:off', 'kb1:on', 'kb3:off', 'kb3:on', 'm1:off', 'm1:on', 'm2:on'
-    & (Join-Path $here 'run_all_cases.ps1') -Exe $NewExe -Prefix j -OutRoot $bufRoot -Dense -Cases $visual | Out-Null
+    & (Join-Path $here 'run_all_cases.ps1') -Exe $NewExe -Prefix j -OutRoot $bufRoot -Dense -Cases $bufferVisualCases | Out-Null
     foreach ($api in 'opengl', 'vulkan') {
         foreach ($rep in 1..2) {
             & (Join-Path $here 'run_case.ps1') -Case g2 -Backend $api -Tag "g2-new-$api-r$rep" -Exe $NewExe -LensRes adaptive -Uncapped -OutRoot $bufRoot | Out-Null

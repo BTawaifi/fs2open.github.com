@@ -6,6 +6,7 @@ param(
     [string[]]$Backends = @('opengl', 'vulkan'),
     [string[]]$Cases = @('a', 'b', 'c:shield', 'c:glass', 'c:fireball', 'd', 'e:move', 'e:ab', 'e:hud-ab', 'f2', 'f3', 'g2', 'g3', 'g6', 'g6t', 'g8', 'h', 'i',
         'j1:off', 'j1:on', 'j1:auto', 'j2:off', 'j2:on', 'j3:off', 'j3:on', 'j4:off', 'j4:on', 'jg:off', 'jg:on'),
+    [string[]]$SkipCases = @(),
     [switch]$Uncapped,
     [switch]$Dense,
     [int]$Display = -1,
@@ -14,6 +15,7 @@ param(
 $run = Join-Path $PSScriptRoot 'run_case.ps1'
 foreach ($api in $Backends) {
     foreach ($entry in $Cases) {
+        if ($entry -in $SkipCases) { continue }
         $case, $mode = $entry.Split(':', 2)
         $capture = (-not $case.StartsWith('g') -and $case -ne 'h') -or ($case.StartsWith('j') -and $case -ne 'jg' -and $case -ne 'j6')
         $tag = "$Prefix-$($entry.Replace(':','-'))-$api"
