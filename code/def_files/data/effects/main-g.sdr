@@ -90,7 +90,9 @@ layout (std140) uniform modelData {
 	float alphaMult;
 
 	int flags;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	int warpActive;
+#endif
 };
 
 in VertexOutput {
@@ -103,7 +105,9 @@ in VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	vec2 warpData;
+#endif
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -124,7 +128,9 @@ out VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	vec2 warpData;
+#endif
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -166,7 +172,9 @@ out VertexOutput {
 				vertOut.position = vertIn[vert].position;
 				vertOut.normal = vertIn[vert].normal;
 				vertOut.texCoord = vertIn[vert].texCoord;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 				vertOut.warpData = vertIn[vert].warpData;
+#endif
 
                 #prereplace IF_FLAG MODEL_SDR_FLAG_NORMAL
                 	vertOut.tangentMatrix = vertIn[vert].tangentMatrix;

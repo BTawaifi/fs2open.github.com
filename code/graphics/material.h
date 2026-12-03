@@ -368,6 +368,7 @@ class movie_material : public material {
 class batched_bitmap_material : public material {
   public:
 	batched_bitmap_material();
+	uint get_shader_flags() const override;
 };
 
 class nanovg_material : public material {

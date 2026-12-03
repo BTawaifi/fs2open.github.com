@@ -897,7 +897,6 @@ SCP_vector<sexp_oper> Operators = {
 	{ "key-reset",						OP_KEY_RESET,							1,	INT_MAX,	SEXP_ACTION_OPERATOR,	},
 	{ "key-reset-multiple",				OP_KEY_RESET_MULTIPLE,					1,	INT_MAX,	SEXP_ACTION_OPERATOR,	},
 	{ "ignore-key",						OP_IGNORE_KEY,							2,	INT_MAX,	SEXP_ACTION_OPERATOR,	},	// Karajorma
-	{ "alcubierre-brace",				OP_ALCUBIERRE_BRACE,					1,	3,			SEXP_ACTION_OPERATOR,	},
 	{ "targeted",						OP_TARGETED,							1,	3,			SEXP_BOOLEAN_OPERATOR,	},
 	{ "node-targeted",					OP_NODE_TARGETED,						1,	2,			SEXP_BOOLEAN_OPERATOR,	},	// FUBAR
 	{ "missile-locked",					OP_MISSILE_LOCKED,						1,	3,			SEXP_BOOLEAN_OPERATOR,	},	// Sesquipedalian
@@ -1384,6 +1383,10 @@ void init_sexp()
 // done at the beginning of the game
 void sexp_startup()
 {
+	// Do not reserve the name from legacy Lua SEXPs unless the mod opted in.
+	if (Enable_alcubierre_interfaces) {
+		Operators.push_back({"alcubierre-brace", OP_ALCUBIERRE_BRACE, 1, 3, SEXP_ACTION_OPERATOR});
+	}
 #ifndef NDEBUG
 	// sanity check categories and subcategories for all operators
 	for (const auto& op : Operators)
@@ -1428,6 +1431,9 @@ void sexp_shutdown()
 	sexp_nodes_close();
 
 	sexp::dynamic_sexp_shutdown();
+	Operators.erase(std::remove_if(Operators.begin(), Operators.end(), [](const auto& op) {
+		return op.value == OP_ALCUBIERRE_BRACE;
+	}), Operators.end());
 }
 
 /**

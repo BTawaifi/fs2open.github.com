@@ -22,9 +22,11 @@ layout (set = 2, binding = 1, std140) uniform matrixData {
 layout (set = 2, binding = 0, std140) uniform genericData {
 	vec4 color;
 	float intensity;
+#ifdef FLAG_ALCUBIERRE_LAYER
 	float layer_filter;
 	float layer_width;
 	float layer_height;
+#endif
 	mat4 velocityViewProj;
 	mat4 velocityPrevViewProj;
 	vec2 velocityUvScale;
@@ -45,9 +47,11 @@ layout (std140) uniform matrixData {
 layout (std140) uniform genericData {
 	vec4 color;
 	float intensity;
+#ifdef FLAG_ALCUBIERRE_LAYER
 	float layer_filter;
 	float layer_width;
 	float layer_height;
+#endif
 };
 #endif
 

@@ -278,6 +278,7 @@ class model_draw_list : public render_queue<model_draw_list, queued_buffer_draw>
 	SCP_vector<insignia_draw_data> Insignias;
 	SCP_vector<outline_draw> Outlines;
 
+	size_t _warpDrawCount = 0;
 	graphics::util::UniformBuffer _warpBuffer;	// hull image lattices of the transiting hulls in the list
 
 	void build_uniform_buffer();
@@ -292,6 +293,7 @@ public:
 	model_draw_list& operator=(const model_draw_list&) = delete;
 
 	void init();
+	void reset();
 
 	void add_buffer_draw(const model_material *render_material, const indexed_vertex_source *vert_src, const vertex_buffer *buffer, size_t texi, uint tmap_flags);
 

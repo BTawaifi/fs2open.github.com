@@ -317,15 +317,6 @@ bool VulkanPostProcessor::init(vk::Device device, vk::PhysicalDevice physDevice,
 			shutdown();
 			return false;
 		}
-
-		samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
-		try {
-			m_ctx.lensSampler = m_ctx.device.createSampler(samplerInfo);
-		} catch (const vk::SystemError& e) {
-			nprintf(("vulkan", "VulkanPostProcessor: Failed to create lens sampler: %s\n", e.what()));
-			shutdown();
-			return false;
-		}
 	}
 
 	// Tonemap (blitToSwapChain) and output-encode UBO data comes from the shared
@@ -407,10 +398,11 @@ void VulkanPostProcessor::shutdown()
 			m_ctx.mipmapSampler = nullptr;
 		}
 
-		if (m_ctx.lensSampler) {
-			m_ctx.device.destroySampler(m_ctx.lensSampler);
-			m_ctx.lensSampler = nullptr;
+		if (m_lensSampler) {
+			m_ctx.device.destroySampler(m_lensSampler);
+			m_lensSampler = nullptr;
 		}
+		m_lensSamplerAttempted = false;
 
 		if (m_ctx.linearSampler) {
 			m_ctx.device.destroySampler(m_ctx.linearSampler);
@@ -847,6 +839,24 @@ void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd) const
 		return;
 	}
 
+	// Do not make a warp-only sampler a requirement of starting the renderer.
+	if (!m_lensSamplerAttempted) {
+		m_lensSamplerAttempted = true;
+		vk::SamplerCreateInfo samplerInfo;
+		samplerInfo.magFilter = vk::Filter::eLinear;
+		samplerInfo.minFilter = vk::Filter::eLinear;
+		samplerInfo.mipmapMode = vk::SamplerMipmapMode::eLinear;
+		samplerInfo.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+		samplerInfo.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+		samplerInfo.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+		samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
+		try {
+			m_lensSampler = m_ctx.device.createSampler(samplerInfo);
+		} catch (const vk::SystemError& e) {
+			nprintf(("vulkan", "Warp lens sampler unavailable; using the bloom mipmap sampler: %s\n", e.what()));
+		}
+	}
+
 	// A warp bubble filters its source over the area one screen pixel sees, so it reads a copy with all mip levels.
 	const vk::Extent2D extent = m_ctx.sceneExtent;
 	uint32_t levels = 1;
@@ -896,7 +906,7 @@ void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd) const
 vk::DescriptorImageInfo VulkanPostProcessor::getLensSourceTextureInfo() const
 {
 	if (m_lensSource.view && m_lensSourceFrame == Framecount) {
-		return {m_ctx.lensSampler, m_lensSource.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+		return {m_lensSampler ? m_lensSampler : m_ctx.mipmapSampler, m_lensSource.view, vk::ImageLayout::eShaderReadOnlyOptimal};
 	}
 	return getSceneEffectTextureInfo();
 }

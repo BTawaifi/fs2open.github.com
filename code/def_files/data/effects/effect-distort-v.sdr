@@ -11,8 +11,10 @@ layout(location = 6) in float vertRadius;
 layout(location = 0) out vec4 fragTexCoord;
 layout(location = 1) out vec4 fragColor;
 layout(location = 2) out float fragOffset;
+#ifdef FLAG_ALCUBIERRE
 layout(location = 3) out vec3 warpViewRay;
 layout(location = 4) out vec2 warpProj;
+#endif
 #else
 in vec4 vertPosition;
 in vec4 vertTexCoord;
@@ -21,8 +23,10 @@ in float vertRadius;
 out vec4 fragTexCoord;
 out vec4 fragColor;
 out float fragOffset;
+#ifdef FLAG_ALCUBIERRE
 out vec3 warpViewRay;
 out vec2 warpProj;
+#endif
 #endif
 
 #ifdef VULKAN
@@ -44,6 +48,8 @@ uniform genericData {
 	float window_width;
 	float window_height;
 	float use_offset;
+
+#ifdef FLAG_ALCUBIERRE
 	float warp_bubble;
 
 	vec4 warp_anchor;
@@ -60,12 +66,15 @@ uniform genericData {
 	vec4 warp_buf_b;   // x bubble clock of the turn-on, y of the turn-off
 	vec4 warp_buf_c[32]; // defender centre at bubble clock - age[k], relative to the field-frame origin; w matched flow
 	vec4 warp_buf_t;     // x age in seconds of the last of the fine samples (the first 20 are equally spaced from age 0 to it, the other 12 up to warp_buf_a.w)
+#endif
 };
 
 void main()
 {
 	gl_Position = projMatrix * modelViewMatrix * vertPosition;
 	fragOffset = vertRadius * use_offset;
+
+#ifdef FLAG_ALCUBIERRE
 	fragTexCoord = vertTexCoord;
 	warpViewRay = vec3(0.0, 0.0, 1.0);
 	warpProj = vec2(projMatrix[2][2], projMatrix[3][2]);
@@ -78,5 +87,8 @@ void main()
 		gl_Position = vec4(clip, plane.z / plane.w, 1.0);
 		warpViewRay.xy = (clip + projMatrix[2].xy) / vec2(projMatrix[0][0], projMatrix[1][1]);
 	}
+#else
+	fragTexCoord = vec4(vertTexCoord.xyz, 0.0);
+#endif
 	fragColor = vertColor;
 }

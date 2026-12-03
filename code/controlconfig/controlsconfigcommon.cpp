@@ -23,6 +23,7 @@
 #include "io/key.h"
 #include "io/mouse.h"
 #include "localization/localize.h"
+#include "mod_table/mod_table.h"
 #include "options/Option.h"
 #include "osapi/dialogs.h"
 #include "parse/parselo.h"
@@ -291,7 +292,7 @@ void control_config_common_init_bindings() {
 	(COMMS_MENU_SELECT,                                              -1, -1, COMPUTER_TAB, 1885, "Communication Menu Select",    CC_TYPE_TRIGGER)
 
 	// Alcubierre static metric buffer (unbound by default: it does nothing in retail data)
-	(BRACE_METRIC_BUFFER,                                            -1, -1, SHIP_TAB, 0, "Brace Metric Buffer",                 CC_TYPE_TRIGGER)
+	(BRACE_METRIC_BUFFER,                                            -1, -1, SHIP_TAB, 0, "Brace Metric Buffer",                 CC_TYPE_TRIGGER, !Enable_alcubierre_interfaces)
 
 	.end();	// Builder
 
@@ -804,6 +805,10 @@ void control_config_common_init()
 	// preset we're currently using for .plr and .csg
 	// Load controlconfigdefaults.tbl overrides and mod presets
 	control_config_common_load_overrides();
+	// Keep the slot for pilot data; stock control menus must not expose the action.
+	if (!Enable_alcubierre_interfaces) {
+		Control_config[BRACE_METRIC_BUFFER].disabled = true;
+	}
 
 	// load player presets
 	load_preset_files();

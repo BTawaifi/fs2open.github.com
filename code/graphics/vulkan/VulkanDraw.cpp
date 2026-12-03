@@ -1392,9 +1392,16 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 		DescriptorWriter writer;
 		writer.reset(descManager->getDevice(), descManager->getFallbacks());
 
+		const bool modelWarp = config.shaderType == SDR_TYPE_MODEL &&
+			(config.shaderFlags & MODEL_SDR_FLAG_HULL_OPTICS) != 0;
+
 		// Bind pending UBOs for a given descriptor set
 		auto bindPendingUBOs = [&](DescriptorSetIndex targetSet) {
 			for (const auto& entry : VulkanDescriptorManager::getUniformBindings(targetSet)) {
+				// Keep the writer's dummy binding for variants which cannot use ModelWarp.
+				if (entry.blockType == uniform_block_type::ModelWarp && !modelWarp) {
+					continue;
+				}
 				vk::DescriptorBufferInfo bufInfo;
 				const auto& pending = m_pendingUniformBindings[static_cast<size_t>(entry.blockType)];
 				if (pending.valid) {
@@ -1424,7 +1431,10 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 		// whole buffer, so any non-zero dynamic offset would push offset+range past the end of it.
 		uint32_t materialDynOffsets[MATERIAL_DYNAMIC_OFFSET_COUNT] = {};
 		materialDynOffsets[MaterialDynamicSlot::ModelData] = dynOffsetOf(uniform_block_type::ModelData);
-		materialDynOffsets[MaterialDynamicSlot::ModelWarp] = dynOffsetOf(uniform_block_type::ModelWarp);
+		// The shared pipeline layout still reserves an offset; it stays zero for non-warp draws.
+		if (modelWarp) {
+			materialDynOffsets[MaterialDynamicSlot::ModelWarp] = dynOffsetOf(uniform_block_type::ModelWarp);
+		}
 
 		uint32_t perDrawDynOffsets[PERDRAW_DYNAMIC_OFFSET_COUNT] = {};
 		perDrawDynOffsets[PerDrawDynamicSlot::GenericData] = dynOffsetOf(uniform_block_type::GenericData);
@@ -1487,10 +1497,12 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 			const auto& md = m_pendingUniformBindings[static_cast<size_t>(uniform_block_type::ModelData)];
 			const auto& dg = m_pendingUniformBindings[static_cast<size_t>(uniform_block_type::DecalGlobals)];
 			// Like ModelData, ModelWarp is dynamic: its offset travels in materialDynOffsets.
-			const auto& mw = m_pendingUniformBindings[static_cast<size_t>(uniform_block_type::ModelWarp)];
-			matInputs.uboHandle[2] = mw.bufferHandle.value();
-			matInputs.uboOffset[2] = 0;
-			matInputs.uboSize[2] = mw.size; matInputs.uboValid[2] = mw.valid;
+			if (modelWarp) {
+				const auto& mw = m_pendingUniformBindings[static_cast<size_t>(uniform_block_type::ModelWarp)];
+				matInputs.uboHandle[2] = mw.bufferHandle.value();
+				matInputs.uboSize[2] = mw.size;
+				matInputs.uboValid[2] = mw.valid;
+			}
 			matInputs.uboHandle[0] = md.bufferHandle.value();
 			matInputs.uboOffset[0] = 0;
 			matInputs.uboSize[0] = md.size; matInputs.uboValid[0] = md.valid;

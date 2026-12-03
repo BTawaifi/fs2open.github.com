@@ -463,6 +463,15 @@ struct effect_data {
 	float pad2[2];
 };
 
+// Ordinary distortion keeps the legacy 16-byte std140 block.
+struct effect_distort_stock_data {
+	float window_width;
+	float window_height;
+	float use_offset;
+	float pad;
+};
+static_assert(sizeof(effect_distort_stock_data) == 16, "stock distortion UBO size");
+
 struct effect_distort_data {
 	float window_width;
 	float window_height;

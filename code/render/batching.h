@@ -202,6 +202,5 @@ void batching_add_tri(int texture, vertex *verts, primitive_batch* batch);
 void batching_render_all(bool render_distortions = false);
 
 // Builds the pipelines of the warp bubble lens and of the layered emitters once, with zero-area draws.
-void batching_prewarm_alcubierre();
 
 void batching_shutdown();

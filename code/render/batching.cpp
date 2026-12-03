@@ -108,9 +108,11 @@ void batching_init_buffer(primitive_batch_buffer *buffer, primitive_type prim_ty
 }
 
 static float Batching_tint[3] = {1.0f, 1.0f, 1.0f};
+static int Batching_tint_depth = 0;
 
 batching_tint_scope::batching_tint_scope(float red, float green, float blue)
 {
+	++Batching_tint_depth;
 	for (int i = 0; i < 3; ++i) {
 		Previous[i] = Batching_tint[i];
 	}
@@ -121,6 +123,7 @@ batching_tint_scope::batching_tint_scope(float red, float green, float blue)
 
 batching_tint_scope::~batching_tint_scope()
 {
+	--Batching_tint_depth;
 	for (int i = 0; i < 3; ++i) {
 		Batching_tint[i] = Previous[i];
 	}
@@ -129,6 +132,16 @@ batching_tint_scope::~batching_tint_scope()
 void batching_determine_blend_color(color *clr, int texture, float alpha)
 {
 	gr_alpha_blend blend_mode = material_determine_blend_mode(texture, true);
+
+	if (Batching_tint_depth == 0) {
+		const int value = fl2i(255.0f * alpha);
+		if (blend_mode == ALPHA_BLEND_ADDITIVE) {
+			gr_init_alphacolor(clr, value, value, value, 255);
+		} else {
+			gr_init_alphacolor(clr, 255, 255, 255, value);
+		}
+		return;
+	}
 
 	if ( blend_mode == ALPHA_BLEND_ADDITIVE ) {
 		gr_init_alphacolor(clr, fl2i(255.0f*alpha*Batching_tint[0]), fl2i(255.0f*alpha*Batching_tint[1]), fl2i(255.0f*alpha*Batching_tint[2]), 255);
@@ -158,13 +171,12 @@ batching_emitter_scope::~batching_emitter_scope()
 static constexpr int ENTRY_MAPS = 2;
 static int Entry_owner_ids[ENTRY_MAPS] = {-1, -1};
 static int Entry_owner_frame = -1;
+static int Layered_batch_frame = -1;
+static int Straddler_batch_frame = -1;
 
 static batch_layer batching_layer_of_points(const vec3d* points, int count, float radius)
 {
 	batch_layer result;
-	if ( !shipfx_alcubierre_has_fields() ) {
-		return result;
-	}
 	int straddle = -1;
 	const int kind = shipfx_alcubierre_classify_points(points, count, radius, Batching_emitter_owner, &straddle);
 	if ( kind == 0 ) {
@@ -204,13 +216,14 @@ static batch_layer batching_layer_of_points(const vec3d* points, int count, floa
 
 batch_layer batching_layer_of(const vec3d& centre, float radius)
 {
+	if (!shipfx_alcubierre_has_fields()) {
+		return {};
+	}
 	vec3d points[9];
-	if ( shipfx_alcubierre_has_fields() ) {
-		// What a viewer sees of a sprite larger than the view is the part inside it, and only that part is layered.
-		const int visible = shipfx_alcubierre_visible_sprite_points(centre, radius, points);
-		if ( visible > 0 ) {
-			return batching_layer_of_points(points, visible, 0.0f);
-		}
+	// What a viewer sees of a sprite larger than the view is the part inside it, and only that part is layered.
+	const int visible = shipfx_alcubierre_visible_sprite_points(centre, radius, points);
+	if (visible > 0) {
+		return batching_layer_of_points(points, visible, 0.0f);
 	}
 	points[0] = centre;
 	for (int axis = 0; axis < 3; ++axis) {
@@ -224,6 +237,9 @@ batch_layer batching_layer_of(const vec3d& centre, float radius)
 
 batch_layer batching_layer_of(const vec3d& start, const vec3d& end, float radius)
 {
+	if (!shipfx_alcubierre_has_fields()) {
+		return {};
+	}
 	vec3d points[5];
 	vm_vec_avg(&points[0], &start, &end);
 	points[1] = start;
@@ -235,6 +251,9 @@ batch_layer batching_layer_of(const vec3d& start, const vec3d& end, float radius
 
 batch_layer batching_layer_of_vertices(const vertex* verts, int count)
 {
+	if (!shipfx_alcubierre_has_fields()) {
+		return {};
+	}
 	vec3d points[4];
 	count = std::min(count, 4);
 	for (int i = 0; i < count; ++i) {
@@ -269,6 +288,12 @@ primitive_batch* batching_find_batch(int texture, batch_info::material_type mate
 	query.warp_slot = warp_slot;
 	query.layer = layer.layer;
 	query.entry_id = layer.entry_id;
+	if (layer.layer != 0) {
+		Layered_batch_frame = Framecount;
+		if (layer.layer == 2) {
+			Straddler_batch_frame = Framecount;
+		}
+	}
 
 	SCP_map<batch_info, primitive_batch>::iterator iter = Batching_primitives.find(query);
 
@@ -1288,6 +1313,7 @@ static auto LensResOption __UNUSED = options::OptionBuilder<int>("Graphics.Alcub
                      .default_val(1)
                      .bind_to(&Lens_res_option)
                      .importance(55)
+                     .flags({options::OptionFlags::AlcubierreInterface})
                      .finish();
 
 // coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
@@ -1300,6 +1326,7 @@ static auto LensCoverOption __UNUSED = options::OptionBuilder<int>("Graphics.Alc
                      .default_val(15)
                      .bind_to(&Lens_cover_option)
                      .importance(54)
+                     .flags({options::OptionFlags::AlcubierreInterface})
                      .finish();
 
 static int batching_lens_res_mode()
@@ -1519,10 +1546,10 @@ static int batching_lens_tile_count()
 // whole render target. The bands are an even number of rows tall, which keeps the 2 x 2 pixel quads of the screen-space
 // derivatives whole; every pixel belongs to exactly one band.
 static void batching_render_lens_tiles(distortion_material* material_def, const primitive_batch_item* item, vertex_layout* layout,
-	gr_buffer_handle buffer_num, bool bubble)
+	gr_buffer_handle buffer_num)
 {
-	AlcubierreSlowStep slow_step(bubble ? "lens final pass" : "distortion pass");
-	const int tiles = bubble ? batching_lens_tile_count() : 1;
+	AlcubierreSlowStep slow_step("lens final pass");
+	const int tiles = batching_lens_tile_count();
 	const int height = gr_screen.max_h;
 	if (tiles <= 1 || height < 2 * tiles) {
 		gr_render_primitives_distortion(material_def, PRIM_TYPE_TRIS, layout, (int)item->offset, (int)item->n_verts, buffer_num);
@@ -1563,16 +1590,18 @@ void batching_render_batch_item(primitive_batch_item* item,
 		distortion_material material_def;
 
 		material_set_distortion(&material_def, item->batch_item_info.texture, item->batch_item_info.thruster);
-		const bool bubble = item->batch_item_info.mat_type == batch_info::WARP_BUBBLE;
-		if (bubble) {
-			material_def.set_warp_bubble(batching_get_warp_bubble_view(item->batch_item_info.warp_slot));
+		if (item->batch_item_info.mat_type == batch_info::DISTORTION) {
+			gr_render_primitives_distortion(&material_def, PRIM_TYPE_TRIS, layout, (int)item->offset, (int)item->n_verts, buffer_num);
+			return;
 		}
-		alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_LENS_DRAW, bubble ? alcubierre_perf::GPU_LENS : -1);
-		const AlcubierreBubbleView* view = bubble ? batching_get_warp_bubble_view(item->batch_item_info.warp_slot) : nullptr;
-		const bool loose = bubble && alcubierre_lens_config().mode == 3 && batching_lens_use_loose(item->batch_item_info.warp_slot, view);
-		const bool adaptive = bubble && alcubierre_lens_config().mode == 3 && batching_lens_res_mode() == 1;
+
+		const AlcubierreBubbleView* view = batching_get_warp_bubble_view(item->batch_item_info.warp_slot);
+		material_def.set_warp_bubble(view);
+		alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_LENS_DRAW, alcubierre_perf::GPU_LENS);
+		const bool loose = alcubierre_lens_config().mode == 3 && batching_lens_use_loose(item->batch_item_info.warp_slot, view);
+		const bool adaptive = alcubierre_lens_config().mode == 3 && batching_lens_res_mode() == 1;
 		const int gpu_query = adaptive ? batching_lens_gpu_begin() : -1;
-		const int lens_map = bubble ? batching_get_lens_map() : -1;
+		const int lens_map = batching_get_lens_map();
 		if (lens_map >= 0 && batching_render_lens_map(item, prim_type, layout, buffer_num, lens_map)) {
 			material_set_distortion(&material_def, lens_map, false);
 			material_def.set_warp_bubble(view);
@@ -1582,7 +1611,7 @@ void batching_render_batch_item(primitive_batch_item* item,
 			material_def.set_lens_pass(batching_entry_map_ready() ? 4 : 2, map_w, map_h, batching_lens_tolerance(loose));
 			material_def.set_lens_effort(batching_lens_effort());
 		}
-		batching_render_lens_tiles(&material_def, item, layout, buffer_num, bubble);
+		batching_render_lens_tiles(&material_def, item, layout, buffer_num);
 		batching_lens_gpu_end(gpu_query);
 	} else if ( item->batch_item_info.mat_type == batch_info::FLAT_OPAQUE) {
 		batched_bitmap_material material_def;
@@ -1893,120 +1922,6 @@ void batching_render_buffer(primitive_batch_buffer *buffer)
 	buffer->items.clear();
 }
 
-// The emitter pipelines that draw a straddler (layer filter 1 beyond the entry, 2 nearer) differ from the unfiltered
-// ones. Each is drawn once as a zero-area triangle against an entry map.
-static void batching_prewarm_layered_emitters(int entry_map)
-{
-	static gr_buffer_handle buffer;
-	if (entry_map < 0) {
-		return;
-	}
-	const batch_vertex vertex = batching_warp_quad_vertex(0.5f, 0.5f, 0.0f);
-	const batch_vertex vertices[3] = {vertex, vertex, vertex};
-	buffer = gr_create_buffer(BufferType::Vertex, BufferUsageHint::Static);
-	gr_update_buffer_data(buffer, sizeof(vertices), vertices);
-
-	const batch_info::material_type types[3] = {batch_info::VOLUME_EMISSIVE, batch_info::FLAT_OPAQUE, batch_info::FLAT_EMISSIVE};
-	for (batch_info::material_type type : types) {
-		batch_info info(type, -1, PRIM_TYPE_TRIS, false);
-		vertex_layout layout;
-		batching_setup_vertex_layout(&layout, batching_determine_vertex_layout(&info));
-		for (int filter = 1; filter <= 2; ++filter) {
-			if (type == batch_info::VOLUME_EMISSIVE) {
-				particle_material material_def;
-				material_set_unlit_volume(&material_def, -1, false);
-				material_def.set_velocity_output(true);
-				material_def.set_layer_filter(filter, entry_map);
-				gr_render_primitives_particle(&material_def, PRIM_TYPE_TRIS, &layout, 0, 3, buffer);
-			} else {
-				batched_bitmap_material material_def;
-				if (type == batch_info::FLAT_OPAQUE) {
-					material_set_batched_opaque_bitmap(&material_def, -1, 2.0f);
-				} else {
-					material_set_batched_bitmap(&material_def, -1, 1.0f, 2.0f);
-				}
-				material_def.set_velocity_output(true);
-				material_def.set_layer_filter(filter, entry_map);
-				gr_render_primitives_batched(&material_def, PRIM_TYPE_TRIS, &layout, 0, 3, buffer);
-			}
-		}
-	}
-}
-
-// Draws one zero-area warp bubble triangle through the same path as a real bubble (the lens map pass and the scene
-// pass), once, so that the pipelines or shader programs the lens needs exist before the first bubble appears.
-void batching_prewarm_alcubierre()
-{
-	static bool done = false;
-	static gr_buffer_handle buffer;
-	if (done || !shipfx_alcubierre_possible() || !gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
-		return;
-	}
-	done = true;
-	AlcubierreSlowStep slow_step("lens prewarm");
-
-	batch_info info(batch_info::WARP_BUBBLE, -1, PRIM_TYPE_TRIS, false);
-	info.warp_slot = 0;
-	vertex_layout layout;
-	batching_setup_vertex_layout(&layout, batching_determine_vertex_layout(&info));
-
-	const batch_vertex vertex = batching_warp_quad_vertex(0.5f, 0.5f, 0.0f);
-	const batch_vertex vertices[3] = {vertex, vertex, vertex};
-	buffer = gr_create_buffer(BufferType::Vertex, BufferUsageHint::Static);
-	gr_update_buffer_data(buffer, sizeof(vertices), vertices);
-
-	primitive_batch_item item;
-	item.batch_item_info = info;
-	item.offset = 0;
-	item.n_verts = 3;
-	item.batch = nullptr;
-	batching_render_batch_item(&item, &layout, PRIM_TYPE_TRIS, buffer);
-
-	// The passes that draw into a target of their own (the lens map and the entry map), and the passes that read them
-	// (2 and 4), use pipelines the draw above does not create.
-	if (alcubierre_lens_config().mode != 3) {
-		return;
-	}
-	const int lens_map = batching_get_lens_map();
-	if (lens_map >= 0 && batching_render_lens_map(&item, PRIM_TYPE_TRIS, &layout, buffer, lens_map)) {
-		// The full-resolution passes read the lens map as a texture.
-		int map_w = 0, map_h = 0;
-		bm_get_info(lens_map, &map_w, &map_h);
-		for (int pass = 2; pass <= 4; pass += 2) {
-			distortion_material material_def;
-			material_set_distortion(&material_def, lens_map, false);
-			material_def.set_warp_bubble(batching_get_warp_bubble_view(item.batch_item_info.warp_slot));
-			material_def.set_lens_pass(pass, map_w, map_h);
-			gr_render_primitives_distortion(&material_def, PRIM_TYPE_TRIS, &layout, 0, 3, buffer);
-		}
-	}
-	for (int index = 0; index < ENTRY_MAPS; ++index) {
-		const int entry_map = batching_get_entry_map(index);
-		if (entry_map < 0) {
-			continue;
-		}
-		int entry_w = 0, entry_h = 0;
-		bm_get_info(entry_map, &entry_w, &entry_h);
-		const matrix4 scene_projection = gr_projection_matrix;
-		const matrix4 scene_last_projection = gr_last_projection_matrix;
-		Render_target_returns_to_scene = true;
-		if (bm_set_render_target(entry_map, 0)) {
-			distortion_material material_def;
-			material_set_distortion(&material_def, item.batch_item_info.texture, false);
-			material_def.set_blend_mode(ALPHA_BLEND_NONE);
-			material_def.set_depth_mode(ZBUFFER_TYPE_NONE);
-			material_def.set_warp_bubble(batching_get_warp_bubble_view(item.batch_item_info.warp_slot));
-			material_def.set_lens_pass(3, entry_w, entry_h);
-			gr_restore_projection_matrices(scene_projection, scene_last_projection);
-			gr_render_primitives_distortion(&material_def, PRIM_TYPE_TRIS, &layout, 0, 3, buffer);
-			bm_set_render_target(-1);
-			gr_restore_projection_matrices(scene_projection, scene_last_projection);
-		}
-		Render_target_returns_to_scene = false;
-	}
-	batching_prewarm_layered_emitters(batching_get_entry_map(0));
-}
-
 static void batching_flush_phase(int phase)
 {
 	if (phase == 0) {
@@ -2015,7 +1930,7 @@ static void batching_flush_phase(int phase)
 		}
 		Straddler_frame = -1;
 		Entry_map_ready = false;
-		const size_t straddler_vertices = batching_straddler_vertices();
+		const size_t straddler_vertices = Straddler_batch_frame == Framecount ? batching_straddler_vertices() : 0;
 		if (straddler_vertices > 0) {
 			// Every straddled field needs its map; if one cannot be traced, the straddlers are all drawn whole.
 			bool all_ready = true;
@@ -2053,11 +1968,12 @@ void batching_render_all(bool render_distortions)
 
 	if (render_distortions) {
 		batching_lens_gpu_poll();
-		batching_prewarm_alcubierre();
 		// Emitters that are outside every field are drawn over the lenses, unbent.
-		const int flush2_query = alcubierre_perf::gpu_begin();
-		batching_flush_phase(2);
-		alcubierre_perf::gpu_end(alcubierre_perf::GPU_FLUSH2, flush2_query);
+		if (Layered_batch_frame == Framecount) {
+			const int flush2_query = alcubierre_perf::gpu_begin();
+			batching_flush_phase(2);
+			alcubierre_perf::gpu_end(alcubierre_perf::GPU_FLUSH2, flush2_query);
+		}
 		gr_scene_depth_has_forward_hulls = false;
 		Entry_map_ready = false;
 		Straddler_frame = -1;

@@ -275,10 +275,8 @@ bool obj_queue_render(object* obj, model_draw_list* scene);
 
 // Draws the transiting Alcubierre hulls queued by obj_render_queue_all(); called after the distortion pass.
 void obj_render_alcubierre_hulls();
-void obj_render_prewarm_reset();
 
 // Draws one empty-image transiting hull of each loaded ship class so that the pipelines of a transit exist (once per mission).
-void obj_prewarm_alcubierre_hulls();
 
 //Sorts and renders all the ojbects
 void obj_render_all(const std::function<void(object*)>& render_function, bool* render_viewer_last );

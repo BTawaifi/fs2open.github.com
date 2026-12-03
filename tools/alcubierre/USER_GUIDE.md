@@ -51,6 +51,20 @@ little or no damage. A warp still forming on top of a braced ship is cut off.
 
 **Your controls**
 
+These controls, the advanced options, and the automatically added HUD gauge are available when the active mod
+opts in. The supplied Alcubierre mods do so. For a manual mod setup, add the following in a file such as
+`data/tables/alcubierre-interfaces-mod.tbm`:
+
+```text
+#GAME SETTINGS
+$Enable Alcubierre Interfaces: YES
+#END
+```
+
+Without this flag the stock controls and options lists stay unchanged, and the engine does not claim the
+`alcubierre-brace` SEXP name from Lua mods. A specifically tabled `+Metric Buffer:` HUD gauge is still supported;
+the opt-in does not create a metric buffer on ships without a buffer table entry.
+
 | What | Where | Default |
 | --- | --- | --- |
 | Brace by hand | Options → Controls → Ship tab → `Brace Metric Buffer` | not bound to a key |
@@ -78,7 +92,7 @@ instead: in `build\alcubierre-run\alcubierre-campaign\data\tables\!alcubierre-ca
 `$Alcubierre Buffer:` line and the `+Capacity`, `+Duration`, `+Energy Drain`, `+Lockout` lines under each fighter and
 bomber class (back up the file first). AI ships of those classes lose their buffer too.
 
-**Mission designers:** SEXP `alcubierre-brace <ship> [<enable-auto> [<brace-now>]]` braces a ship, turns its automatic
+**Mission designers:** In a mod that opts in as above, the native SEXP `alcubierre-brace <ship> [<enable-auto> [<brace-now>]]` braces a ship, turns its automatic
 bracing on or off, and with `brace-now` false releases a brace without lockout.
 
 ## 3. Put the warp in another mod
@@ -131,10 +145,10 @@ into your mod, then add a table whose name starts with `!` (so it loads last), f
 
 $Name: GTD Orion
 +nocreate
-$Warpin type: Alcubierre
+$Warpin type: FSO::Alcubierre
 $Warpin Start Sound: alcubierre_charge
 $Warpin End Sound: alcubierre_release
-$Warpout type: Alcubierre
+$Warpout type: FSO::Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 $Alcubierre Buffer: YES
@@ -148,7 +162,7 @@ $Alcubierre Buffer: YES
 
 `+nocreate` skips a class the loaded mods do not have. Buffer fields: `+Capacity` (energy the buffer can cancel),
 `+Duration` (3 to 5 s, default 4), `+Energy Drain` (default 0), `+Lockout` (default 25 s), `+Cooldown` (default 2 s).
-Leave out the `$Alcubierre Buffer:` block for no buffer. `$Warpin type: Alcubierre` also works on a species or on a
+Leave out the `$Alcubierre Buffer:` block for no buffer. `$Warpin type: FSO::Alcubierre` also works on a species or on a
 single ship in a mission.
 
 ## 4. Share it with the community

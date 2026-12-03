@@ -8,6 +8,8 @@
  *
 */
 
+#include <cmath>
+
 #include <csetjmp>
 #include <algorithm>
 
@@ -3223,34 +3225,42 @@ static void parse_ship_values(ship_info* sip, const bool is_template, const bool
 	// Alcubierre static metric buffer (tools/alcubierre/MODEL.md section 13). Absent block: the ship has none.
 	if (optional_string("$Alcubierre Buffer:")) {
 		stuff_boolean(&sip->alcubierre_buffer);
+		const auto read_finite = [sip](const char* field, float& value, float fallback) {
+			stuff_float(&value);
+			if (!std::isfinite(value)) {
+				Warning(LOCATION, "Non-finite Alcubierre buffer %s for ship class %s; using %.2f.",
+					field, sip->name, static_cast<double>(fallback));
+				value = fallback;
+			}
+		};
 		if (optional_string("+Capacity:")) {
-			stuff_float(&sip->alcubierre_buffer_capacity);
+			read_finite("capacity", sip->alcubierre_buffer_capacity, 0.0f);
 			if (sip->alcubierre_buffer_capacity < 0.0f) {
 				Warning(LOCATION, "Alcubierre buffer capacity of ship class %s must not be negative; using 0.", sip->name);
 				sip->alcubierre_buffer_capacity = 0.0f;
 			}
 		}
 		if (optional_string("+Duration:")) {
-			stuff_float(&sip->alcubierre_buffer_duration);
+			read_finite("duration", sip->alcubierre_buffer_duration, 4.0f);
 			if (sip->alcubierre_buffer_duration < 3.0f || sip->alcubierre_buffer_duration > 5.0f) {
 				Warning(LOCATION, "Alcubierre buffer duration of ship class %s must be between 3 and 5 seconds; clamping.", sip->name);
 				CLAMP(sip->alcubierre_buffer_duration, 3.0f, 5.0f);
 			}
 		}
 		if (optional_string("+Energy Drain:")) {
-			stuff_float(&sip->alcubierre_buffer_energy_drain);
+			read_finite("energy drain", sip->alcubierre_buffer_energy_drain, 0.0f);
 			if (sip->alcubierre_buffer_energy_drain < 0.0f) {
 				sip->alcubierre_buffer_energy_drain = 0.0f;
 			}
 		}
 		if (optional_string("+Lockout:")) {
-			stuff_float(&sip->alcubierre_buffer_lockout);
+			read_finite("lockout", sip->alcubierre_buffer_lockout, 25.0f);
 			if (sip->alcubierre_buffer_lockout < 0.0f) {
 				sip->alcubierre_buffer_lockout = 0.0f;
 			}
 		}
 		if (optional_string("+Cooldown:")) {
-			stuff_float(&sip->alcubierre_buffer_cooldown);
+			read_finite("cooldown", sip->alcubierre_buffer_cooldown, 2.0f);
 			if (sip->alcubierre_buffer_cooldown < 0.0f) {
 				sip->alcubierre_buffer_cooldown = 0.0f;
 			}
@@ -21481,6 +21491,14 @@ void ship_render_batch_thrusters(object *obj, float intensity, const AlcubierreH
 				vm_vec_unrotate(&end, &tmpend, &obj->orient);
 				vm_vec_add2(&end, &obj->pos);
 
+				int bmap_frame = mtp->tex_id;
+				if(mtp->tex_nframes > 0)
+					bmap_frame += bm_get_anim_frame(mtp->tex_id, i2fl(timestamp_since(start_time)) / MILLISECONDS_PER_SECOND, 0.0f, true);
+				if (!hull_optics) {
+					batching_add_beam(bmap_frame, &start, &end, rad, 1.0f);
+					continue;
+				}
+
 				float hull_image_brightness = 1.0f;
 				float end_brightness = 1.0f;
 				float start_tint[3];
@@ -21492,13 +21510,8 @@ void ship_render_batch_thrusters(object *obj, float intensity, const AlcubierreH
 				batching_tint_scope hull_tint(0.5f * (start_tint[0] + end_tint[0]), 0.5f * (start_tint[1] + end_tint[1]),
 					0.5f * (start_tint[2] + end_tint[2]));
 
-				int bmap_frame = mtp->tex_id;
-				if(mtp->tex_nframes > 0)
-					bmap_frame += bm_get_anim_frame(mtp->tex_id, i2fl(timestamp_since(start_time)) / MILLISECONDS_PER_SECOND, 0.0f, true);
 
-				//man_thruster_renderer *mtr = man_thruster_get_slot(bmap_frame);
-				//mtr->man_batcher.add_allocate(1);
-				//mtr->man_batcher.draw_beam(&start, &end, rad, 1.0f);
+
 				batching_add_beam(bmap_frame, &start, &end, rad, 0.5f * (hull_image_brightness + end_brightness));
 			}
 		}
@@ -21797,8 +21810,9 @@ void ship_render(object* obj, model_draw_list* scene)
 		hull_warp = warp_shipp->is_arriving(ship::warpstage::BOTH, true) ?
 			warp_shipp->warpin_effect.get() : warp_shipp->warpout_effect.get();
 	}
-	const AlcubierreHullOptics* hull_optics = shipfx_alcubierre_hull_optics(hull_warp);
-	if (!hull_optics) {
+	const bool has_transits = shipfx_alcubierre_has_transits();
+	const AlcubierreHullOptics* hull_optics = has_transits ? shipfx_alcubierre_hull_optics(hull_warp) : nullptr;
+	if (has_transits && !hull_optics) {
 		hull_optics = shipfx_alcubierre_arrived_hull_optics(obj);
 	}
 	if (hull_optics && !hull_optics->any_image) {
@@ -21864,8 +21878,8 @@ void ship_render(object* obj, model_draw_list* scene)
 		
 	// The thruster plume follows thrust: it ramps down over the departure charge, is out while the field carries the
 	// ship and ramps up after arrival. Lights on the hull are not part of it.
-	const float plume_factor = shipfx_alcubierre_plume_factor(obj);
-	if (plume_factor > 0.0f && shipfx_alcubierre_image_set() == 0) {
+	const float plume_factor = has_transits ? shipfx_alcubierre_plume_factor(obj) : 1.0f;
+	if (plume_factor > 0.0f && (!has_transits || shipfx_alcubierre_image_set() == 0)) {
 		ship_render_batch_thrusters(obj, plume_factor, hull_optics);
 	}
 

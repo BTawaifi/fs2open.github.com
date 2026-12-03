@@ -524,11 +524,13 @@ vk::UniquePipeline VulkanPipelineManager::createPipeline(const PipelineConfig& c
 	pipelineInfo.basePipelineHandle = nullptr;
 	pipelineInfo.basePipelineIndex = -1;
 
-	char creation_text[384];
-	snprintf(creation_text, sizeof(creation_text), "%s [pass %llx attachments %u velocity %d depth %d write %d blend %d layout %zx]",
-		shader->description.c_str(), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(static_cast<VkRenderPass>(config.renderPass))),
-		config.colorAttachmentCount, config.writesVelocity ? 1 : 0, static_cast<int>(config.depthMode), config.depthWriteEnabled ? 1 : 0,
-		static_cast<int>(config.blendMode), config.vertexLayoutHash);
+	char creation_text[384] = {};
+	if (alcubierre_counters_enabled()) {
+		snprintf(creation_text, sizeof(creation_text), "%s [pass %llx attachments %u velocity %d depth %d write %d blend %d layout %zx]",
+			shader->description.c_str(), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(static_cast<VkRenderPass>(config.renderPass))),
+			config.colorAttachmentCount, config.writesVelocity ? 1 : 0, static_cast<int>(config.depthMode), config.depthWriteEnabled ? 1 : 0,
+			static_cast<int>(config.blendMode), config.vertexLayoutHash);
+	}
 	AlcubierreCreationNote creation_note("vulkan pipeline", creation_text);
 	try {
 		auto result = m_device.createGraphicsPipelineUnique(m_pipelineCache.get(), pipelineInfo);

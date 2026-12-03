@@ -1164,6 +1164,15 @@ void read_player_controls(object *objp, float frametime)
 				const auto& departure = Ships[objp->instance].warpout_effect;
 				if (departure && departure->isAlcubierre()) {
 					carried_by_field = true;
+					const auto& warp_flags = Ships[objp->instance].flags;
+					const bool effectless_departure = warp_flags[Ship::Ship_Flags::No_departure_warp] &&
+					    warp_flags[Ship::Ship_Flags::Depart_warp];
+					if (Player->control_mode != PCM_WARPOUT_STAGE1 &&
+					    !objp->flags[Object::Object_Flags::Should_be_dead] && !effectless_departure &&
+					    !shipfx_alcubierre_warpout_active(objp)) {
+						gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+						break;
+					}
 					if (Player->control_mode != PCM_WARPOUT_STAGE1 && !Warpout_forced && shipfx_alcubierre_charging(objp) &&
 						!ship_can_warp_full_check(&Ships[objp->instance])) {
 						HUD_sourced_printf(HUD_SOURCE_HIDDEN, "%s", NOX("Warp drive offline"));

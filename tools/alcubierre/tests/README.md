@@ -41,15 +41,22 @@ pwsh run_matrix.ps1 -OutRoot ..\..\..\build\alcubierre-perf-evidence\<batch>\che
 - Output: one folder per run (`t-<case>-<mode>-<api>[-old]-r<n>`), `valid.txt` per run, and `summary.md`: one table row per
   (case, api, mode, exe) with p50, p99, worst-1%, max, frames over 16.7 ms, stall frames (interval over 60 ms or `gpu_lens`
   over 50 ms) and PASS/FAIL of the median worst-1% against the target, then the energy table and the invalid runs.
+- Use a fresh or empty `-OutRoot` for each matrix. For a standalone `run_case.ps1`, use a fresh `-Tag` within the
+  output root. Existing evidence is never reused or overwritten.
 
 ## Validity checks (per run, new exe)
 
-A run is `INVALID` (listed, left out of the medians) when: the exe did not exit 0 or was killed; `perf.csv` has fewer than
+A run is `INVALID` (listed, left out of the medians) when: the runner throws, the exe did not exit 0, or the run timed
+out; `perf.csv` has fewer than
 100 lines; the engine log (`stdout.txt`, `-stdout_log`) has no `Alcubierre lens config:` line, or that line does not list a
 requested `ALCUBIERRE_*` variable (`ALCUBIERRE_LENS_RES=<mode>` is always required, `-EnvPairs` ones too); an overlay was
 requested but no `Shader: external source <file>` line shows the overlay shaders were loaded, or such lines show up without
-an overlay. The old exe has neither log line, so only the first two checks apply to it. `run_case.ps1` clears every
-`ALCUBIERRE_*` variable at start.
+an overlay. The old exe has neither log line, so only the runner, process and evidence checks apply to it.
+On timeout, the runner stops its own process tree and waits for the launched process to exit before removing the
+temporary profile or restoring the cache. Inherited `ALCUBIERRE_*` variables are cleared for the run and restored
+afterwards. A missing validity marker or a runner error excludes that run from the summary.
+
+The portable tooling regressions run without a game build: `pwsh -File test_runner.ps1` and `python test_mod_generator.py`.
 
 ## Iterating on shaders without building
 
@@ -128,7 +135,7 @@ The CPU reference: `pwsh ../reference/build.ps1 -NoRun` builds it, then `build/a
 
 `k1` to `k5` a small (Hercules) or medium (Fenris) ship warps in or out through a GTD Orion at rest (`k5`: it arrives inside the Orion's volume); `k6` the same wall as `k1` over a Hercules defender (fighter-scale wall on a fighter hull: the unbraced damage must equal the old executable's); `kf1`, `kf3` the camera follows the Orion; `kb1`, `kb3` the k scenes in a nebula; `m1` a capital wall over a capital hull, `m2` two capital bubbles near each other; `j5` the j1 wall seen from a camera at the braced cruiser, `j6` the same as a timing case (no frame captures); `j7` the player's own cruiser with the option `Game.AlcubierreAutoBrace` (`-Mode off` sets the option off), `j8` the same seen from the player's own view with the HUD drawn (the `Metric buffer` gauge); `radii` logs the model radius of the classes of the campaign buffer table (the ones the loaded mods define).
 
-`run_case.ps1 -OldTables` lays `ov_old/` (the test ship table without the `$Alcubierre Buffer:` blocks) over the mod for that run so that an executable from before the buffer batch can parse it: use it with `-Exe fs2_open_before_<batch>_AVX2.exe` for the old side of an A/B (the old side has no buffer, so only unbraced runs are comparable). An overlay laid with `-OverlayDir` stays in the mod's `data/effects` until it is removed by hand (`run_matrix.ps1` removes it unless it is given `-OverlayDir`): delete it before a run that must use the executable's embedded shaders.
+`run_case.ps1 -OldTables` lays `ov_old/` (the legacy test ship and mod-settings tables without the new warp spelling or opt-in fields) over the mod for that run so that an executable from before the buffer batch can parse it: use it with `-Exe fs2_open_before_<batch>_AVX2.exe` for the old side of an A/B (the old side has no buffer, so only unbraced runs are comparable). An overlay laid with `-OverlayDir` stays in the mod's `data/effects` until it is removed by hand (`run_matrix.ps1` removes it unless it is given `-OverlayDir`): delete it before a run that must use the executable's embedded shaders.
 
 The `Alcubierre buffer: end` lines carry `flow peak` (the largest matched flow of the brace, in units of c); the crossing lines carry the strain, the hull damage, `s_min`, the demand against the capacity and the shove.
 
