@@ -290,6 +290,9 @@ void control_config_common_init_bindings() {
 	(COMMS_MENU_MOVE_DOWN,                                           -1, -1, COMPUTER_TAB, 1884, "Communication Menu Move Down", CC_TYPE_TRIGGER)
 	(COMMS_MENU_SELECT,                                              -1, -1, COMPUTER_TAB, 1885, "Communication Menu Select",    CC_TYPE_TRIGGER)
 
+	// Alcubierre static metric buffer (unbound by default: it does nothing in retail data)
+	(BRACE_METRIC_BUFFER,                                            -1, -1, SHIP_TAB, 0, "Brace Metric Buffer",                 CC_TYPE_TRIGGER)
+
 	.end();	// Builder
 
 	// init default preset
@@ -1173,6 +1176,7 @@ void LoadEnumsIntoActionMap() {
 	ADD_ENUM_TO_ACTION_MAP(PHOTO_MODE_PARAM_DECREASE)
 	ADD_ENUM_TO_ACTION_MAP(PHOTO_MODE_PARAM_INCREASE)
 	ADD_ENUM_TO_ACTION_MAP(VR_RECENTER)
+	ADD_ENUM_TO_ACTION_MAP(BRACE_METRIC_BUFFER)
 	ADD_ENUM_TO_ACTION_MAP(VIEW_TOPDOWN)
 	ADD_ENUM_TO_ACTION_MAP(VIEW_TRACK_TARGET)
 

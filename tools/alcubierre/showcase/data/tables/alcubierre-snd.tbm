@@ -1,0 +1,11 @@
+#Game Sounds Start
+$Name: alcubierre_charge
++Filename: alcubierre_charge.wav
++Preload: Yes
++Volume: 0.65
+
+$Name: alcubierre_release
++Filename: alcubierre_release.wav
++Preload: Yes
++Volume: 0.65
+#Game Sounds End

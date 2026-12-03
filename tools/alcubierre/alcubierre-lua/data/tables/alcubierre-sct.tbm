@@ -1,0 +1,61 @@
+#Conditional Hooks
+
+$On Mission Start:
+[
+    AlcubierrePrototype = { arrivals = {} }
+]
+
+$On Warp In:
+[
+    local ship = hv.Self
+    if AlcubierrePrototype and not ba.MultiplayerMode and ship:isValid()
+        and ship.Class.Name == "GTF Ulysses" and not ship:isDocked()
+        and ship:isWarpingStage1() then
+        AlcubierrePrototype.arrivals[ship.Name] = { ship = ship, crossing = false }
+    end
+]
+
+$On Simulation:
+[
+    if not AlcubierrePrototype then return end
+    for name, arrival in pairs(AlcubierrePrototype.arrivals) do
+        local ship = arrival.ship
+        if not ship:isValid() or ship:isDying() then
+            AlcubierrePrototype.arrivals[name] = nil
+        elseif ship:isWarpingStage2() then
+            arrival.crossing = true
+        elseif not ship:isWarpingStage1() then
+            AlcubierrePrototype.arrivals[name] = nil
+            if arrival.crossing then
+                local mass = math.min(250000, math.max(1, ship.Physics.Mass))
+                local coneRange = math.min(3000, 350 + math.sqrt(mass) * 15)
+                local pulseRange = math.min(3500, 400 + math.sqrt(mass) * 20)
+                local forward = ship.Orientation:getFvec()
+                local coneCos = 0.8660254
+                for i = 1, #mn.Ships do
+                    local target = mn.Ships[i]
+                    if target:isValid() and target ~= ship and not target:isDying()
+                        and not target:isDocked() and not target:isWarpingStage1()
+                        and not target:isWarpingStage2() then
+                        local offset = target.Position - ship.Position
+                        local distance = offset:getMagnitude()
+                        if distance > 1 and distance < pulseRange then
+                            local dir = offset / distance
+                            local impulse = mass * 0.40 * (1 - distance / pulseRange)
+                            local deltaV = math.min(45, impulse / math.max(target.Physics.Mass, 1))
+                            target.Physics.Velocity = target.Physics.Velocity + dir * deltaV
+                            target.Physics.VelocityDesired = target.Physics.VelocityDesired + dir * deltaV
+                            local alignment = dir:getDotProduct(forward)
+                            if distance < coneRange and alignment > coneCos and target.HitpointsLeft > 1 then
+                                local falloff = (1 - (distance / coneRange)^2) * (alignment - coneCos) / (1 - coneCos)
+                                target.HitpointsLeft = math.max(1, target.HitpointsLeft - math.min(2000, mass * 0.25) * falloff)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+]
+
+#End

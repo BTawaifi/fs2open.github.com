@@ -1256,7 +1256,7 @@ void collide_ship_ship_process(obj_pair * pair, const std::any& collision_data) 
 
 		float		damage;
 
-		if ( ship_ship_hit_info.player_involved && (Player->control_mode == PCM_WARPOUT_STAGE1) )	{
+		if ( ship_ship_hit_info.player_involved && (Player->control_mode == PCM_WARPOUT_STAGE1 || shipfx_alcubierre_charging(Player_obj)) )	{
 			gameseq_post_event( GS_EVENT_PLAYER_WARPOUT_STOP );
 			HUD_printf("%s", XSTR( "Warpout sequence aborted.", 466));
 		}
@@ -1738,7 +1738,7 @@ int collide_prop_ship(obj_pair* pair)
 
 				float		damage;
 
-				if (ship_objp == Player_obj && (Player->control_mode == PCM_WARPOUT_STAGE1)) {
+				if (ship_objp == Player_obj && (Player->control_mode == PCM_WARPOUT_STAGE1 || shipfx_alcubierre_charging(Player_obj))) {
 					gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_STOP);
 					HUD_printf("%s", XSTR("Warpout sequence aborted.", 466));
 				}

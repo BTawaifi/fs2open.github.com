@@ -49,6 +49,7 @@
 #include "scripting/scripting.h"
 #include "tracing/ProfilerOverlay.h"
 #include "tracing/tracing.h"
+#include "ship/alcubierre_perf.h"
 #include "utils/boost/hash_combine.h"
 #include "utils/string_utils.h"
 #include "gamesequence/gamesequence.h"
@@ -915,6 +916,7 @@ void removeResolutionVROption()
 }
 
 bool Gr_enable_soft_particles = true;
+bool gr_scene_depth_has_forward_hulls = false;
 
 static void parse_soft_particle_func() {
 	bool value;
@@ -3934,6 +3936,7 @@ void gr_flip(bool execute_scripting)
 
 	//Prevent a real page flip if OpenXR is on and claims that that wasn't the full image yet
 	if (!gr_openxr_flip()) {
+		alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_FLIP, -1);
 		gr_screen.gf_flip();
 		gr_setup_frame();
 	}

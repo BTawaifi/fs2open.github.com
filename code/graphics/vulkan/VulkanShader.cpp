@@ -3,6 +3,8 @@
 #include "VulkanRenderer.h"
 #include "gr_vulkan.h"
 
+#include "ship/alcubierre_render.h"
+
 namespace graphics::vulkan {
 
 // Global shader manager pointer
@@ -219,6 +221,8 @@ int VulkanShaderManager::loadShader(shader_type type, unsigned int flags)
 		nprintf(("vulkan", "VulkanShaderManager: Unknown shader type: %d\n", static_cast<int>(type)));
 		return -1;
 	}
+
+	AlcubierreCreationNote creation_note("vulkan shader", typeInfo->description);
 
 	VulkanShaderModule shader;
 	shader.type = type;

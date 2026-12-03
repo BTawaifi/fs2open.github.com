@@ -5,6 +5,7 @@
 #include "graphics/shadows.h"
 #include "globalincs/systemvars.h"
 #include "cmdline/cmdline.h"
+#include "graphics/shader_types.h"
 
 #define MODEL_SDR_FLAG_MODE_CPP
 #include "def_files/data/effects/model_shader_flags.h"
@@ -746,6 +747,20 @@ void model_material::reset_alpha_mult() {
 	Alpha_mult = 1.0f;
 }
 
+// Compiles the programs the first Alcubierre transit would otherwise compile on its first frame: the model program
+// with the hull optics, and the bubble lens. Declared where it is called (shipfx.cpp).
+void material_prewarm_alcubierre_shaders()
+{
+	if (!gr_is_capable(gr_capability::CAPABILITY_LARGE_SHADER)) {
+		return;
+	}
+	gr_maybe_create_shader(SDR_TYPE_MODEL, MODEL_SDR_FLAG_HULL_OPTICS);
+	if (shadows_use_raytracing()) {
+		gr_maybe_create_shader(SDR_TYPE_MODEL, MODEL_SDR_FLAG_HULL_OPTICS | MODEL_SDR_FLAG_RT_SHADOWS);
+	}
+	gr_maybe_create_shader(SDR_TYPE_EFFECT_DISTORTION, SDR_FLAG_DISTORT_ALCUBIERRE);
+}
+
 uint model_material::get_shader_flags() const
 {
 	uint Shader_flags = 0;
@@ -768,6 +783,10 @@ uint model_material::get_shader_flags() const
 	// on MODEL_SDR_FLAG_RT_SHADOWS in model_shader_flags.h.
 	if (is_shadow_receiving() && shadows_use_raytracing()) {
 		Shader_flags |= MODEL_SDR_FLAG_RT_SHADOWS;
+	}
+
+	if (get_hull_optics() != nullptr) {
+		Shader_flags |= MODEL_SDR_FLAG_HULL_OPTICS;
 	}
 
     if (!gr_is_capable(gr_capability::CAPABILITY_LARGE_SHADER)) {
@@ -849,6 +868,14 @@ distortion_material::distortion_material():
 material()
 {
 	set_shader_type(SDR_TYPE_EFFECT_DISTORTION);
+}
+
+uint distortion_material::get_shader_flags() const
+{
+	if (Warp_bubble == nullptr) {
+		return 0;
+	}
+	return SDR_FLAG_DISTORT_ALCUBIERRE;
 }
 
 void distortion_material::set_thruster_rendering(bool enabled)

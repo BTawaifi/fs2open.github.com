@@ -1419,7 +1419,8 @@ int VulkanTextureManager::bm_make_render_target(int handle, int* width, int* hei
 
 	bool isCubemapRT = (flags & BMP_FLAG_CUBEMAP) != 0;
 	uint32_t arrayLayers = isCubemapRT ? 6 : 1;
-	vk::Format format = (flags & BMP_FLAG_RENDER_TARGET_HDR) ? HDR_COLOR_FORMAT : LDR_COLOR_FORMAT;
+	vk::Format format = (flags & BMP_FLAG_RENDER_TARGET_FLOAT32) ? vk::Format::eR32G32B32A32Sfloat
+		: ((flags & BMP_FLAG_RENDER_TARGET_HDR) ? HDR_COLOR_FORMAT : LDR_COLOR_FORMAT);
 
 	// Create image for render target
 	vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment |

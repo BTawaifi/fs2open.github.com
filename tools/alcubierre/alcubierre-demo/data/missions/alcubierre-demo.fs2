@@ -1,0 +1,228 @@
+#Mission Info
+
+$Version: 0.10
+$Name: XSTR("Alcubierre Demonstration", -1)
+$Author: FreeSpace Open mod example
+$Created: 11/29/26 at 00:00:00
+$Modified: 11/29/26 at 00:00:00
+$Notes:
+Watch the Ulysses arrive ahead and to port. It jumps out again after 14 seconds.
+The Hercules stations sit ahead, behind, abeam, and near the bubble wall.
+$End Notes:
+
+$Mission Desc:
+ XSTR("Observe an Alcubierre arrival and departure from Alpha 1.", -1)
+$end_multi_text
+
++Game Type Flags: 1
++Flags: 1024
+$AI Profile: FS2 RETAIL
+
+#Command Briefing
+
+#Briefing
+$start_briefing
+$num_stages: 0
+$end_briefing
+
+#Debriefing_info
+$Num stages: 0
+
+#Players
+$Starting Shipname: Alpha 1
+$Ship Choices: (
+    "GTF Hercules" 4
+)
++Weaponry Pool: (
+    "Rockeye" 100
+)
+
+#Objects
+
+$Name: Alpha 1
+$Class: GTF Hercules
+$Team: Friendly
+$Location: 0, 0, 0
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( false )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "player-start" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Warp demonstrator
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: -100, 0, 560
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 3 )
+$Departure Location: Hyperspace
+$Departure Cue: ( has-time-elapsed 14 )
+$Warpin radius: 80
+$Warpout radius: 80
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Forward station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: -100, 0, 835
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Abeam station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: 155, 0, 620
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Aft station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: -100, 0, 330
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Wall station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: -29, 0, 575
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+#Wings
+
+$Name: Alpha
+$Waves: 1
+$Wave Threshold: 0
+$Special Ship: 0
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Ships: ( "Alpha 1" )
++Hotkey: 0
++Flags: ( )
+
+#Events
+#Goals
+#Waypoints
+#Messages
+#Reinforcements
+
+#Background bitmaps
+$Num stars: 500
+$Ambient light level: 7895160
++Nebula: Nebula01
++Color: Blue
++Pitch: 45
++Bank: 2
++Heading: 271
+
+#Asteroid Fields
+#Music
+$Event Music: None
+$Briefing Music: None
+
+#End

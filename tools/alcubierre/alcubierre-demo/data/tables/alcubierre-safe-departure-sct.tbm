@@ -1,0 +1,65 @@
+#Conditional Hooks
+
+/* A departing ship's bubble sweeps a capsule along the ship's heading from its position at charge start. When
+   Alpha 1 is inside that capsule, or nearer to it than the outer wall plus 300 u, the ship is turned by the
+   smallest angle that takes the capsule off Alpha 1. "On Departure Started" runs before the engine reads the
+   heading, so the new heading is the one the whole departure uses. Arrivals are untouched. */
+$On Departure Started:
+[
+    local ship = hv.Self
+    local player = mn.Ships["Alpha 1"]
+    if not ship:isValid() or not player:isValid() or ship.Name == "Alpha 1" or ship:isDocked() then
+        return
+    end
+
+    local clearance = 300
+    local radius = math.max(80, 1.35 * ship.Radius)
+    local velocity = ship.Physics.Velocity
+    -- The field carries the ship's pre-departure velocity along for the whole departure.
+    local needed = 1.14 * radius + clearance + velocity:getMagnitude() * 4
+
+    local toPlayer = player.Position - ship.Position
+    local range = toPlayer:getMagnitude()
+    if range < 1 then
+        return
+    end
+    local away = toPlayer / range
+    local forward = ship.Orientation:getFvec()
+    local up = ship.Orientation:getUvec()
+    local cosAngle = math.max(-1, math.min(1, forward:getDotProduct(away)))
+    local angle = math.acos(cosAngle)
+
+    -- Seen from the ship, the capsule is a ray along the heading: it clears Alpha 1 by range * sin(angle) when
+    -- the heading points toward Alpha 1 within 90 degrees, and by range otherwise.
+    local wanted = math.pi
+    if range > needed then
+        wanted = math.asin(needed / range)
+    end
+    if angle >= wanted - 0.0001 then
+        return
+    end
+    wanted = math.min(math.pi, wanted + 0.0175)
+
+    local sideways = forward - away * cosAngle
+    if sideways:getMagnitude() < 0.000001 then
+        sideways = up - away * up:getDotProduct(away)
+    end
+    sideways = sideways:getNormalized()
+    local heading = away * math.cos(wanted) + sideways * math.sin(wanted)
+
+    local newUp = up - heading * up:getDotProduct(heading)
+    if newUp:getMagnitude() < 0.000001 then
+        newUp = sideways
+    end
+    newUp = newUp:getNormalized()
+    ship.Orientation = ba.createOrientationFromVectors(heading, newUp, newUp:getCrossProduct(heading))
+
+    local out = cf.openFile("safe-departure.txt", "a", "data")
+    if out then
+        out:write(string.format("%s t=%.3f turned %.2f deg to %.2f deg off Alpha 1 (needed %.1f u, range %.1f u)\n",
+            ship.Name, mn.getMissionTime(), math.deg(wanted - angle), math.deg(wanted), needed, range))
+        out:close()
+    end
+]
+
+#End

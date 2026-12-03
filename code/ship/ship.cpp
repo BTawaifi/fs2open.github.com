@@ -1164,6 +1164,13 @@ ship_info::ship_info()
 	warpin_params_index = -1;
 	warpout_params_index = -1;
 
+	alcubierre_buffer = false;
+	alcubierre_buffer_capacity = 0.0f;
+	alcubierre_buffer_duration = 4.0f;
+	alcubierre_buffer_energy_drain = 0.0f;
+	alcubierre_buffer_lockout = 25.0f;
+	alcubierre_buffer_cooldown = 2.0f;
+
 	flags.reset();
 	ai_class = 0;
 	max_speed = 0.0f;
@@ -3212,6 +3219,43 @@ static void parse_ship_values(ship_info* sip, const bool is_template, const bool
 	// if we are parsing a supercap for the first time, and this is a warpin, set the flag.
 	sip->warpin_params_index = parse_warp_params(sip->warpin_params_index >= 0 ? &Warp_params[sip->warpin_params_index] : nullptr, WarpDirection::WARP_IN, info_type_name, sip->name, first_time && is_supercap_for_warp_params);
 	sip->warpout_params_index = parse_warp_params(sip->warpout_params_index >= 0 ? &Warp_params[sip->warpout_params_index] : nullptr, WarpDirection::WARP_OUT, info_type_name, sip->name, false);
+
+	// Alcubierre static metric buffer (tools/alcubierre/MODEL.md section 13). Absent block: the ship has none.
+	if (optional_string("$Alcubierre Buffer:")) {
+		stuff_boolean(&sip->alcubierre_buffer);
+		if (optional_string("+Capacity:")) {
+			stuff_float(&sip->alcubierre_buffer_capacity);
+			if (sip->alcubierre_buffer_capacity < 0.0f) {
+				Warning(LOCATION, "Alcubierre buffer capacity of ship class %s must not be negative; using 0.", sip->name);
+				sip->alcubierre_buffer_capacity = 0.0f;
+			}
+		}
+		if (optional_string("+Duration:")) {
+			stuff_float(&sip->alcubierre_buffer_duration);
+			if (sip->alcubierre_buffer_duration < 3.0f || sip->alcubierre_buffer_duration > 5.0f) {
+				Warning(LOCATION, "Alcubierre buffer duration of ship class %s must be between 3 and 5 seconds; clamping.", sip->name);
+				CLAMP(sip->alcubierre_buffer_duration, 3.0f, 5.0f);
+			}
+		}
+		if (optional_string("+Energy Drain:")) {
+			stuff_float(&sip->alcubierre_buffer_energy_drain);
+			if (sip->alcubierre_buffer_energy_drain < 0.0f) {
+				sip->alcubierre_buffer_energy_drain = 0.0f;
+			}
+		}
+		if (optional_string("+Lockout:")) {
+			stuff_float(&sip->alcubierre_buffer_lockout);
+			if (sip->alcubierre_buffer_lockout < 0.0f) {
+				sip->alcubierre_buffer_lockout = 0.0f;
+			}
+		}
+		if (optional_string("+Cooldown:")) {
+			stuff_float(&sip->alcubierre_buffer_cooldown);
+			if (sip->alcubierre_buffer_cooldown < 0.0f) {
+				sip->alcubierre_buffer_cooldown = 0.0f;
+			}
+		}
+	}
 
 	// get ship explosion info
 	shockwave_create_info *sci = &sip->shockwave;
@@ -6267,6 +6311,7 @@ void ship_level_close()
 	}
 
 	ship_close_cockpit_displays(Player_ship);
+	shipfx_alcubierre_reset();
 }
 
 /**
@@ -17124,6 +17169,15 @@ int ship_secondary_bank_has_ammo(int shipnum)
 // returns 1 if ship is able to warp, otherwise return 0
 int ship_engine_ok_to_warp(ship *sp)
 {
+	// a braced Alcubierre buffer, or its lockout after an overload, forbids warping
+	if (shipfx_alcubierre_buffer_blocks_warp(sp))
+		return 0;
+
+	return ship_engine_ok_to_warp_unbuffered(sp);
+}
+
+int ship_engine_ok_to_warp_unbuffered(ship *sp)
+{
 	if (sp->flags[Ship_Flags::Warp_broken] || sp->flags[Ship_Flags::Warp_never])
 		return 0;
 
@@ -21381,8 +21435,9 @@ void ship_set_thruster_info(mst_info *mst, object *obj, ship *shipp, ship_info *
 	mst->draw_distortion = sip->draw_distortion;
 }
 
-void ship_render_batch_thrusters(object *obj)
+void ship_render_batch_thrusters(object *obj, float intensity, const AlcubierreHullOptics* hull_optics)
 {
+	batching_emitter_scope hull_emitters(hull_optics ? hull_optics->transit_id : -1);
 	int num = obj->instance;
 	ship *shipp = &Ships[num];
 	ship_info *sip = &Ship_info[Ships[num].ship_info_index];
@@ -21393,7 +21448,7 @@ void ship_render_batch_thrusters(object *obj)
 		const auto& activity = shipp->rcs_activity[i];
 
 		TIMESTAMP start_time = std::get<0>(activity);
-		float render_amount = std::get<2>(activity);
+		float render_amount = std::get<2>(activity) * intensity;
 
 		if (!start_time.isValid())
 			continue;
@@ -21426,6 +21481,17 @@ void ship_render_batch_thrusters(object *obj)
 				vm_vec_unrotate(&end, &tmpend, &obj->orient);
 				vm_vec_add2(&end, &obj->pos);
 
+				float hull_image_brightness = 1.0f;
+				float end_brightness = 1.0f;
+				float start_tint[3];
+				float end_tint[3];
+				if (!model_alcubierre_follow_glow(hull_optics, start, hull_image_brightness, start_tint) ||
+					!model_alcubierre_follow_glow(hull_optics, end, end_brightness, end_tint)) {
+					continue;
+				}
+				batching_tint_scope hull_tint(0.5f * (start_tint[0] + end_tint[0]), 0.5f * (start_tint[1] + end_tint[1]),
+					0.5f * (start_tint[2] + end_tint[2]));
+
 				int bmap_frame = mtp->tex_id;
 				if(mtp->tex_nframes > 0)
 					bmap_frame += bm_get_anim_frame(mtp->tex_id, i2fl(timestamp_since(start_time)) / MILLISECONDS_PER_SECOND, 0.0f, true);
@@ -21433,7 +21499,7 @@ void ship_render_batch_thrusters(object *obj)
 				//man_thruster_renderer *mtr = man_thruster_get_slot(bmap_frame);
 				//mtr->man_batcher.add_allocate(1);
 				//mtr->man_batcher.draw_beam(&start, &end, rad, 1.0f);
-				batching_add_beam(bmap_frame, &start, &end, rad, 1.0f);
+				batching_add_beam(bmap_frame, &start, &end, rad, 0.5f * (hull_image_brightness + end_brightness));
 			}
 		}
 	}
@@ -21702,6 +21768,7 @@ void ship_render(object* obj, model_draw_list* scene)
 	ship *shipp = &Ships[num];
 	ship_info *sip = &Ship_info[Ships[num].ship_info_index];
 	ship *warp_shipp = nullptr;
+	WarpEffect* hull_warp = nullptr;
 	bool is_first_stage_arrival = false;
 	bool show_thrusters = (!shipp->flags[Ship_Flags::No_thrusters]);
 	dock_function_info dfi;
@@ -21726,7 +21793,18 @@ void ship_render(object* obj, model_draw_list* scene)
 		}
 	}
 
-	if ( is_first_stage_arrival ) {
+	if (warp_shipp) {
+		hull_warp = warp_shipp->is_arriving(ship::warpstage::BOTH, true) ?
+			warp_shipp->warpin_effect.get() : warp_shipp->warpout_effect.get();
+	}
+	const AlcubierreHullOptics* hull_optics = shipfx_alcubierre_hull_optics(hull_warp);
+	if (!hull_optics) {
+		hull_optics = shipfx_alcubierre_arrived_hull_optics(obj);
+	}
+	if (hull_optics && !hull_optics->any_image) {
+		return;
+	}
+	if (is_first_stage_arrival && !hull_optics) {
 		//WMC - Draw animated warp effect (ie BSG thingy)
 		//WMC - based on Bobb's secondary thruster stuff
 		//which was in turn based on the beam code.
@@ -21784,13 +21862,19 @@ void ship_render(object* obj, model_draw_list* scene)
 		return;
 	}
 		
-	ship_render_batch_thrusters(obj);
+	// The thruster plume follows thrust: it ramps down over the departure charge, is out while the field carries the
+	// ship and ramps up after arrival. Lights on the hull are not part of it.
+	const float plume_factor = shipfx_alcubierre_plume_factor(obj);
+	if (plume_factor > 0.0f && shipfx_alcubierre_image_set() == 0) {
+		ship_render_batch_thrusters(obj, plume_factor, hull_optics);
+	}
 
-	
-	if ( !(shipp->flags[Ship_Flags::Disabled]) && !ship_subsys_disrupted(shipp, SUBSYSTEM_ENGINE) && show_thrusters) {
+	if ( plume_factor > 0.0f && !(shipp->flags[Ship_Flags::Disabled]) && !ship_subsys_disrupted(shipp, SUBSYSTEM_ENGINE) && show_thrusters) {
 		mst_info mst;
 
 		ship_set_thruster_info(&mst, obj, shipp, sip);
+		mst.length *= plume_factor;
+		mst.intensity = plume_factor;
 
 		render_info.set_thruster_info(mst);
 
@@ -21816,6 +21900,10 @@ void ship_render(object* obj, model_draw_list* scene)
 
 	// Valathil - maybe do a scripting hook here to do some scriptable effects?
 	ship_render_set_animated_effect(&render_info, shipp, &render_flags);
+	if (hull_optics) {
+		render_info.set_hull_optics(hull_optics);
+		render_flags |= MR_FULL_DETAIL;
+	}
 
 	if ( sip->uses_team_colors && !shipp->flags[Ship_Flags::Render_without_miscmap] ) {
 		team_color model_team_color;

@@ -182,6 +182,7 @@
 #include "scripting/hook_api.h"
 #include "scripting/scripting.h"
 #include "ship/afterburner.h"
+#include "ship/alcubierre_perf.h"
 #include "ship/awacs.h"
 #include "ship/ship.h"
 #include "ship/shipcontrails.h"
@@ -1531,6 +1532,40 @@ void freespace_mission_load_stuff()
  *
  * Because player isn't created until after mission loads, some things must get initted after the level loads
  */
+// The pipelines an Alcubierre transit needs (its hull, the lens passes and the layered emitters) are built here, in a
+// scene frame of their own that draws nothing visible, so that the cost falls in the level load and not in the first
+// frames of the mission.
+static void game_prewarm_alcubierre()
+{
+	if (!shipfx_alcubierre_possible() || !gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+		return;
+	}
+	GR_DEBUG_SCOPE("Prewarm Alcubierre");
+	g3_start_frame(game_zbuffer);
+	g3_set_view_matrix(&vmd_zero_vector, &vmd_identity_matrix, VIEWER_ZOOM_DEFAULT);
+	gr_zbuffer_clear(TRUE);
+	gr_scene_texture_begin();
+	gr_set_proj_matrix(Proj_fov, gr_screen.clip_aspect, Min_draw_distance, Max_draw_distance);
+	gr_set_view_matrix(&Eye_position, &Eye_matrix);
+	gr_capture_scene_camera();
+
+	// The transit passes draw after deferred lighting has finished, in the scene pass that follows it; going through the
+	// same sequence here builds their pipelines for that pass rather than for the G-buffer pass.
+	gr_deferred_lighting_begin(false);
+	gr_deferred_lighting_msaa();
+	gr_deferred_lighting_end();
+	gr_deferred_lighting_finish();
+
+	obj_prewarm_alcubierre_hulls();
+	gr_copy_effect_texture();
+	batching_prewarm_alcubierre();
+
+	gr_end_proj_matrix();
+	gr_end_view_matrix();
+	gr_scene_texture_end();
+	g3_end_frame();
+}
+
 void game_post_level_init()
 {
 	TRACE_SCOPE(tracing::LoadPostMissionLoad);
@@ -1584,6 +1619,8 @@ void game_post_level_init()
 		));
 		Game_mode &= ~GM_IN_MISSION;
 	}
+
+	game_prewarm_alcubierre();
 }
 
 /**
@@ -3731,27 +3768,38 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 
 	render_shields();
 
+	const int particles_query = alcubierre_perf::gpu_begin();
 	if (!Trail_render_override) trail_render_all();						// render missilie trails after everything else.
 	particle::render_all();					// render particles after everything else.
 
 	beam_render_all();						// render all beam weapons
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_PARTICLES, particles_query);
 
 	// render nebula lightning
 	nebl_render_all();
 
 	// render local player nebula
+	const int poofs_query = alcubierre_perf::gpu_begin();
 	neb2_render_poofs();
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_POOFS, poofs_query);
 
+	const int batch_query = alcubierre_perf::gpu_begin();
 	batching_render_all(false);
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_BATCH, batch_query);
 
+	const int effect_copy_query = alcubierre_perf::gpu_begin();
 	gr_copy_effect_texture();
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_COPY, effect_copy_query);
 
 
 	// render distortions after the effect framebuffer is copied.
+	const int distort_query = alcubierre_perf::gpu_begin();
 	batching_render_all(true);
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_MID, distort_query);
 
 	Shadow_override = true;
 
+	const int cockpit_query = alcubierre_perf::gpu_begin();
 	//Draw the viewer 'cause we didn't before.
 	//This is currently seperate to facilitate deferred rendering on different view/proj matrices and with different settings
 	if (Viewer_obj && Viewer_obj->type == OBJ_SHIP && Viewer_obj->instance >= 0) {
@@ -3776,6 +3824,7 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 
 	// Do the sunspot
 	game_sunspot_process(flFrametime);
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_COCKPIT, cockpit_query);
 
 	gr_end_proj_matrix();
 	gr_end_view_matrix();
@@ -3783,7 +3832,10 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 	Shadow_override = false;
 	//================ END OF 3D RENDERING STUFF ====================
 
+	const int post_query = alcubierre_perf::gpu_begin();
 	gr_scene_texture_end();
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_POST, post_query);
+	alcubierre_perf::ui_begin();
 
 	extern int Multi_display_netinfo;
 	if(Multi_display_netinfo){
@@ -3811,6 +3863,7 @@ void game_flip_page_and_time_it()
 	tracing::async::begin(tracing::MainFrame, tracing::MainFrameScope);
 
 	fix t1 = timer_get_fixed_seconds();
+	alcubierre_perf::frame_end();
 	gr_flip();
 	fix t2 = timer_get_fixed_seconds();
 	fix d = t2 - t1;
@@ -5320,6 +5373,7 @@ void game_process_event( int current_state, int event )
 		case GS_EVENT_PLAYER_WARPOUT_STOP:
 			if ( Player->control_mode != PCM_NORMAL )	{
 				if ( !Warpout_forced )	{		// cannot cancel forced warpout
+					shipfx_abort_warpout(Player_obj);
 					Player->control_mode = PCM_NORMAL;
 					Viewer_mode = Player->saved_viewer_mode;
 					hud_subspace_notify_abort();
@@ -5341,8 +5395,10 @@ void game_process_event( int current_state, int event )
 				shipfx_warpout_start( Player_obj );
 				Player->control_mode = PCM_WARPOUT_STAGE2;
 
-				if (!(The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera])) {
-					Player->saved_viewer_mode = Viewer_mode;
+				Player->saved_viewer_mode = Viewer_mode;
+				const auto& effect = Player_ship->warpout_effect;
+				if ((!effect || !effect->isAlcubierre()) &&
+				    !The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera]) {
 					Viewer_mode |= VM_WARP_CHASE;
 					Warp_camera = warp_camera(Player_obj);
 				}

@@ -6,6 +6,8 @@
 #include "gr_vulkan.h"
 #include "VulkanRenderer.h"
 #include "VulkanBuffer.h"
+#include "VulkanBarrier.h"
+#include "VulkanTexture.h"
 #include "VulkanPipeline.h"
 #include "VulkanState.h"
 #include "VulkanDescriptorManager.h"
@@ -16,6 +18,8 @@
 #include "graphics/2d.h"
 #include "graphics/openxr.h"
 #include "graphics/matrix.h"
+#include "render/batching.h"
+#include "globalincs/systemvars.h"
 #include "lighting/lighting_profiles.h"
 #include "lighting/lighting.h"
 #include "math/vecmat.h"
@@ -313,6 +317,15 @@ bool VulkanPostProcessor::init(vk::Device device, vk::PhysicalDevice physDevice,
 			shutdown();
 			return false;
 		}
+
+		samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
+		try {
+			m_ctx.lensSampler = m_ctx.device.createSampler(samplerInfo);
+		} catch (const vk::SystemError& e) {
+			nprintf(("vulkan", "VulkanPostProcessor: Failed to create lens sampler: %s\n", e.what()));
+			shutdown();
+			return false;
+		}
 	}
 
 	// Tonemap (blitToSwapChain) and output-encode UBO data comes from the shared
@@ -394,6 +407,11 @@ void VulkanPostProcessor::shutdown()
 			m_ctx.mipmapSampler = nullptr;
 		}
 
+		if (m_ctx.lensSampler) {
+			m_ctx.device.destroySampler(m_ctx.lensSampler);
+			m_ctx.lensSampler = nullptr;
+		}
+
 		if (m_ctx.linearSampler) {
 			m_ctx.device.destroySampler(m_ctx.linearSampler);
 			m_ctx.linearSampler = nullptr;
@@ -459,7 +477,7 @@ bool VulkanPostProcessor::createSceneTargets(vk::Extent2D extent)
 
 	// Effect/composite texture (RGBA16F, snapshot of scene color for distortion/soft particles)
 	if (!createImage(extent.width, extent.height, HDR_COLOR_FORMAT,
-	                 vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+	                 vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled,
 	                 vk::ImageAspectFlagBits::eColor,
 	                 m_sceneEffect.image, m_sceneEffect.view, m_sceneEffect.allocation)) {
 		nprintf(("vulkan", "VulkanPostProcessor: Failed to create scene effect image!\n"));
@@ -512,6 +530,9 @@ void VulkanPostProcessor::destroySceneTargets()
 		m_velocitySceneFramebuffer = nullptr;
 	}
 	m_ctx.destroyTarget(m_sceneEffect);
+	m_ctx.destroyTarget(m_lensSource);
+	m_lensSourceLevels = 0;
+	m_lensSourceFrame = -1;
 	m_ctx.destroyTarget(m_sceneColor);
 	m_ctx.destroyTarget(m_sceneDepth);
 	m_ctx.destroyTarget(m_sceneDepthCopy);
@@ -821,6 +842,63 @@ void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd) const
 		m_sceneColor.image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eColorAttachmentOptimal,
 		m_sceneEffect.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal,
 		m_ctx.sceneExtent);
+
+	if (!batching_warp_bubbles_queued()) {
+		return;
+	}
+
+	// A warp bubble filters its source over the area one screen pixel sees, so it reads a copy with all mip levels.
+	const vk::Extent2D extent = m_ctx.sceneExtent;
+	uint32_t levels = 1;
+	for (uint32_t size = std::max(extent.width, extent.height); size > 1; size >>= 1) {
+		++levels;
+	}
+	if (m_lensSourceLevels != levels || m_lensSource.width != extent.width || m_lensSource.height != extent.height) {
+		m_ctx.destroyTarget(m_lensSource);
+		m_lensSourceLevels = 0;
+		if (!m_ctx.createImage(extent.width, extent.height, HDR_COLOR_FORMAT,
+		                       vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc
+		                       | vk::ImageUsageFlagBits::eSampled,
+		                       vk::ImageAspectFlagBits::eColor,
+		                       m_lensSource.image, m_lensSource.view, m_lensSource.allocation,
+		                       vk::SampleCountFlagBits::e1, levels)) {
+			return;
+		}
+		m_lensSource.format = HDR_COLOR_FORMAT;
+		m_lensSource.width = extent.width;
+		m_lensSource.height = extent.height;
+		m_lensSourceLevels = levels;
+	}
+
+	copyImageToImage(cmd,
+		m_sceneEffect.image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+		m_lensSource.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
+		extent, vk::ImageAspectFlagBits::eColor, levels);
+
+	ImageBarrier2 barrier;
+	barrier.image = m_lensSource.image;
+	barrier.baseMipLevel = 0;
+	barrier.levelCount = 1;
+	barrier.baseArrayLayer = 0;
+	barrier.layerCount = 1;
+	barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+	barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+	barrier.srcStage = vk::PipelineStageFlagBits2::eCopy;
+	barrier.srcAccess = vk::AccessFlagBits2::eTransferWrite;
+	barrier.dstStage = vk::PipelineStageFlagBits2::eBlit;
+	barrier.dstAccess = vk::AccessFlagBits2::eTransferRead;
+	cmdImageBarrier(cmd, barrier);
+
+	vulkan_generate_mipmap_chain(cmd, m_lensSource.image, extent.width, extent.height, levels);
+	m_lensSourceFrame = Framecount;
+}
+
+vk::DescriptorImageInfo VulkanPostProcessor::getLensSourceTextureInfo() const
+{
+	if (m_lensSource.view && m_lensSourceFrame == Framecount) {
+		return {m_ctx.lensSampler, m_lensSource.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	}
+	return getSceneEffectTextureInfo();
 }
 
 void VulkanPostProcessor::copySceneDepth(vk::CommandBuffer cmd) const
