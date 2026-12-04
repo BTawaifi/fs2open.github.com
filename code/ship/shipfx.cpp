@@ -44,6 +44,7 @@
 #include "scripting/hook_api.h"
 #include "ship/alcubierre_metric.h"
 #include "ship/alcubierre_perf.h"
+#include "ship/alcubierre_tide_sweep.h"
 #include "ship/alcubierre_workers.h"
 #include "ship/ship.h"
 #include <atomic>
@@ -6717,6 +6718,17 @@ static bool alcubierre_cell_reach(const AlcubierreTransit& transit, const object
 	const alc::Vec3 x1 = alcubierre_to_vec(target_end) - drift * (t1 - transit.ref_time);
 	const alc::Vec3 from = alcubierre_to_local(target, alc::center(transit.field.trajectory, t0) - x0);
 	const alc::Vec3 to = alcubierre_to_local(target, alc::center(transit.field.trajectory, t1) - x1);
+	const double reach = transit.field.shape.outer() + 1.0;
+	if (cell.ball) {
+		if (const auto reached = alc::tide_sphere_reaches(from, to, cell.offset, cell.half.x, reach)) {
+			if (*reached && !cell.anchored) {
+				// Ball anchors are their centers, independent of first-contact time.
+				cell.anchor = cell.offset;
+				cell.anchored = true;
+			}
+			return *reached;
+		}
+	}
 	double lo = 0.0;
 	double hi = 1.0;
 	for (int i = 0; i < 24; ++i) {
@@ -6729,7 +6741,7 @@ static bool alcubierre_cell_reach(const AlcubierreTransit& transit, const object
 		}
 	}
 	const double u = 0.5 * (lo + hi);
-	if (alcubierre_cell_distance(cell, from, to, u) >= transit.field.shape.outer() + 1.0) {
+	if (alcubierre_cell_distance(cell, from, to, u) >= reach) {
 		return false;
 	}
 	if (!cell.anchored) {
