@@ -1,5 +1,6 @@
 // Acceptance tests for code/ship/ship/alcubierre_metric.h written from tools/alcubierre/MODEL.md
 // (sections 3-8, 10). Expected values come from the spec formulas, not from the implementation.
+#include "ship/alcubierre_clearance.h"
 #include "ship/alcubierre_metric.h"
 
 #include <cstdarg>
@@ -793,6 +794,44 @@ static void test_braced_interception()
 	check(buffer_intercept_time(straight, {}, {}, 0.0, 0.0, 30.0, strong) < 0.0, "zero-duration step does not intercept");
 }
 
+static void test_warp_reentry_clearance()
+{
+	const ClearanceHull fighter{{}, {}, {4, 3, 7}};
+	const ClearanceHull transport{{}, {}, {20, 9, 90}};
+	const Frame tilted{{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
+	const ClearanceHull capital{{8, 10, 0}, tilted, {35, 25, 300}};
+	const auto pushed = clearance_translation({fighter}, {transport}, 1.0);
+	check(std::fabs(pushed.y) > 13.0 && std::fabs(pushed.y) < 14.0 &&
+		std::fabs(pushed.x) < 1e-9 && std::fabs(pushed.z) < 1e-9, "interior transport re-entry exits the short hull face");
+	const auto displaced = [&](ClearanceHull hull, Vec3 distance) {
+		hull.center += distance;
+		return hull;
+	};
+	check(length(clearance_translation({displaced(fighter, pushed)}, {transport}, 1.0)) < 1e-9,
+		"corrected fighter is clear and no second displacement is needed");
+	check(length(clearance_translation({displaced(fighter, {0, 15, 0})}, {transport}, 1.0)) < 1e-9,
+		"outside the transport hull stays clear even inside its circumsphere");
+	check(length(clearance_translation({displaced(fighter, {0, 0, 100})}, {capital}, 1.0)) < 1e-9,
+		"beside a rotated capital stays clear even within its length");
+	const auto cap_clear = clearance_translation({fighter}, {capital}, 1.0);
+	check(length(cap_clear) > 18.0 && length(cap_clear) < 21.0,
+		"rotated capital exits along nearby face instead of radius");
+	const auto escort = displaced(fighter, {0, -24, 0});
+	const auto parking_blocker = displaced(transport, {0, -39, 0});
+	const auto group = clearance_translation({fighter, escort}, {transport, parking_blocker}, 1.0);
+	check(length(group) > 0.0 && length(clearance_translation({displaced(fighter, group), displaced(escort, group)},
+			{transport, parking_blocker}, 1.0)) < 1e-9,
+		"one displacement clears both docked members and does not land the follower in a secondary hull");
+	const auto grazes = displaced(fighter, {0, 11.5, 0});
+	check(length(clearance_translation({grazes}, {transport}, 1.0)) > 1.0,
+		"the hull must clear the transport, not just its centre");
+	const auto transport_now = displaced(transport, {0, 30, 0});
+	const auto transport_before = displaced(transport, {0, -30, 0});
+	check(length(clearance_translation({fighter}, {transport_now, transport_before}, 1.0)) < 1e-9 &&
+		length(clearance_translation({fighter}, {clearance_motion_envelope(transport_now, transport_before)}, 1.0)) > 0.0,
+		"re-entry stays clear of the moving transport's pending collision sweep, not just its endpoints");
+}
+
 int main()
 {
 	test_profile();
@@ -805,6 +844,7 @@ int main()
 	test_roundtrip();
 	test_particles();
 	test_braced_interception();
+	test_warp_reentry_clearance();
 	test_spectral();
 	std::printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
