@@ -268,12 +268,12 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 
 	ship_objp = &Objects[ship_p->objnum];
 
-	const bool use_precommit_hook = Enable_alcubierre_interfaces;
-	const auto notify_destruction = [&] {
-		if (!scripting::hooks::OnSubsystemDestroyed->isActive()) {
+	const bool use_precommit_hook = Enable_alcubierre_interfaces && origin == SubsystemDestructionOrigin::Local;
+	const auto notify_destruction = [&](const auto& hook) {
+		if (!hook->isActive()) {
 			return true;
 		}
-		scripting::hooks::OnSubsystemDestroyed->run(scripting::hooks::SubsystemDeathConditions{ ship_p, subsys },
+		hook->run(scripting::hooks::SubsystemDeathConditions{ ship_p, subsys },
 			scripting::hook_param_list(
 				scripting::hook_param("Ship", 'o', ship_objp),
 				scripting::hook_param("Subsystem", 'o', scripting::api::l_Subsystem.Set(scripting::api::ship_subsys_h(ship_objp, subsys)))
@@ -281,17 +281,13 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 		return scope.valid();
 	};
 
-	// Opted-in mods can repair before commit. Legacy mods are notified at the original point below.
+	// A reversible event is separate from the legacy committed notification.
 	if (use_precommit_hook) {
-		if (!notify_destruction()) {
+		if (!notify_destruction(scripting::hooks::OnSubsystemDestroying)) {
 			return false;
 		}
 		if (subsys->current_hits > 0.0f) {
-			if (origin == SubsystemDestructionOrigin::Local) {
-				return true;
-			}
-			// The server already accepted the death. A client-only repair must not undo it.
-			subsys->current_hits = 0.0f;
+			return true;
 		}
 	}
 
@@ -496,7 +492,7 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 		}
 	}
 
-	if (!use_precommit_hook && !notify_destruction()) {
+	if (!notify_destruction(scripting::hooks::OnSubsystemDestroyed)) {
 		return false;
 	}
 

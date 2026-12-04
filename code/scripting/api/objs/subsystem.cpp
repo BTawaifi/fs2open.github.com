@@ -9,6 +9,7 @@
 #include "ship_bank.h"
 #include "vecmath.h"
 #include "hud/hudtarget.h"
+#include "mod_table/mod_table.h"
 #include "ship/shiphit.h"
 #include "modelinstance.h"
 
@@ -285,7 +286,7 @@ ADE_VIRTVAR(HitpointsLeft, l_Subsystem, "number", "Subsystem hitpoints left", "n
 	if(ADE_SETTING_VAR)
 	{
 		ship* shipp = &Ships[sso->objh.objp()->instance];
-		if (ship_subsystem_replicated_death_in_progress(shipp, sso->ss)) {
+		if (Enable_alcubierre_interfaces && ship_subsystem_replicated_death_in_progress(shipp, sso->ss)) {
 			// A client callback observes a committed host death. Do not temporarily repair it,
 			// restore its submodels, or reset ship physics before the notification completes.
 			return ade_set_args(L, "f", sso->ss->current_hits);

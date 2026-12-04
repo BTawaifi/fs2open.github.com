@@ -1968,8 +1968,11 @@ int control_config_common_write_tbl_segment(FILETYPE* cfile, int preset, int (* 
 	
 	puts(("$Name: " + Control_config_presets[preset].name + "\n").c_str(), cfile);
 
-	// Write bindings for all controls
+	// Do not leak an unavailable extension into stock control tables.
 	for (size_t i = 0; i < Control_config.size(); ++i) {
+		if (i == BRACE_METRIC_BUFFER && !Enable_alcubierre_interfaces) {
+			continue;
+		}
 		auto& item = Control_config[i];
 		auto& bindings = Control_config_presets[preset].bindings[i];
 		auto& first = bindings.first;

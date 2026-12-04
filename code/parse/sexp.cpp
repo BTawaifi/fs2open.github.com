@@ -1384,10 +1384,6 @@ void init_sexp()
 // done at the beginning of the game
 void sexp_startup()
 {
-	// Do not reserve the name from legacy Lua SEXPs unless the mod opted in.
-	if (Enable_alcubierre_interfaces) {
-		Operators.push_back({"alcubierre-brace", OP_ALCUBIERRE_BRACE, 1, 3, SEXP_ACTION_OPERATOR});
-	}
 #ifndef NDEBUG
 	// sanity check categories and subcategories for all operators
 	for (const auto& op : Operators)
@@ -1405,6 +1401,19 @@ void sexp_startup()
 #endif
 
 	sexp::dynamic_sexp_init();
+
+	// Legacy Lua operator names take precedence, even when a mod opts in.
+	if (Enable_alcubierre_interfaces) {
+		if (std::any_of(Operators.begin(), Operators.end(), [](const auto& op) {
+				return lcase_equal(op.text, "alcubierre-brace");
+			})) {
+			mprintf(("Using the mod's existing alcubierre-brace operator instead of the native operator.\n"));
+		} else if (Operators.size() < FIRST_OP) {
+			Operators.push_back({"alcubierre-brace", OP_ALCUBIERRE_BRACE, 1, 3, SEXP_ACTION_OPERATOR});
+		} else {
+			Warning(LOCATION, "There are too many total SEXPs. The native alcubierre-brace SEXP will not be added.");
+		}
+	}
 
 	// sort all operators case-insensitively by name
 	Sorted_operator_indexes.clear();
@@ -2859,7 +2868,7 @@ int check_sexp_syntax(int node, int desired_return_type, int recursive, int *bad
 						break;
 
 					default:
-						if (op_const < First_available_operator_id) {
+						if (!is_dynamic_sexp_id(op_const)) {
 							ship_node = CDR(op_node);
 						} else {
 							int r_count = get_dynamic_parameter_index(Sexp_nodes[op_node].text, argnum);
@@ -3565,7 +3574,7 @@ int check_sexp_syntax(int node, int desired_return_type, int recursive, int *bad
 						if (op_const == OP_AI_DOCK) { // ai-dock with dockee
 							ship_node = CDR(z);
 						} else if (desired_argument_type == OPF_DOCKER_POINT) {
-							if (op_const >= First_available_operator_id) {
+							if (is_dynamic_sexp_id(op_const)) {
 								int r_count = get_dynamic_parameter_index(Sexp_nodes[op_node].text, argnum);
 								
 								if (r_count < 0)
@@ -3586,7 +3595,7 @@ int check_sexp_syntax(int node, int desired_return_type, int recursive, int *bad
 							}
 						} else if (desired_argument_type == OPF_DOCKEE_POINT) {
 							ship_node = CDDDR(z);
-						} else if (op_const >= First_available_operator_id) {
+						} else if (is_dynamic_sexp_id(op_const)) {
 							int r_count = get_dynamic_parameter_index(Sexp_nodes[op_node].text, argnum);
 							
 							if (r_count < 0)
@@ -16285,10 +16294,15 @@ void sexp_destroy_subsys_instantly(int n)
 	// Build packets after synchronous Lua hooks finish. Only committed deaths are sent, including
 	// any child deaths, and none get an additional normal explosion packet.
 	if (replicate && subsystems_valid) {
-		for (int subsys_index : committed) {
+		// Keep related deaths in one callback when possible, leaving enough room for the
+		// packet envelope. A client-side class change invalidates the rest of that callback.
+		constexpr size_t batch_size = 64;
+		for (size_t first = 0; first < committed.size(); first += batch_size) {
 			Current_sexp_network_packet.start_callback();
 			Current_sexp_network_packet.send_ship(shipp);
-			Current_sexp_network_packet.send_int(subsys_index);
+			for (size_t i = first; i < std::min(first + batch_size, committed.size()); ++i) {
+				Current_sexp_network_packet.send_int(committed[i]);
+			}
 			Current_sexp_network_packet.end_callback();
 		}
 	}
@@ -38303,7 +38317,7 @@ int get_subcategory(int op_id)
 bool usable_in_campaign(int op_id)
 {
 	// For now, all dynamic SEXPS are only valid in missions
-	if (op_id >= First_available_operator_id)
+	if (is_dynamic_sexp_id(op_id))
 		return false;
 
 	// exceptions to the general-by-category check below

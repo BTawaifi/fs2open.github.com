@@ -342,12 +342,18 @@ const std::shared_ptr<Hook<>> OnDebrisDeath = Hook<>::Factory(
 	});
 
 const std::shared_ptr<Hook<SubsystemDeathConditions>> OnSubsystemDestroyed = Hook<SubsystemDeathConditions>::Factory("On Subsystem Destroyed",
-	"Called when a subsystem is destroyed. With Alcubierre interfaces enabled, it runs before destruction is "
-	"committed and restoring positive hitpoints can prevent local destruction. A multiplayer host's committed "
-	"destruction notification cannot be vetoed.",
+	"Called after subsystem destruction is registered in the mission log and ship state, before model blow-off.",
 	{
 		{"Ship", "ship", "The ship that held the subsystem."},
 		{"Subsystem", "subsystem", "The subsystem that has been destroyed."},
+	});
+
+const std::shared_ptr<Hook<SubsystemDeathConditions>> OnSubsystemDestroying = Hook<SubsystemDeathConditions>::Factory("On Subsystem Destroying",
+	"Called before local subsystem destruction commits, when Alcubierre interfaces are enabled. "
+	"Restoring positive hitpoints in this hook prevents destruction. This hook does not run for a replicated host death.",
+	{
+		{"Ship", "ship", "The ship that holds the subsystem."},
+		{"Subsystem", "subsystem", "The subsystem about to be destroyed."},
 	});
 
 const std::shared_ptr<Hook<ShipDepartConditions>> OnShipDepart = Hook<ShipDepartConditions>::Factory("On Ship Depart",
