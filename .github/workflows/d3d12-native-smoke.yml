@@ -102,3 +102,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build-dx12-engine --config Release --parallel 3 -- /verbosity:minimal
           exit $LASTEXITCODE
+      - name: Render the audited scene through the engine SDL viewport on WARP
+        shell: pwsh
+        run: |
+          cmake --build build-dx12-engine --config Release --target check_d3d12_viewport --parallel 3 -- /verbosity:minimal
+          exit $LASTEXITCODE

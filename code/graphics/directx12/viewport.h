@@ -23,7 +23,8 @@ public:
 	ViewportRenderer& operator=(const ViewportRenderer&) = delete;
 
 	bool beginFrame(SwapChain::Recording& recording);
-	bool present(bool vsync);
+	// Optional top-left pixel readback waits for the submitted frame.
+	bool present(bool vsync, std::array<std::uint8_t, 4>* readback = nullptr);
 	void discardFrame();
 	void drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
 	void drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);

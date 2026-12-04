@@ -58,6 +58,23 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 endif()
 
 
+# Runtime fixture for the development viewport compiled into the same code
+# library as the game. Normal builds do not produce or run this executable.
+if(FSO_BUILD_D3D12_DEVELOPMENT AND FSO_D3D12_SHADER_PACK_DIR AND MSVC)
+	add_executable(fso_dx12_viewport_probe EXCLUDE_FROM_ALL
+		../tools/directx12/viewport_probe.cpp)
+	target_compile_definitions(fso_dx12_viewport_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+	target_link_libraries(fso_dx12_viewport_probe PRIVATE code)
+	add_custom_command(TARGET fso_dx12_viewport_probe POST_BUILD
+		COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:sdl3>"
+			"$<TARGET_FILE_DIR:fso_dx12_viewport_probe>"
+		VERBATIM)
+	add_custom_target(check_d3d12_viewport
+		COMMAND "$<TARGET_FILE:fso_dx12_viewport_probe>"
+		DEPENDS fso_dx12_viewport_probe
+		VERBATIM)
+endif()
+
 if (MSVC)
 	target_compile_definitions(code PUBLIC "PDB_DEBUGGING=1")
 endif(MSVC)

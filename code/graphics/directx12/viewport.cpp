@@ -69,7 +69,7 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 	return true;
 }
 
-bool ViewportRenderer::present(bool vsync)
+bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback)
 {
 	if (!_active) {
 		throw std::logic_error("Cannot present before acquiring the D3D12 drawable");
@@ -81,7 +81,7 @@ bool ViewportRenderer::present(bool vsync)
 	}
 	_active.reset();
 	_descriptors.seal();
-	return _swapChain->submitFrame(vsync ? 1 : 0, nullptr, [](void* context) noexcept {
+	return _swapChain->submitFrame(vsync ? 1 : 0, readback, [](void* context) noexcept {
 		auto& viewport = *static_cast<ViewportRenderer*>(context);
 		viewport._uploads.finish(true);
 		viewport._sceneInitialized |= viewport._sceneTouched;

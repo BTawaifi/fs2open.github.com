@@ -110,7 +110,11 @@ The emitter validates each DXIL bytecode hash, stage profile, current expanded
 GLSL hash and the pair's interface audit before embedding the bytes. This
 does not require Python or shader tools at runtime. The smoke test uses
 `--embedded-model --embedded-presentation` to draw using those embedded pairs.
-The Windows engine build consumes the same audited pack from that CI run. The game
+The Windows engine build consumes the same audited pack from that CI run.
+The native MSVC target `check_d3d12_viewport` also links the engine's `code`
+library and uses SDL3 to present and read back menu-style overlays and a
+tone-mapped scene before and after resize. This fixture exercises the viewport,
+not the game's menus, material dispatch or mission startup. The game
 selector and ordinary mod shader override policy are unchanged; this is
 not a declaration of full shader coverage or reproducible release builds.
 
