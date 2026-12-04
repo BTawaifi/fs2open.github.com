@@ -199,6 +199,19 @@ std::optional<SwapChain::Recording> ViewportRenderer::activeComposition() const
 		target.width, target.height};
 }
 
+D3D12_CPU_DESCRIPTOR_HANDLE ViewportRenderer::useCompositionDepth()
+{
+	if (!_active || !_compositionOpen) {
+		throw std::logic_error("Composition depth requires an open D3D12 menu/HUD pass");
+	}
+	return _composition->useDepth(_active->commands);
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE ViewportRenderer::activeCompositionDepth() const noexcept
+{
+	return _compositionOpen ? _composition->activeDepth() : D3D12_CPU_DESCRIPTOR_HANDLE{};
+}
+
 void ViewportRenderer::endComposition(float gamma)
 {
 	if (!_active || !_compositionOpen || !std::isfinite(gamma)) {

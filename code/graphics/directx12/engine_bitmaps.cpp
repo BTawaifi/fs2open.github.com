@@ -35,6 +35,22 @@ bool isCubemap(BM_TYPE type)
 		type == BM_TYPE_CUBEMAP_DXT3 || type == BM_TYPE_CUBEMAP_DXT5;
 }
 
+bool isStillPng(const bitmap_entry& entry)
+{
+	return (entry.type == BM_TYPE_PNG && !entry.info.ani.apng.is_apng) ||
+		(entry.type == BM_TYPE_EFF && entry.info.ani.eff.type == BM_TYPE_PNG &&
+			!entry.info.ani.apng.is_apng);
+}
+
+std::size_t decodedBytes(const bitmap_entry& entry, const bitmap& data, std::size_t pixels)
+{
+	// bm_lock_png allocates four bytes per source pixel, even when the
+	// transformed libpng rows contain fewer channels. mem_taken comes from
+	// the file header and can be smaller than the transformed palette data.
+	// Only the real decoder-owned bitmap gets that allocation guarantee.
+	return &data == &entry.bm && isStillPng(entry) ? pixels * 4 : entry.mem_taken;
+}
+
 void expand1555(const std::uint8_t* pixels, std::uint8_t* result, std::size_t count)
 {
 	const auto expand = [](UINT sample) {
@@ -114,27 +130,30 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		}
 		const auto count = static_cast<std::size_t>(image.width) * image.height;
 		const auto& entry = slot->entry;
-		const bool stillPng = (entry.type == BM_TYPE_PNG && !entry.info.ani.apng.is_apng) ||
-			(entry.type == BM_TYPE_EFF && entry.info.ani.eff.type == BM_TYPE_PNG);
-		if (data.bpp == 16 && stillPng) {
-			// libpng reports gray+alpha as two channels, not A1R5G5B5.
-			// Until the PNG expansion path lands, reject rather than misrender it.
-			return false;
-		}
+		const auto png = isStillPng(entry);
+		const auto capacity = decodedBytes(entry, data, count);
 		// PCX and ANI mask decoders produce 8-bit coverage but need not
-		// preserve BMP_AABITMAP. Never reinterpret these bytes as color.
-		if (data.bpp == 8) {
-			// The user-bitmap lock can relabel a multichannel caller
-			// buffer as 8bpp without converting its bytes.
-			if ((entry.type == BM_TYPE_USER && entry.info.user.bpp != 8) || count > entry.mem_taken) return false;
+		// preserve BMP_AABITMAP. An 8-bit still PNG instead stores gray.
+		if (data.bpp == 8 && !png) {
+			// A direct AABITMAP lock of a multichannel user bitmap can
+			// relabel the backing bytes as 8bpp without converting them.
+			if ((entry.type == BM_TYPE_USER && entry.info.user.bpp != 8) || count > capacity) return false;
 			image.format = DXGI_FORMAT_R8_UNORM;
 			image.bytes.assign(pixels, pixels + count);
 			image.levels = {{0, image.width, count}};
-		} else if (data.bpp == 16 || data.bpp == 24 || data.bpp == 32) {
-			if (count * (data.bpp / 8) > entry.mem_taken) return false;
+		} else if ((data.bpp == 8 && png) || data.bpp == 16 || data.bpp == 24 || data.bpp == 32) {
+			const auto channels = static_cast<std::size_t>(data.bpp / 8);
+			if (count * channels > capacity) return false;
 			image.format = DXGI_FORMAT_B8G8R8A8_UNORM;
 			image.bytes.resize(count * 4);
-			if (data.bpp == 16) {
+			if (png && channels < 3) {
+				for (std::size_t i = 0; i < count; ++i) {
+					const auto gray = pixels[i * channels];
+					auto* output = image.bytes.data() + i * 4;
+					output[0] = output[1] = output[2] = gray;
+					output[3] = channels == 2 ? pixels[i * channels + 1] : 255;
+				}
+			} else if (data.bpp == 16) {
 				expand1555(pixels, image.bytes.data(), count);
 			} else if (data.bpp == 24) {
 				graphics::util::expand_BGR_to_BGRA(pixels, image.bytes.data(), count);
@@ -146,7 +165,18 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 			return false;
 		}
 	}
-	auto& variants = _images[image.format == DXGI_FORMAT_R8_UNORM ? 1 : 0];
+	const bool alphaMask = image.format == DXGI_FORMAT_R8_UNORM;
+	if (remember(handle, alphaMask, std::move(image))) {
+		// A callback can supply new bytes for the same signature (e.g.
+		// a caller-owned user bitmap). Don't serve an old derived mask.
+		_images[alphaMask ? 0 : 1].erase(handle);
+	}
+	return true;
+}
+
+bool EngineBitmaps::remember(int handle, bool alphaMask, Image image)
+{
+	auto& variants = _images[alphaMask ? 1 : 0];
 	const auto previous = variants.find(handle);
 	if (previous != variants.end()) {
 		const auto& old = previous->second;
@@ -159,11 +189,57 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 			old.bytes == image.bytes) {
 			// bm_lock forwards data on repeated locks. Identical bytes keep
 			// the resident GPU version and any pending upload transaction.
-			return true;
+			return false;
 		}
 	}
 	variants.insert_or_assign(handle, std::move(image));
 	return true;
+}
+
+void EngineBitmaps::stageMask(int handle, const bitmap& data)
+{
+	const auto* slot = bm_get_slot(handle, true);
+	if (!slot || data.w <= 0 || data.h <= 0 || data.d > 1 ||
+		data.w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || data.h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+		throw std::runtime_error("Invalid FreeSpace bitmap dimensions for a D3D12 mask");
+	}
+	const auto& entry = slot->entry;
+	const auto* pixels = reinterpret_cast<const std::uint8_t*>(data.data);
+	const auto count = static_cast<std::size_t>(data.w) * data.h;
+	const auto channels = static_cast<std::size_t>(data.bpp / 8);
+	if (!pixels || data.bpp % 8 || channels < 1 || channels > 4 ||
+		count * channels > decodedBytes(entry, data, count) ||
+		(channels == 2 && !isStillPng(entry)) ||
+		(entry.type == BM_TYPE_USER && data.bpp != entry.info.user.bpp)) {
+		throw std::runtime_error("Unsupported FreeSpace bitmap data for a D3D12 mask");
+	}
+	Image image;
+	image.signature = entry.signature;
+	image.width = static_cast<UINT>(data.w);
+	image.height = static_cast<UINT>(data.h);
+	image.format = DXGI_FORMAT_R8_UNORM;
+	image.bytes.resize(count);
+	image.levels = {{0, image.width, count}};
+	for (std::size_t i = 0; i < count; ++i) {
+		const auto* pixel = pixels + i * channels;
+		unsigned luminance = 0;
+		const auto components = std::min(channels, std::size_t{3});
+		for (std::size_t c = 0; c < components; ++c) {
+			luminance += pixel[c];
+		}
+		// Match the stock OpenGL RGB(A) AA upload. A decoded gray+alpha
+		// PNG has a real alpha channel; don't average it as color.
+		if (channels == 2) {
+			luminance = static_cast<unsigned>(pixel[0]) * pixel[1] / 255u;
+		} else {
+			luminance /= static_cast<unsigned>(components);
+			if (channels == 4) {
+				luminance = luminance * pixel[3] / 255u;
+			}
+		}
+		image.bytes[i] = static_cast<std::uint8_t>(luminance);
+	}
+	remember(handle, true, std::move(image));
 }
 
 const TextureUpload& EngineBitmaps::uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload)
@@ -198,7 +274,7 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	const auto c = compressed(slot->entry.comp_type);
 	if (slot->entry.type == BM_TYPE_3D || isCubemap(slot->entry.comp_type) ||
 		(bm_is_compressed(handle) && (!c.bytesPerBlock || alphaMask)) ||
-		(alphaMask && slot->entry.type == BM_TYPE_USER && slot->entry.info.user.bpp != 8)) {
+		(alphaMask && slot->entry.type == BM_TYPE_USER && slot->entry.info.user.bpp == 16)) {
 		throw std::invalid_argument("Unsupported Direct3D bitmap format for a 2D texture or mask");
 	}
 	auto& variants = _images[alphaMask ? 1 : 0];
@@ -208,15 +284,29 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 		found = variants.end();
 	}
 	if (found == variants.end()) {
-		const int depth = c.bytesPerBlock ? c.bpp : (alphaMask ? 8 : 32);
-		const UINT flags = c.bytesPerBlock ? c.lockFlags : (alphaMask ? BMP_AABITMAP : BMP_TEX_XPARENT);
-		auto* image = bm_lock(handle, static_cast<ubyte>(depth), flags);
+		const auto& entry = slot->entry;
+		const bool multichannelUserMask = alphaMask && entry.type == BM_TYPE_USER && entry.info.user.bpp > 8;
+		const bool lockCoverage = alphaMask && !multichannelUserMask;
+		const int depth = c.bytesPerBlock ? c.bpp : lockCoverage ? 8 :
+			multichannelUserMask ? entry.info.user.bpp : 32;
+		const UINT flags = c.bytesPerBlock ? c.lockFlags : lockCoverage ? BMP_AABITMAP :
+			multichannelUserMask ? BMP_TEX_OTHER : BMP_TEX_XPARENT;
+		auto* image = bm_lock(handle, depth, flags);
 		if (!image) {
 			throw std::runtime_error("Could not decode engine bitmap for D3D12");
 		}
-		// Shared bitmap manager already invokes the installed data callback.
-		bm_unlock(handle);
+		struct Unlock {
+			int handle;
+			~Unlock() { bm_unlock(handle); }
+		} unlock{handle};
+		// The shared data callback has staged the engine interpretation.
+		// If this draw wants coverage from that color image, derive it only
+		// here while the exact decoded bytes are still locked.
 		found = variants.find(handle);
+		if (alphaMask && found == variants.end()) {
+			stageMask(handle, *image);
+			found = variants.find(handle);
+		}
 		if (found == variants.end()) {
 			throw std::runtime_error("Bitmap decoder returned no supported native D3D12 image");
 		}

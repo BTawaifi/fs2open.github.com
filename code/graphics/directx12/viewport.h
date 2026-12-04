@@ -34,6 +34,8 @@ public:
 	// scene, finish geometry, open composition, then tone-map/copy before UI.
 	void beginComposition();
 	std::optional<SwapChain::Recording> activeComposition() const;
+	D3D12_CPU_DESCRIPTOR_HANDLE useCompositionDepth();
+	D3D12_CPU_DESCRIPTOR_HANDLE activeCompositionDepth() const noexcept;
 	void endComposition(float gamma);
 	const SwapChain::Recording* activeFrame() const noexcept { return _active ? &*_active : nullptr; }
 	std::optional<SceneTargets::WritableViews> activeSceneGeometry() const;

@@ -115,3 +115,21 @@ expands packed A1R5G5B5 channels to BGRA. It checks the slot signature and
 does not alias unsupported texture collections as 2D. The legacy-color
 fixture uses a CPU-backed bitmap; real DDS/PCX VFS assets, expanded PNG and
 multi-channel mask formats still need parity verification.
+
+The private startup owner now combines the actual SDL factory, shared
+clip callbacks, and bitmap-manager initialization and teardown. It refuses
+to replace a live backend. It does not join the game's main viewport
+registry or renderer selector. The development fixture enters through
+this owner, checks duplicate ownership rejection, and exercises tech-room
+style depth-tested model draws without opening a gameplay scene. Same-box
+and disjoint-box depth clear assertions distinguish a clipped clear from
+accidentally erasing the whole menu depth attachment.
+
+The adapter uses the decoded allocation for still PNG palette and gray
+expansion, and reads RGB/RGBA as mask coverage when explicitly requested.
+Opaque stock forward models also bind an independent glow texture, with
+separate packed animation indices and fence retention. The twelve-family
+optional shader pack audits all 24 stages, including the new glow register
+ranges. Fixtures cover RGBA mask coverage and a tinted stock glow pixel.
+Native runs with these changes, actual VFS assets, public startup, the
+remaining material families, and Alcubierre verification are still gates.

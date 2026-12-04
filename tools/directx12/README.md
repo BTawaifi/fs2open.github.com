@@ -104,7 +104,7 @@ binding at runtime, or visual correctness.
 
 ## Optional embedded stock shader pack
 
-Compile the eight named families in the Windows smoke workflow. Configure the
+Compile the twelve named families in the Windows smoke workflow. Configure the
 probe or the development engine with `-DFSO_D3D12_SHADER_PACK_DIR=<directory>`.
 The emitter validates each DXIL bytecode hash, stage profile, current expanded
 GLSL hash and the pair's interface audit before embedding the bytes. This

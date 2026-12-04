@@ -2,6 +2,7 @@
 
 #include "bmpman/bmpman.h"
 #include "geometry.h"
+#include "shader_pack.h"
 #include "graphics/material.h"
 #include "graphics/shader_types.h"
 #include "graphics/tmapper.h"
@@ -32,6 +33,7 @@ static_assert(offsetof(graphics::model_light, position) == 0 &&
 static_assert(offsetof(ModelData, clip_equation) == 864);
 static_assert(offsetof(ModelData, effect_num) == 952);
 static_assert(offsetof(ModelData, sBasemapIndex) == 956);
+static_assert(offsetof(ModelData, sGlowmapIndex) == 1024);
 static_assert(offsetof(ModelData, flags) == 1048);
 static_assert(offsetof(ModelData, prevModelMatrix) == 1056);
 static_assert(offsetof(ModelData, velocity) == 1120);
@@ -49,7 +51,7 @@ std::vector<std::uint8_t> shaderBytes(D3D12_SHADER_BYTECODE code)
 
 void validateMaterial(const model_material& material)
 {
-	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT;
+	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT | MODEL_SDR_FLAG_GLOW;
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
 	const auto depth = material.get_depth_mode();
 	const auto& mask = material.get_color_mask();
@@ -78,6 +80,17 @@ bool sameNativeLayout(const vertex_layout& left, const vertex_layout& right)
 		}
 	}
 	return true;
+}
+
+void rebaseModelLayer(const FrameUpload::Slice& constants, const TextureUpload& texture, int bitmap, std::size_t offset)
+{
+	std::int32_t packedLayer = -1;
+	std::memcpy(&packedLayer, constants.cpu + offset, sizeof(packedLayer));
+	if (texture.layerCount() != 1 || packedLayer != bm_get_array_index(bitmap)) {
+		throw std::logic_error("Native model bitmap handle disagrees with its packed layer");
+	}
+	constexpr std::int32_t NativeLayer = 0;
+	std::memcpy(constants.cpu + offset, &NativeLayer, sizeof(NativeLayer));
 }
 
 D3D12_SAMPLER_DESC samplerFor(const model_material& material)
@@ -119,7 +132,7 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 	for (const auto& entry : _pipelines) {
 		const auto& f = entry.format;
 		if (entry.hdr == hdr && entry.lit == lit && f.color == format.color && f.depth == format.depth &&
-			f.depthWrite == format.depthWrite && f.cull == format.cull &&
+			f.depthWrite == format.depthWrite && f.cull == format.cull && f.glow == format.glow &&
 			f.frontCounterClockwise == format.frontCounterClockwise && entry.stride == mesh.stride &&
 			sameNativeLayout(entry.layout, mesh.layout)) {
 			return *entry.pipeline;
@@ -132,10 +145,18 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 		throw std::invalid_argument("Invalid indexed vertex layout for native stock forward models");
 	}
 	const auto& shaders = lit ? (hdr ? _litHdr : _lit) : (hdr ? _diffuseHdr : _diffuse);
+	StockShaderPair selected{{shaders.vertex.data(), shaders.vertex.size()}, {shaders.pixel.data(), shaders.pixel.size()}};
+	if (format.glow) {
+		const auto kind = lit ? (hdr ? StockShader::ForwardLitGlowHdr : StockShader::ForwardLitGlow)
+			: (hdr ? StockShader::ForwardGlowHdr : StockShader::ForwardGlow);
+		selected = embeddedStockShader(kind);
+		if (!selected) {
+			throw std::runtime_error("Stock native D3D12 glow shader pack is unavailable");
+		}
+	}
 	auto native = std::make_unique<ForwardModel>(_device.Get(), format,
 		D3D12_INPUT_LAYOUT_DESC{layout.elements.data(), static_cast<UINT>(layout.elements.size())},
-		D3D12_SHADER_BYTECODE{shaders.vertex.data(), shaders.vertex.size()},
-		D3D12_SHADER_BYTECODE{shaders.pixel.data(), shaders.pixel.size()});
+		selected.vertex, selected.pixel);
 	_pipelines.push_back({mesh.layout, mesh.stride, format, hdr, lit, std::move(native)});
 	return *_pipelines.back().pipeline;
 }
@@ -156,20 +177,21 @@ void EngineForwardModels::install(screen& dispatch)
 		}
 		validateMaterial(*material);
 		const auto map = material->get_texture_map(TM_BASE_TYPE);
+		const auto glowMap = material->get_texture_map(TM_GLOW_TYPE);
 		const auto sampler = samplerFor(*material);
 		const ForwardModel::Format format{frame->colorFormat, frame->depthFormat,
 			material->get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE, frame->frontCounterClockwise,
-			material->get_depth_mode() == ZBUFFER_TYPE_FULL ? TRUE : FALSE};
+			material->get_depth_mode() == ZBUFFER_TYPE_FULL ? TRUE : FALSE, glowMap >= 0};
 		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit());
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
 		// The shared model packer addresses animated frames in a logical bitmap
 		// array. Our texture table binds the selected frame as its own 1-layer
 		// native array, so rebase ONLY this draw-private snapshot.
 		const auto& texture = _bitmaps.resolve(map, false, frame->recording, frame->upload);
-		std::int32_t packedLayer = -1;
-		std::memcpy(&packedLayer, constants.cpu + offsetof(ModelData, sBasemapIndex), sizeof(packedLayer));
-		if (texture.layerCount() != 1 || packedLayer != bm_get_array_index(map)) {
-			throw std::logic_error("Native model bitmap handle disagrees with its packed layer");
+		rebaseModelLayer(constants, texture, map, offsetof(ModelData, sBasemapIndex));
+		const auto* glow = glowMap >= 0 ? &_bitmaps.resolve(glowMap, false, frame->recording, frame->upload) : nullptr;
+		if (glow) {
+			rebaseModelLayer(constants, *glow, glowMap, offsetof(ModelData, sGlowmapIndex));
 		}
 		if (frame->sourceClipDepth == ClipDepth::OpenGL) {
 			// Stage only this draw's projection: D3D12 clips Z in [0,W].
@@ -182,10 +204,8 @@ void EngineForwardModels::install(screen& dispatch)
 			}
 			std::memcpy(constants.cpu + offsetof(ModelData, projMatrix), &projection, sizeof(projection));
 		}
-		constexpr std::int32_t NativeLayer = 0;
-		std::memcpy(constants.cpu + offsetof(ModelData, sBasemapIndex), &NativeLayer, sizeof(NativeLayer));
 		selectedPipeline.bind(frame->recording.commands, frame->descriptors, frame->upload, frame->target,
-			constants, texture, sampler);
+			constants, texture, sampler, glow);
 		recordModelPart(frame->recording.commands, _buffers, frame->upload, *source, *mesh, group);
 	};
 }

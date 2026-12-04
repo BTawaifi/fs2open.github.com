@@ -10,6 +10,7 @@ namespace graphics::directx12 {
 class CompositionTarget {
 public:
 	static constexpr DXGI_FORMAT Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	static constexpr DXGI_FORMAT DepthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 
 	CompositionTarget(ID3D12Device* device, UINT width, UINT height);
 	CompositionTarget(const CompositionTarget&) = delete;
@@ -17,16 +18,21 @@ public:
 
 	void begin(ID3D12GraphicsCommandList* list);
 	FullscreenPass::Target writable(ID3D12GraphicsCommandList* list) const;
+	// Lazy attachment: ordinary menus/HUD do not allocate or clear depth.
+	D3D12_CPU_DESCRIPTOR_HANDLE useDepth(ID3D12GraphicsCommandList* list);
+	D3D12_CPU_DESCRIPTOR_HANDLE activeDepth() const noexcept;
 	FullscreenPass::Source end(ID3D12GraphicsCommandList* list);
 	// For a command list that is discarded, never submitted.
 	void abandon() noexcept { _active = nullptr; }
 
 private:
 	void barrier(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
-	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _heap;
-	Microsoft::WRL::ComPtr<ID3D12Resource> _image;
+	Microsoft::WRL::ComPtr<ID3D12Device> _device;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _heap, _depthHeap;
+	Microsoft::WRL::ComPtr<ID3D12Resource> _image, _depth;
 	ID3D12GraphicsCommandList* _active = nullptr;
 	UINT _width, _height;
+	bool _depthCleared = false;
 };
 
 } // namespace graphics::directx12

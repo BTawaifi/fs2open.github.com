@@ -13,6 +13,10 @@ enum class StockShader {
 	ToneMap,
 	SceneCopy,
 	Gamma,
+	ForwardGlow,
+	ForwardGlowHdr,
+	ForwardLitGlow,
+	ForwardLitGlowHdr,
 };
 
 struct StockShaderPair {

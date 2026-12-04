@@ -1,6 +1,6 @@
 #include "../../freespace2/SDLGraphicsOperations.h"
 #include "bmpman/bmpman.h"
-#include "graphics/directx12/engine_frame_bridge.h"
+#include "graphics/directx12/engine_startup.h"
 #include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
@@ -37,7 +37,7 @@ void require(bool result, const char* context)
 
 using Pixel = std::array<std::uint8_t, 4>;
 
-std::unique_ptr<os::Viewport> createDevelopmentWindow(SDLGraphicsOperations& platform)
+os::ViewPortProperties developmentWindowProperties()
 {
 	os::ViewPortProperties props{};
 	props.title = "FreeSpace D3D12 SDL viewport fixture";
@@ -46,7 +46,12 @@ std::unique_ptr<os::Viewport> createDevelopmentWindow(SDLGraphicsOperations& pla
 	props.display = SDL_GetPrimaryDisplay();
 	require(props.display != 0, "No SDL display for the development viewport");
 	props.flags.set(os::ViewPortFlags::Resizeable);
-	auto window = platform.createDirect3D12DevelopmentViewport(props);
+	return props;
+}
+
+std::unique_ptr<os::Viewport> createDevelopmentWindow(SDLGraphicsOperations& platform)
+{
+	auto window = platform.createDirect3D12DevelopmentViewport(developmentWindowProperties());
 	require(window && window->toSDLWindow(), "Platform failed to create a D3D12 development viewport");
 	SDL_PumpEvents();
 	return window;
@@ -182,14 +187,13 @@ std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRend
 		dx::EngineForwardModels::ClipDepth::ZeroToOne, FALSE};
 }
 
-void drawStockModel(dx::ViewportRenderer& viewport, screen& dispatch, const dx::FullscreenPass& copy,
-	int bitmap, bool lit)
+void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1)
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
 	};
-	const auto vertex = [](float x, float y) -> Vertex {
-		return {{x, y, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0, 0, 1}, {1, 0, 0, 1}};
+	const auto vertex = [z](float x, float y) -> Vertex {
+		return {{x, y, z, 1}, {0.5f, 0.5f, 0, 1}, {0, 0, 1}, {1, 0, 0, 1}};
 	};
 	const Vertex vertices[] = {vertex(-1, 1), vertex(0, 1), vertex(-1, 0)};
 	const std::uint16_t indices[] = {0, 1, 2};
@@ -217,6 +221,7 @@ void drawStockModel(dx::ViewportRenderer& viewport, screen& dispatch, const dx::
 	}
 	data.effect_num = -1;
 	data.sBasemapIndex = bm_get_array_index(bitmap);
+	data.sGlowmapIndex = glow < 0 ? -1 : bm_get_array_index(glow);
 	// Exact ambient-only lighting makes lit and unlit output distinguishable
 	// without depending on a variable exposure or point-light geometry.
 	data.ambientFactor.xyz.x = 0.5f;
@@ -230,16 +235,25 @@ void drawStockModel(dx::ViewportRenderer& viewport, screen& dispatch, const dx::
 	state.set_blend_mode(ALPHA_BLEND_NONE);
 	state.set_lighting(lit);
 	state.set_texture_map(TM_BASE_TYPE, bitmap);
-	viewport.beginScene(true);
+	if (glow >= 0) {
+		state.set_texture_map(TM_GLOW_TYPE, glow);
+	}
 	dispatch.gf_render_model(&state, &source, &mesh, 0);
-	viewport.endScene();
-	viewport.beginComposition();
-	viewport.compositeScene(copy, nullptr);
-	viewport.endComposition(1.0f);
 	dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelData, 0, 0, {});
 	dispatch.gf_delete_buffer(uniform);
 	dispatch.gf_delete_buffer(source.Ibuffer_handle);
 	dispatch.gf_delete_buffer(source.Vbuffer_handle);
+}
+
+void drawStockSceneModel(dx::ViewportRenderer& viewport, screen& dispatch, const dx::FullscreenPass& copy,
+	int bitmap, bool lit, int glow = -1)
+{
+	viewport.beginScene(true);
+	drawStockModel(dispatch, bitmap, lit, 0.5f, glow);
+	viewport.endScene();
+	viewport.beginComposition();
+	viewport.compositeScene(copy, nullptr);
+	viewport.endComposition(1.0f);
 }
 
 void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone, screen& dispatch)
@@ -260,10 +274,16 @@ void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone, s
 void runFrameBridge()
 {
 	SDLGraphicsOperations platform;
-	auto window = createDevelopmentWindow(platform);
-	screen dispatch{};
-	require(SDL_GetWindowSizeInPixels(window->toSDLWindow(), &dispatch.max_w, &dispatch.max_h) &&
-		dispatch.max_w > 0 && dispatch.max_h > 0, "Development viewport has no drawable size");
+	const auto props = developmentWindowProperties();
+	struct RestoreScreen {
+		screen previous;
+		~RestoreScreen() { gr_screen = std::move(previous); }
+	} restoreScreen{std::move(gr_screen)};
+	gr_screen = {};
+	auto& dispatch = gr_screen;
+	dispatch.max_w = static_cast<int>(props.width);
+	dispatch.max_h = static_cast<int>(props.height);
+	dispatch.rendering_to_texture = -1;
 	dispatch.clip_width = dispatch.max_w;
 	dispatch.clip_height = dispatch.max_h;
 	dispatch.clip_right = dispatch.max_w - 1;
@@ -274,7 +294,19 @@ void runFrameBridge()
 		dx::EngineFrameBridge::Options options{};
 		options.warp = true;
 		options.gamma = [] { return 1.0f; };
-		dx::EngineFrameBridge bridge(window->toSDLWindow(), dispatch, std::move(options));
+		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}; // BGRA
+		dx::EngineStartup startup(platform, props, options);
+		auto& bridge = startup.frameBridge();
+		bool rejectedDuplicate = false;
+		try {
+			dx::EngineStartup duplicate(platform, props, options);
+		} catch (const std::logic_error&) {
+			rejectedDuplicate = true;
+		}
+		require(rejectedDuplicate, "Startup allowed a second owner of global bitmap manager state");
+		const auto greenBitmap = bm_create(32, 1, 1, green.data(), BMP_TEX_XPARENT);
+		const auto blueBitmap = bm_create(32, 1, 1, blue.data(), BMP_TEX_XPARENT);
+		require(greenBitmap >= 0 && blueBitmap >= 0, "Startup did not make stock bitmap manager available");
 		vm_matrix4_set_identity(&gr_projection_matrix);
 		vm_matrix4_set_identity(&gr_model_view_matrix);
 		dispatch.gf_setup_frame();
@@ -311,6 +343,29 @@ void runFrameBridge()
 		drawStockOverlay(dispatch, {0, 255, 0, 255}, false);
 		require(bridge.flip(&pixel), "Upper-half viewport frame did not present");
 		checkPixel(pixel, {0, 255, 0, 255});
+
+		// Stock briefing/techroom order: clear UI color, then g3 depth
+		// before the preview projection is installed (no game scene).
+		enum class PreviewClear { None, Disjoint, Same };
+		const int halfWidth = dispatch.max_w / 2;
+		for (const auto clear : {PreviewClear::None, PreviewClear::Disjoint, PreviewClear::Same}) {
+			dispatch.gf_setup_frame();
+			dispatch.gf_reset_clip();
+			dispatch.gf_clear();
+			dispatch.gf_set_clip(0, 0, halfWidth, half, GR_RESIZE_NONE);
+			dispatch.gf_zbuffer_clear(TRUE);
+			dispatch.gf_set_viewport(0, dispatch.max_h - half, halfWidth, half);
+			drawStockModel(dispatch, greenBitmap, false, -0.5f);
+			if (clear != PreviewClear::None) {
+				const int left = clear == PreviewClear::Same ? 0 : halfWidth;
+				dispatch.gf_set_clip(left, 0, halfWidth, half, GR_RESIZE_NONE);
+				dispatch.gf_zbuffer_clear(TRUE);
+				dispatch.gf_set_clip(0, 0, halfWidth, half, GR_RESIZE_NONE);
+			}
+			drawStockModel(dispatch, blueBitmap, false, 0.5f);
+			require(bridge.flip(&pixel), "Boxed menu preview did not present");
+			checkPixel(pixel, clear == PreviewClear::Same ? Pixel{0, 0, 255, 255} : Pixel{0, 255, 0, 255});
+		}
 	}
 	dispatch.gf_setup_frame();
 	require(restored == 1, "Bridge did not restore the previous shared callback on teardown");
@@ -354,12 +409,17 @@ void run()
 	std::array<Pixel, 4> colorPixels{{{20, 40, 160, 255}, {20, 40, 160, 255},
 		{20, 40, 160, 255}, {20, 40, 160, 255}}};
 	std::array<std::uint8_t, 4> maskPixels{128, 128, 128, 128};
+	Pixel glowPixel{0, 32, 0, 255};
+	Pixel argbMaskPixel{255, 255, 255, 128};
 	std::array<std::uint16_t, 4> color1555{0xfc00, 0xfc00, 0xfc00, 0xfc00};
 	BitmapSession bitmaps;
 	const auto color = bm_create(32, 2, 2, colorPixels.data(), BMP_TEX_XPARENT);
 	const auto mask = bm_create(8, 2, 2, maskPixels.data(), BMP_AABITMAP);
 	const auto legacy = bm_create(16, 2, 2, color1555.data(), BMP_TEX_XPARENT);
-	require(color >= 0 && mask >= 0 && legacy >= 0, "Bitmap manager could not create fixture textures");
+	const auto glow = bm_create(32, 1, 1, glowPixel.data(), BMP_TEX_XPARENT);
+	const auto argbMask = bm_create(32, 1, 1, argbMaskPixel.data(), BMP_TEX_XPARENT);
+	require(color >= 0 && mask >= 0 && legacy >= 0 && glow >= 0 && argbMask >= 0,
+		"Bitmap manager could not create fixture textures");
 	vm_matrix4_set_identity(&gr_model_view_matrix);
 	vm_matrix4_set_identity(&gr_projection_matrix);
 
@@ -399,11 +459,22 @@ void run()
 	present(viewport, {127, 128, 0, 255}); // R8 coverage of a green glyph over red.
 
 	require(viewport.beginFrame(frame), "Could not acquire stock unlit model frame");
-	drawStockModel(viewport, dispatch, *copy, color, false);
+	drawStockSceneModel(viewport, dispatch, *copy, color, false);
 	present(viewport, {160, 40, 20, 255});
 	require(viewport.beginFrame(frame), "Could not acquire stock lit model frame");
-	drawStockModel(viewport, dispatch, *copy, color, true);
+	drawStockSceneModel(viewport, dispatch, *copy, color, true);
 	present(viewport, {80, 10, 20, 255});
+
+	require(viewport.beginFrame(frame), "Could not acquire glow model frame");
+	drawStockSceneModel(viewport, dispatch, *copy, color, true, glow);
+	present(viewport, {80, 58, 20, 255});
+
+	require(viewport.beginFrame(frame), "Could not acquire multichannel alpha mask frame");
+	viewport.beginComposition();
+	drawStockOverlay(dispatch, {255, 0, 0, 255}, false);
+	drawStockBitmap(dispatch, argbMask, true);
+	viewport.endComposition(1.0f);
+	present(viewport, {127, 128, 0, 255});
 
 	// Drop a recording between passes, then verify both render targets remain reusable.
 	require(viewport.beginFrame(frame), "Could not acquire discard frame");

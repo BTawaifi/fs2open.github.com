@@ -62,6 +62,7 @@ private:
 	void beginComposition();
 	void clearColor();
 	void clearDepth(int enable);
+	void flushDepthClears(D3D12_CPU_DESCRIPTOR_HANDLE depth);
 	void flushClears(const SwapChain::Recording& frame, D3D12_CPU_DESCRIPTOR_HANDLE target);
 	std::optional<EnginePrimitives::DrawFrame> primitiveTarget();
 	std::optional<EngineForwardModels::Frame> modelTarget();
@@ -87,10 +88,10 @@ private:
 	std::optional<ToneMapping> _sceneTone;
 	std::optional<bool> _previousSceneHdr;
 	std::vector<Clear> _clears;
+	std::vector<D3D12_RECT> _depthClears;
 	std::optional<std::array<int, 4>> _viewportRegion;
 	Phase _phase = Phase::Idle;
 	bool _skipped = false;
-	bool _pendingDepthClear = false;
 	float _alphaThreshold = 0;
 };
 

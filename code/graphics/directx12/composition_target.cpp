@@ -10,7 +10,7 @@ constexpr auto Write = D3D12_RESOURCE_STATE_RENDER_TARGET;
 } // namespace
 
 CompositionTarget::CompositionTarget(ID3D12Device* device, UINT width, UINT height)
-	: _width(width), _height(height)
+	: _device(device), _width(width), _height(height)
 {
 	if (!device || !width || !height) {
 		throw std::invalid_argument("D3D12 composition requires a device and nonzero extent");
@@ -60,6 +60,7 @@ void CompositionTarget::begin(ID3D12GraphicsCommandList* list)
 	list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
 	list->ClearRenderTargetView(handle, Clear.data(), 0, nullptr);
 	_active = list;
+	_depthCleared = false;
 }
 
 FullscreenPass::Target CompositionTarget::writable(ID3D12GraphicsCommandList* list) const
@@ -68,6 +69,56 @@ FullscreenPass::Target CompositionTarget::writable(ID3D12GraphicsCommandList* li
 		throw std::logic_error("D3D12 composition requires its active command list");
 	}
 	return {_image.Get(), _heap->GetCPUDescriptorHandleForHeapStart(), _width, _height};
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE CompositionTarget::useDepth(ID3D12GraphicsCommandList* list)
+{
+	writable(list);
+	if (!_depth) {
+		// Publish the depth resource and its view together. Failed creation
+		// must not leave a half-initialized persistent composition target.
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptors;
+		D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+		heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+		heapDesc.NumDescriptors = 1;
+		check(_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(descriptors.GetAddressOf())),
+			"Create D3D12 composition DSV heap");
+		Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+		D3D12_HEAP_PROPERTIES heap{};
+		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+		D3D12_RESOURCE_DESC image{};
+		image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		image.Width = _width;
+		image.Height = _height;
+		image.DepthOrArraySize = image.MipLevels = 1;
+		image.Format = DepthFormat;
+		image.SampleDesc.Count = 1;
+		image.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+		D3D12_CLEAR_VALUE clear{};
+		clear.Format = DepthFormat;
+		clear.DepthStencil.Depth = 1.0f;
+		check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &image,
+			D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear, IID_PPV_ARGS(depth.GetAddressOf())),
+			"Allocate D3D12 composition preview depth/stencil");
+		_device->CreateDepthStencilView(depth.Get(), nullptr, descriptors->GetCPUDescriptorHandleForHeapStart());
+		_depth = std::move(depth);
+		_depthHeap = std::move(descriptors);
+	}
+	const auto view = _depthHeap->GetCPUDescriptorHandleForHeapStart();
+	if (!_depthCleared) {
+		// Initialize before the first preview only, so a previous frame or
+		// discarded recording cannot affect this frame's depth or stencil.
+		list->ClearDepthStencilView(view, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+		_depthCleared = true;
+	}
+	return view;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE CompositionTarget::activeDepth() const noexcept
+{
+	return _active && _depthCleared ? _depthHeap->GetCPUDescriptorHandleForHeapStart()
+		: D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
 FullscreenPass::Source CompositionTarget::end(ID3D12GraphicsCommandList* list)

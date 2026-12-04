@@ -4,6 +4,8 @@ namespace graphics::directx12 {
 namespace {
 
 constexpr UINT ModelSpace = 1, DiffuseRegister = 32, MaterialSlots = 16, SceneRegister = 160;
+// Match materialTextures[1] in the translated stock model shader.
+constexpr UINT GlowRegister = DiffuseRegister + 1;
 constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, DiffuseRegister, MaterialSlots},
@@ -31,7 +33,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC nullTexture(D3D12_SRV_DIMENSION dimension)
 
 ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
 	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
-	: _device(device), _layout(device, Registers, std::size(Registers))
+	: _device(device), _layout(device, Registers, std::size(Registers)), _glow(format.glow)
 {
 	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
@@ -71,17 +73,21 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 
 void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
-	const D3D12_SAMPLER_DESC& sampler) const
+	const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow) const
 {
 	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
 	if (!list || !target.color.ptr || !target.depth.ptr || target.viewport.Width <= 0 ||
 		target.viewport.Height <= 0 || target.scissor.left >= target.scissor.right ||
 		target.scissor.top >= target.scissor.bottom || !constants.resource || !constants.gpu ||
-		constants.gpu % alignment || constants.size < paddedSize || !diffuse.available(upload)) {
+		constants.gpu % alignment || constants.size < paddedSize || !diffuse.available(upload) ||
+		_glow != (glow != nullptr) || (glow && !glow->available(upload))) {
 		throw std::invalid_argument("Invalid stock model draw resources or targets");
 	}
 	upload.retain(diffuse.resource());
+	if (glow) {
+		upload.retain(glow->resource());
+	}
 	const auto tables = _layout.reserve(descriptors);
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{constants.gpu, paddedSize};
 	_device->CreateConstantBufferView(&cbv, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0));
@@ -91,7 +97,12 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 	const auto unusedMaterial = nullTexture(D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
 	diffuse.createArrayView(slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, DiffuseRegister));
 	for (UINT reg = DiffuseRegister + 1; reg < DiffuseRegister + MaterialSlots; ++reg) {
-		_device->CreateShaderResourceView(nullptr, &unusedMaterial, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg));
+		const auto slot = slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg);
+		if (reg == GlowRegister && glow) {
+			glow->createArrayView(slot);
+		} else {
+			_device->CreateShaderResourceView(nullptr, &unusedMaterial, slot);
+		}
 	}
 	const auto unusedScene = nullTexture(D3D12_SRV_DIMENSION_TEXTURE2D);
 	_device->CreateShaderResourceView(nullptr, &unusedScene, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SceneRegister));

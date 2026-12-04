@@ -71,13 +71,13 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 
 EngineFrameBridge::~EngineFrameBridge()
 {
-	restoreCallbacks();
 	try {
 		discardFrame();
 	} catch (...) {
-		// A removed device can reject closing the command list. No callbacks
-		// point at the bridge now; viewport destruction owns queue retirement.
+		// A removed device can reject closing the command list. Viewport
+		// destruction still owns queue retirement.
 	}
+	restoreCallbacks();
 }
 
 void EngineFrameBridge::restoreCallbacks() noexcept
@@ -121,6 +121,10 @@ void EngineFrameBridge::install()
 		gr_global_zbuffering = global;
 	});
 
+	// This bridge's non-scene destination is SDR, including boxed model
+	// previews. The scene can temporarily advertise HDR to the model packer.
+	_restore.emplace_back([hdr = High_dynamic_range] { High_dynamic_range = hdr; });
+	High_dynamic_range = false;
 	_primitives->install(_dispatch);
 	_models->install(_dispatch);
 	_dispatch.gf_setup_frame = [this] { setupFrame(); };
@@ -190,12 +194,11 @@ void EngineFrameBridge::beginScene(bool clear)
 	if (drawable) {
 		const auto views = _viewport.activeSceneGeometry().value();
 		flushClears(*_viewport.activeFrame(), views.color);
-		if (_pendingDepthClear && !clear) {
-			_viewport.activeFrame()->commands->ClearDepthStencilView(views.depth, D3D12_CLEAR_FLAG_DEPTH,
-				1.0f, 0, 0, nullptr);
+		if (!clear) {
+			flushDepthClears(views.depth);
 		}
 	}
-	_pendingDepthClear = false;
+	_depthClears.clear();
 }
 
 void EngineFrameBridge::endScene()
@@ -230,6 +233,9 @@ void EngineFrameBridge::beginComposition()
 		_viewport.beginComposition();
 		const auto target = _viewport.activeComposition().value();
 		flushClears(target, target.rtv);
+		if (!_depthClears.empty()) {
+			flushDepthClears(_viewport.useCompositionDepth());
+		}
 	}
 	_phase = Phase::Composition;
 }
@@ -265,7 +271,7 @@ void EngineFrameBridge::resetFrame() noexcept
 {
 	_phase = Phase::Idle;
 	_skipped = false;
-	_pendingDepthClear = false;
+	_depthClears.clear();
 	if (_previousSceneHdr) {
 		High_dynamic_range = *_previousSceneHdr;
 		_previousSceneHdr.reset();
@@ -355,23 +361,36 @@ void EngineFrameBridge::clearColor()
 	}
 }
 
+void EngineFrameBridge::flushDepthClears(D3D12_CPU_DESCRIPTOR_HANDLE depth)
+{
+	if (!_depthClears.empty()) {
+		const auto* frame = _viewport.activeFrame();
+		frame->commands->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0,
+			static_cast<UINT>(_depthClears.size()), _depthClears.data());
+		_depthClears.clear();
+	}
+}
+
 void EngineFrameBridge::clearDepth(int enable)
 {
 	gr_zbuffering = gr_global_zbuffering = enable != 0;
 	gr_zbuffering_mode = enable ? GR_ZBUFF_FULL : GR_ZBUFF_NONE;
-	if (!enable) {
-		_pendingDepthClear = false;
+	if (!enable || !acquire()) {
 		return;
 	}
-	if (_phase == Phase::Scene && !_skipped) {
-		const auto views = _viewport.activeSceneGeometry().value();
-		_viewport.activeFrame()->commands->ClearDepthStencilView(views.depth, D3D12_CLEAR_FLAG_DEPTH,
-			1.0f, 0, 0, nullptr);
-	} else {
-		// The stock game calls gr_zbuffer_clear(TRUE) immediately BEFORE
-		// gr_scene_texture_begin(). Do not open the menu target here.
-		_pendingDepthClear = true;
+	const auto& frame = *_viewport.activeFrame();
+	const auto area = clip(frame.width, frame.height);
+	if (!nonempty(area)) {
+		return;
 	}
+	_depthClears.push_back(area);
+	if (_phase == Phase::Scene) {
+		flushDepthClears(_viewport.activeSceneGeometry().value().depth);
+	} else if (_phase == Phase::Composition) {
+		flushDepthClears(_viewport.useCompositionDepth());
+	}
+	// Otherwise the stock sequence has not declared scene or menu intent
+	// yet. Queue the clear with its original clip and use the chosen target.
 }
 
 std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget()
@@ -398,7 +417,9 @@ std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget()
 			depthConvention, _options.primitiveFrontCounterClockwise};
 	} else {
 		const auto composed = _viewport.activeComposition().value();
-		target = {composed.rtv, {}, CompositionTarget::Format, DXGI_FORMAT_UNKNOWN, *vp, area, false, true,
+		const auto depth = _viewport.activeCompositionDepth();
+		target = {composed.rtv, depth, CompositionTarget::Format,
+			depth.ptr ? CompositionTarget::DepthFormat : DXGI_FORMAT_UNKNOWN, *vp, area, false, true,
 			depthConvention, _options.primitiveFrontCounterClockwise};
 	}
 	return EnginePrimitives::DrawFrame{frame, _viewport.transientUpload(), _viewport.transientDescriptors(),
@@ -410,19 +431,32 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 	if (!acquire()) {
 		return std::nullopt;
 	}
-	if (_phase != Phase::Scene) {
-		throw std::logic_error("D3D12 indexed game models require a live scene pass");
-	}
-	const auto views = _viewport.activeSceneGeometry().value();
-	const auto area = clip(views.width, views.height);
-	const auto vp = drawViewport(views.width, views.height);
+	const auto& frame = *_viewport.activeFrame();
+	const auto area = clip(frame.width, frame.height);
+	const auto vp = drawViewport(frame.width, frame.height);
 	if (!nonempty(area) || !vp) {
 		return std::nullopt;
 	}
-	return EngineForwardModels::Frame{*_viewport.activeFrame(), _viewport.transientUpload(),
-		_viewport.transientDescriptors(), {views.color, views.depth, *vp, area},
-		SceneTargets::colorFormat(SceneTargets::Color::Scene), SceneTargets::DepthFormat,
-		_options.sourceClipDepth, _options.modelFrontCounterClockwise};
+	if (_phase == Phase::Ready) {
+		beginComposition();
+	}
+	D3D12_CPU_DESCRIPTOR_HANDLE color{}, depth{};
+	DXGI_FORMAT colorFormat, depthFormat;
+	if (_phase == Phase::Scene) {
+		const auto views = _viewport.activeSceneGeometry().value();
+		color = views.color;
+		depth = views.depth;
+		colorFormat = SceneTargets::colorFormat(SceneTargets::Color::Scene);
+		depthFormat = SceneTargets::DepthFormat;
+	} else {
+		color = _viewport.activeComposition().value().rtv;
+		depth = _viewport.useCompositionDepth();
+		colorFormat = CompositionTarget::Format;
+		depthFormat = CompositionTarget::DepthFormat;
+	}
+	return EngineForwardModels::Frame{frame, _viewport.transientUpload(),
+		_viewport.transientDescriptors(), {color, depth, *vp, area},
+		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise};
 }
 
 } // namespace graphics::directx12

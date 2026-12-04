@@ -16,6 +16,10 @@ SHADERS = {
     "model-forward-diffuse-hdr": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR")),
     "model-forward-lit": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_LIGHT")),
     "model-forward-lit-hdr": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_HDR")),
+    "model-forward-glow": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_GLOW")),
+    "model-forward-glow-hdr": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_GLOW", "MODEL_SDR_FLAG_HDR")),
+    "model-forward-lit-glow": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_GLOW")),
+    "model-forward-lit-glow-hdr": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_GLOW", "MODEL_SDR_FLAG_HDR")),
     "lens": ("effect-distort", ("FLAG_ALCUBIERRE",)),
     "particle-layer": ("effect", ("FLAG_ALCUBIERRE_LAYER",)),
     "bitmap-layer": ("batched", ("FLAG_ALCUBIERRE_LAYER",)),
@@ -219,6 +223,23 @@ FORWARD_MODEL_OFFSETS = (
     1012, 1016, 1020, 1024, 1028, 1032, 1036, 1040, 1044, 1048, 1056, 1120, 1184, 1248, 1256,
 )
 
+def verify_forward_model_resources(actual, fragment):
+    # Match forward_model.cpp's deliberately narrow native root layout. A
+    # reflected shader can agree with itself yet still need an unbound range.
+    allowed = {("b", 0, 1): 1}
+    required = dict(allowed)
+    if fragment:
+        material = {("t", 32, 1): 16, ("s", 32, 1): 16}
+        allowed.update(material)
+        required.update(material)
+        # The stock generic effect branch also keeps the scene snapshot
+        # descriptor live; this opaque subset always disables that effect.
+        allowed.update({("t", 160, 1): 1, ("s", 160, 1): 1})
+    if (any(allowed.get(key) != size for key, size in actual.items())
+            or any(actual.get(key) != size for key, size in required.items())):
+        raise RuntimeError(f"DXIL resource ranges disagree with native forward model bindings: {actual}")
+
+
 def verify_forward_model_constants(info, dump):
     blocks = [b for b in info.get("ubos", []) if (b["set"], b["binding"]) == (1, 0)]
     if len(blocks) != 1 or blocks[0]["block_size"] != 1260:
@@ -344,6 +365,7 @@ def main():
                 registers = sorted(set(re.findall(r"register\(([^)]+)\)", hlsl.read_text(encoding="utf-8"))))
                 if group.startswith("model-forward-"):
                     verify_forward_model_constants(reflection, dump)
+                    verify_forward_model_resources(actual, fragment=name == "f")
                 signature = dxil_signatures(dump)
                 if name == "v" and "sv_position0" not in signature["out"]:
                     raise RuntimeError("DXIL vertex signature lacks SV_Position")

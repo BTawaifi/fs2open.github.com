@@ -30,6 +30,8 @@ private:
 		std::vector<Level> levels;
 		std::unique_ptr<TextureUpload> native;
 	};
+	bool remember(int handle, bool alphaMask, Image image);
+	void stageMask(int handle, const bitmap& data);
 	const TextureUpload& uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	// Alpha mask and color interpretations must not alias the same native
