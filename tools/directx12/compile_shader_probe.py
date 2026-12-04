@@ -17,6 +17,30 @@ SHADERS = {
     "model-large": ("main", ("LARGE_SHADER",)),
 }
 
+def stock_stages(root):
+    table = (root.parents[2] / "graphics/shader_types.cpp").read_text(encoding="utf-8")
+    entries = re.findall(r'\{\s*SDR_TYPE_(\w+),\s*"([^"]+)",\s*"([^"]+)",', table)
+    if not entries:
+        raise RuntimeError("no shared stock vertex/fragment shaders located")
+    for kind, vertex, pixel in entries:
+        flags = ()
+        if kind == "MODEL":
+            flags = ("LARGE_SHADER",)
+        elif kind == "POST_PROCESS_BLUR":
+            flags = ("PASS_0",)
+        elif kind == "POST_PROCESS_LIGHTSHAFTS":
+            flags = ("SAMPLE_NUM 32",)
+        elif kind == "POST_PROCESS_FXAA":
+            flags = ("FXAA_GLSL_120 0", "FXAA_GLSL_130 1", "FXAA_GATHER4_ALPHA 1",
+                     "FXAA_QUALITY_PRESET 26", "FXAA_QUALITY_EDGE_THRESHOLD (1.0/12.0)",
+                     "FXAA_QUALITY_EDGE_THRESHOLD_MIN (1.0/24.0)", "FXAA_QUALITY_SUBPIX 0.33")
+        elif kind.startswith("POST_PROCESS_SMAA_"):
+            flags = ("SMAA_GLSL_4", "SMAA_PRESET_MEDIUM")
+        elif kind == "MSAA_RESOLVE":
+            flags = ("SAMPLES_4",)
+        yield "stock-" + kind.lower(), vertex, pixel, flags
+
+
 def expand(root, name, flags, stack=()):
     if name in stack:
         raise ValueError(f"recursive include: {stack + (name,)}")
@@ -129,20 +153,24 @@ def main():
     p.add_argument("--spirv-cross", default="spirv-cross")
     p.add_argument("--dxc", default="dxc")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--require-all", action="store_true", help="Fail if a tested shader variant cannot be compiled or linked")
+    p.add_argument("--stock", action="store_true", help="Also compile one selected vertex/fragment permutation per shared stock shader")
+    p.add_argument("--require-all", action="store_true", help="Fail if any selected stage cannot translate or compile")
     args = p.parse_args()
     src = Path(__file__).resolve().parents[2] / "code/def_files/data/effects"
     args.out.mkdir(parents=True, exist_ok=True)
     compile_spirv = compiler(args.shaderc)
     status = {}
-    for group, (filename, flags) in SHADERS.items():
-        for name, stage, profile in (("v", 0, "vs_6_0"), ("f", 1, "ps_6_0")):
+    groups = [(key, f"{base}-v.sdr", f"{base}-f.sdr", flags) for key, (base, flags) in SHADERS.items()]
+    if args.stock:
+        groups.extend(stock_stages(src))
+    for group, vertex, pixel, flags in groups:
+        for name, stage, profile, filename in (("v", 0, "vs_6_0", vertex), ("f", 1, "ps_6_0", pixel)):
             key = f"{group}-{name}"
             try:
                 defines = "".join(f"#define {flag}\n" for flag in flags)
                 header = "#version 450\n#extension GL_ARB_separate_shader_objects : enable\n"
-                header += "#define GLOBAL_FAR_Z 1000000.0\n#define NUM_SHADOW_CASCADES 4\n#define MAX_RT_SHADOW_LIGHTS 16\n"
-                text = header + defines + preprocess(expand(src, f"{filename}-{name}.sdr", flags))
+                header += "#define GLOBAL_FAR_Z 1000000.0\n#define NUM_SHADOW_CASCADES 8\n#define MAX_RT_SHADOW_LIGHTS 4\n"
+                text = header + defines + preprocess(expand(src, filename, flags))
                 spv, hlsl, dxil = [args.out / f"{key}.{ext}" for ext in ("spv", "hlsl", "dxil")]
                 for path in (spv, hlsl, dxil):
                     path.unlink(missing_ok=True)

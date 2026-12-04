@@ -75,6 +75,15 @@ offline remap or an independently compiled VS/PS pair for validated binding or
 visual correctness.
 
 All ten DXIL outputs built and passed Microsoft's DXIL validator on Linux.
+
+Use `--stock` to additionally walk the common engine shader type table and
+compile one vertex/fragment permutation per entry. Of 70 stock stages, 65
+translated and passed DXIL validation. The five failing stages depend on
+OpenGL-only declarations (deferred clear vertex, passthrough vertex/fragment,
+world-copy vertex, and sphere environment-map export fragment). Give these
+explicit D3D shader or command implementations; do not add arbitrary implicit
+locations and hope the bindings match. This audit does not cover every quality
+permutation or geometry/ray-tracing stages.
 Stock OpenGL/Vulkan source files and the active Alcubierre branch were not
 modified for this experiment.
 
