@@ -29,6 +29,28 @@ Compression compressed(BM_TYPE type)
 	}
 }
 
+bool isCubemap(BM_TYPE type)
+{
+	return type == BM_TYPE_CUBEMAP_DDS || type == BM_TYPE_CUBEMAP_DXT1 ||
+		type == BM_TYPE_CUBEMAP_DXT3 || type == BM_TYPE_CUBEMAP_DXT5;
+}
+
+void expand1555(const std::uint8_t* pixels, std::uint8_t* result, std::size_t count)
+{
+	const auto expand = [](UINT sample) {
+		return static_cast<std::uint8_t>((sample << 3) | (sample >> 2));
+	};
+	for (std::size_t i = 0; i < count; ++i) {
+		// The shared texture convention is A1R5G5B5. Byte reads also
+		// support unaligned caller-owned bitmap buffers.
+		const UINT value = pixels[i * 2] | (static_cast<UINT>(pixels[i * 2 + 1]) << 8);
+		result[i * 4] = expand(value & 31u);
+		result[i * 4 + 1] = expand((value >> 5) & 31u);
+		result[i * 4 + 2] = expand((value >> 10) & 31u);
+		result[i * 4 + 3] = (value & 0x8000u) ? 255 : 0;
+	}
+}
+
 } // namespace
 
 EngineBitmaps::EngineBitmaps(ID3D12Device* device) : _device(device)
@@ -49,17 +71,26 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		return false;
 	}
 	const auto* slot = bm_get_slot(handle, true);
-	if (!slot) {
+	if (!slot || slot->entry.type == BM_TYPE_NONE || data.d > 1 ||
+		isCubemap(slot->entry.comp_type) || (data.flags & BMP_TEX_CUBEMAP) ||
+		data.w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || data.h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
 		return false;
 	}
 	Image image;
+	image.signature = slot->entry.signature;
 	image.width = static_cast<UINT>(data.w);
 	image.height = static_cast<UINT>(data.h);
 	const auto c = compressed(slot->entry.comp_type);
-	if (c.bytesPerBlock && (data.flags & c.lockFlags)) {
+	// DDS decoder resets bitmap::flags to zero even for BC1/2/3/7;
+	// comp_type is the authoritative format of those on-disk bytes.
+	if (c.bytesPerBlock) {
 		image.format = c.format;
 		const auto count = std::max(1, bm_get_num_mipmaps(handle));
-		if (count > D3D12_REQ_MIP_LEVELS || !slot->entry.mem_taken) {
+		int maxLevels = 1;
+		for (auto edge = std::max(image.width, image.height); edge > 1; edge >>= 1) {
+			++maxLevels;
+		}
+		if (count > maxLevels || !slot->entry.mem_taken) {
 			return false;
 		}
 		std::size_t total = 0;
@@ -77,21 +108,35 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		}
 		image.bytes.assign(pixels, pixels + total);
 	} else {
-		// Unsupported compressed/cube formats are rejected, not read as BGRA.
-		if ((data.flags & BMP_TEX_CUBEMAP) || (bm_is_compressed(handle) && !c.bytesPerBlock)) {
+		// Unsupported compressed formats (for example ETC2) are not BGRA.
+		if (bm_is_compressed(handle) || (data.flags & BMP_TEX_COMP)) {
 			return false;
 		}
 		const auto count = static_cast<std::size_t>(image.width) * image.height;
-		if (data.bpp == 8 && (data.flags & BMP_AABITMAP)) {
-			if (count > slot->entry.mem_taken) return false;
+		const auto& entry = slot->entry;
+		const bool stillPng = (entry.type == BM_TYPE_PNG && !entry.info.ani.apng.is_apng) ||
+			(entry.type == BM_TYPE_EFF && entry.info.ani.eff.type == BM_TYPE_PNG);
+		if (data.bpp == 16 && stillPng) {
+			// libpng reports gray+alpha as two channels, not A1R5G5B5.
+			// Until the PNG expansion path lands, reject rather than misrender it.
+			return false;
+		}
+		// PCX and ANI mask decoders produce 8-bit coverage but need not
+		// preserve BMP_AABITMAP. Never reinterpret these bytes as color.
+		if (data.bpp == 8) {
+			// The user-bitmap lock can relabel a multichannel caller
+			// buffer as 8bpp without converting its bytes.
+			if ((entry.type == BM_TYPE_USER && entry.info.user.bpp != 8) || count > entry.mem_taken) return false;
 			image.format = DXGI_FORMAT_R8_UNORM;
 			image.bytes.assign(pixels, pixels + count);
 			image.levels = {{0, image.width, count}};
-		} else if (data.bpp == 24 || data.bpp == 32) {
-			if (count * (data.bpp / 8) > slot->entry.mem_taken) return false;
+		} else if (data.bpp == 16 || data.bpp == 24 || data.bpp == 32) {
+			if (count * (data.bpp / 8) > entry.mem_taken) return false;
 			image.format = DXGI_FORMAT_B8G8R8A8_UNORM;
 			image.bytes.resize(count * 4);
-			if (data.bpp == 24) {
+			if (data.bpp == 16) {
+				expand1555(pixels, image.bytes.data(), count);
+			} else if (data.bpp == 24) {
 				graphics::util::expand_BGR_to_BGRA(pixels, image.bytes.data(), count);
 			} else {
 				std::memcpy(image.bytes.data(), pixels, image.bytes.size());
@@ -108,7 +153,8 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		const auto sameLevel = [](const Level& a, const Level& b) {
 			return a.offset == b.offset && a.pitch == b.pitch && a.size == b.size;
 		};
-		if (old.width == image.width && old.height == image.height && old.format == image.format &&
+		if (old.signature == image.signature && old.width == image.width &&
+			old.height == image.height && old.format == image.format &&
 			std::equal(old.levels.begin(), old.levels.end(), image.levels.begin(), image.levels.end(), sameLevel) &&
 			old.bytes == image.bytes) {
 			// bm_lock forwards data on repeated locks. Identical bytes keep
@@ -142,17 +188,26 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	if (handle < 0) {
 		return uploadImage(_white, frame, upload);
 	}
+	if (!bm_is_valid(handle)) {
+		throw std::invalid_argument("Invalid FreeSpace bitmap handle for Direct3D");
+	}
+	const auto* slot = bm_get_slot(handle, true);
+	if (!slot || slot->entry.type == BM_TYPE_NONE) {
+		throw std::invalid_argument("No live FreeSpace bitmap slot for Direct3D");
+	}
+	const auto c = compressed(slot->entry.comp_type);
+	if (slot->entry.type == BM_TYPE_3D || isCubemap(slot->entry.comp_type) ||
+		(bm_is_compressed(handle) && (!c.bytesPerBlock || alphaMask)) ||
+		(alphaMask && slot->entry.type == BM_TYPE_USER && slot->entry.info.user.bpp != 8)) {
+		throw std::invalid_argument("Unsupported Direct3D bitmap format for a 2D texture or mask");
+	}
 	auto& variants = _images[alphaMask ? 1 : 0];
 	auto found = variants.find(handle);
+	if (found != variants.end() && found->second.signature != slot->entry.signature) {
+		variants.erase(found);
+		found = variants.end();
+	}
 	if (found == variants.end()) {
-		if (!bm_is_valid(handle)) {
-			throw std::invalid_argument("Invalid FreeSpace bitmap handle for Direct3D");
-		}
-		const auto* slot = bm_get_slot(handle, true);
-		if (!slot) {
-			throw std::runtime_error("No FreeSpace bitmap slot for Direct3D");
-		}
-		const auto c = compressed(slot->entry.comp_type);
 		const int depth = c.bytesPerBlock ? c.bpp : (alphaMask ? 8 : 32);
 		const UINT flags = c.bytesPerBlock ? c.lockFlags : (alphaMask ? BMP_AABITMAP : BMP_TEX_XPARENT);
 		auto* image = bm_lock(handle, static_cast<ubyte>(depth), flags);
@@ -179,8 +234,11 @@ void EngineBitmaps::install(screen& target)
 	target.gf_bm_data = [this](int handle, bitmap* data) { return data && stage(handle, *data); };
 	target.gf_bm_free_data = [this](bitmap_slot* slot, bool) {
 		if (slot) {
-			for (auto& variants : _images) {
-				variants.erase(slot->entry.handle);
+			// Shared bitmap-manager animations call this once per slot.
+			if (slot->entry.type != BM_TYPE_NONE) {
+				for (auto& variants : _images) {
+					variants.erase(slot->entry.handle);
+				}
 			}
 		}
 	};

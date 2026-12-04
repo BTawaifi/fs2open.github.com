@@ -23,6 +23,7 @@ private:
 		std::size_t offset, pitch, size;
 	};
 	struct Image {
+		unsigned signature = 0;
 		UINT width = 0, height = 0;
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		std::vector<std::uint8_t> bytes;

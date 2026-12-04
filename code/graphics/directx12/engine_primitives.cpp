@@ -25,9 +25,22 @@ void EnginePrimitives::install(screen& dispatch)
 		if (!params || !layout) {
 			throw std::invalid_argument("Stock D3D12 primitive is missing material data");
 		}
+		if (count < 0 || first < 0) {
+			throw std::invalid_argument("Invalid vertex range for stock D3D12 primitive");
+		}
+		if (params->get_shader_type() != SDR_TYPE_DEFAULT_MATERIAL || params->get_layer_filter() != 0) {
+			throw std::invalid_argument("Unsupported shader family or Alcubierre layer for stock D3D12 primitive");
+		}
+		if (count == 0) {
+			return;
+		}
 		const auto frame = _activeFrame();
 		if (!frame) {
 			// No active drawable (e.g., the window is minimized).
+			return;
+		}
+		const auto& scissor = frame->target.scissor;
+		if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) {
 			return;
 		}
 		const auto baseMap = params->get_texture_map(TM_BASE_TYPE);

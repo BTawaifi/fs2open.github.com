@@ -1,4 +1,6 @@
+#include "../../freespace2/SDLGraphicsOperations.h"
 #include "bmpman/bmpman.h"
+#include "graphics/directx12/engine_frame_bridge.h"
 #include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
@@ -12,21 +14,12 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
 namespace dx = graphics::directx12;
 namespace {
-
-struct Video {
-	Video()
-	{
-		if (!SDL_Init(SDL_INIT_VIDEO)) {
-			throw std::runtime_error(std::string("SDL video init: ") + SDL_GetError());
-		}
-	}
-	~Video() { SDL_Quit(); }
-};
 
 struct ToneMapping {
 	float exposure;
@@ -44,16 +37,36 @@ void require(bool result, const char* context)
 
 using Pixel = std::array<std::uint8_t, 4>;
 
-void present(dx::ViewportRenderer& viewport, const Pixel& expected)
+std::unique_ptr<os::Viewport> createDevelopmentWindow(SDLGraphicsOperations& platform)
 {
-	Pixel actual{};
-	require(viewport.present(true, &actual), "SDL viewport did not present");
+	os::ViewPortProperties props{};
+	props.title = "FreeSpace D3D12 SDL viewport fixture";
+	props.width = 360;
+	props.height = 240;
+	props.display = SDL_GetPrimaryDisplay();
+	require(props.display != 0, "No SDL display for the development viewport");
+	props.flags.set(os::ViewPortFlags::Resizeable);
+	auto window = platform.createDirect3D12DevelopmentViewport(props);
+	require(window && window->toSDLWindow(), "Platform failed to create a D3D12 development viewport");
+	SDL_PumpEvents();
+	return window;
+}
+
+void checkPixel(const Pixel& actual, const Pixel& expected)
+{
 	for (std::size_t i = 0; i < expected.size(); ++i) {
 		if (std::abs(int(actual[i]) - int(expected[i])) > 2) {
 			throw std::runtime_error("Unexpected SDL viewport output: " + std::to_string(actual[0]) + "," +
 				std::to_string(actual[1]) + "," + std::to_string(actual[2]) + "," + std::to_string(actual[3]));
 		}
 	}
+}
+
+void present(dx::ViewportRenderer& viewport, const Pixel& expected)
+{
+	Pixel actual{};
+	require(viewport.present(true, &actual), "SDL viewport did not present");
+	checkPixel(actual, expected);
 }
 
 void drawOverlay(dx::ViewportRenderer& viewport, const Pixel& color)
@@ -83,16 +96,19 @@ std::optional<dx::EnginePrimitives::DrawFrame> activeMenuPrimitiveTarget(dx::Vie
 	};
 }
 
-void drawStockOverlay(screen& dispatch, const Pixel& color, bool blend)
+void drawStockOverlay(screen& dispatch, const Pixel& color, bool blend, std::optional<float> sourceZ = std::nullopt)
 {
-	// Exercise the same POSITION2/COLOR4 layout used by game primitives.
+	// The native viewport fixture uses the same POSITION2/COLOR4 layout as
+	// game UI; the bridge also checks a negative source-Z stock POSITION3.
 	struct Vertex {
-		float x, y;
+		float x, y, z;
 		Pixel color;
 	};
-	const Vertex triangle[] = {{-1, 1, color}, {0, 1, color}, {-1, 0, color}};
+	const auto z = sourceZ.value_or(0);
+	const Vertex triangle[] = {{-1, 1, z, color}, {0, 1, z, color}, {-1, 0, z, color}};
 	vertex_layout layout;
-	layout.add_vertex_component(vertex_format_data::POSITION2, sizeof(Vertex), offsetof(Vertex, x));
+	layout.add_vertex_component(sourceZ ? vertex_format_data::POSITION3 : vertex_format_data::POSITION2,
+		sizeof(Vertex), offsetof(Vertex, x));
 	layout.add_vertex_component(vertex_format_data::COLOR4, sizeof(Vertex), offsetof(Vertex, color));
 	material state;
 	state.set_cull_mode(false);
@@ -241,15 +257,70 @@ void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone, s
 	viewport.endComposition(2.0f);
 }
 
+void runFrameBridge()
+{
+	SDLGraphicsOperations platform;
+	auto window = createDevelopmentWindow(platform);
+	screen dispatch{};
+	require(SDL_GetWindowSizeInPixels(window->toSDLWindow(), &dispatch.max_w, &dispatch.max_h) &&
+		dispatch.max_w > 0 && dispatch.max_h > 0, "Development viewport has no drawable size");
+	dispatch.clip_width = dispatch.max_w;
+	dispatch.clip_height = dispatch.max_h;
+	dispatch.clip_right = dispatch.max_w - 1;
+	dispatch.clip_bottom = dispatch.max_h - 1;
+	unsigned restored = 0;
+	dispatch.gf_setup_frame = [&restored] { ++restored; };
+	{
+		dx::EngineFrameBridge::Options options{};
+		options.warp = true;
+		options.gamma = [] { return 1.0f; };
+		dx::EngineFrameBridge bridge(window->toSDLWindow(), dispatch, std::move(options));
+		vm_matrix4_set_identity(&gr_projection_matrix);
+		vm_matrix4_set_identity(&gr_model_view_matrix);
+		dispatch.gf_setup_frame();
+		dispatch.gf_set_clear_color(255, 0, 0);
+		dispatch.gf_clear();
+		Pixel pixel{};
+		require(bridge.flip(&pixel), "Stock menu frame did not present through the bridge");
+		checkPixel(pixel, {255, 0, 0, 255});
+
+		// The real gameplay call order clears before it declares a scene.
+		// That clear must not open a menu pass that blocks scene geometry.
+		dispatch.gf_setup_frame();
+		dispatch.gf_set_clear_color(0, 0, 255);
+		dispatch.gf_clear();
+		dispatch.gf_zbuffer_clear(TRUE);
+		dispatch.gf_scene_texture_begin();
+		dispatch.gf_scene_texture_end();
+		drawStockOverlay(dispatch, {0, 255, 0, 128}, true, -0.5f);
+		require(bridge.flip(&pixel), "Stock scene and HUD did not present through the bridge");
+		checkPixel(pixel, {0, 128, 127, 255});
+
+		// A lower-half OpenGL viewport must not affect the first D3D pixel.
+		const int half = dispatch.max_h / 2;
+		dispatch.gf_setup_frame();
+		dispatch.gf_set_clear_color(255, 0, 0);
+		dispatch.gf_clear();
+		dispatch.gf_set_viewport(0, 0, dispatch.max_w, half);
+		drawStockOverlay(dispatch, {0, 255, 0, 255}, false);
+		require(bridge.flip(&pixel), "Lower-half viewport frame did not present");
+		checkPixel(pixel, {255, 0, 0, 255});
+		dispatch.gf_setup_frame();
+		dispatch.gf_clear();
+		dispatch.gf_set_viewport(0, dispatch.max_h - half, dispatch.max_w, half);
+		drawStockOverlay(dispatch, {0, 255, 0, 255}, false);
+		require(bridge.flip(&pixel), "Upper-half viewport frame did not present");
+		checkPixel(pixel, {0, 255, 0, 255});
+	}
+	dispatch.gf_setup_frame();
+	require(restored == 1, "Bridge did not restore the previous shared callback on teardown");
+}
+
 void run()
 {
-	Video video;
-	const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-		SDL_CreateWindow("FreeSpace D3D12 SDL viewport fixture", 360, 240, SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
-	if (!window) {
-		throw std::runtime_error(std::string("SDL window creation: ") + SDL_GetError());
-	}
-	SDL_PumpEvents();
+	SDLGraphicsOperations platform;
+	auto windowOwner = createDevelopmentWindow(platform);
+	auto* window = windowOwner->toSDLWindow();
 	const auto shader = dx::embeddedStockShader(dx::StockShader::ToneMap);
 	const auto primitiveShader = dx::embeddedStockShader(dx::StockShader::DefaultMaterial);
 	require(shader && primitiveShader, "Engine library did not embed the stock tone map and material shaders");
@@ -257,7 +328,7 @@ void run()
 	std::unique_ptr<dx::FullscreenPass> tone, copy;
 	std::unique_ptr<dx::EnginePrimitives> primitives;
 	std::unique_ptr<dx::EngineForwardModels> models;
-	dx::ViewportRenderer viewport(window.get(), true);
+	dx::ViewportRenderer viewport(window, true);
 	tone = std::make_unique<dx::FullscreenPass>(viewport.device().gpu.Get(), dx::CompositionTarget::Format,
 		sizeof(ToneMapping), shader.vertex, shader.pixel);
 	primitives = std::make_unique<dx::EnginePrimitives>(viewport.device().gpu.Get(),
@@ -283,10 +354,12 @@ void run()
 	std::array<Pixel, 4> colorPixels{{{20, 40, 160, 255}, {20, 40, 160, 255},
 		{20, 40, 160, 255}, {20, 40, 160, 255}}};
 	std::array<std::uint8_t, 4> maskPixels{128, 128, 128, 128};
+	std::array<std::uint16_t, 4> color1555{0xfc00, 0xfc00, 0xfc00, 0xfc00};
 	BitmapSession bitmaps;
 	const auto color = bm_create(32, 2, 2, colorPixels.data(), BMP_TEX_XPARENT);
 	const auto mask = bm_create(8, 2, 2, maskPixels.data(), BMP_AABITMAP);
-	require(color >= 0 && mask >= 0, "Bitmap manager could not create fixture textures");
+	const auto legacy = bm_create(16, 2, 2, color1555.data(), BMP_TEX_XPARENT);
+	require(color >= 0 && mask >= 0 && legacy >= 0, "Bitmap manager could not create fixture textures");
 	vm_matrix4_set_identity(&gr_model_view_matrix);
 	vm_matrix4_set_identity(&gr_projection_matrix);
 
@@ -311,6 +384,12 @@ void run()
 	drawStockBitmap(dispatch, color, false);
 	viewport.endComposition(1.0f);
 	present(viewport, {160, 40, 20, 255}); // CPU bytes were BGRA.
+
+	require(viewport.beginFrame(frame), "Could not acquire legacy bitmap frame");
+	viewport.beginComposition();
+	drawStockBitmap(dispatch, legacy, false);
+	viewport.endComposition(1.0f);
+	present(viewport, {255, 0, 0, 255}); // CPU bytes were opaque A1R5G5B5 red.
 
 	require(viewport.beginFrame(frame), "Could not acquire alpha mask frame");
 	viewport.beginComposition();
@@ -338,14 +417,14 @@ void run()
 	drawScene(viewport, *tone, dispatch);
 	present(viewport, {154, 181, 0, 255});
 
-	require(SDL_SetWindowSize(window.get(), 480, 300) && SDL_SyncWindow(window.get()),
+	require(SDL_SetWindowSize(window, 480, 300) && SDL_SyncWindow(window),
 		"SDL failed to resize the viewport");
 	SDL_PumpEvents();
 	require(viewport.beginFrame(frame), "Could not acquire resized SDL frame");
 	require(frame.width != initialWidth && frame.height != initialHeight,
 		"DXGI did not replace its buffers at the new drawable size");
 	int width = 0, height = 0;
-	require(SDL_GetWindowSizeInPixels(window.get(), &width, &height) &&
+	require(SDL_GetWindowSizeInPixels(window, &width, &height) &&
 		frame.width == static_cast<UINT>(width) && frame.height == static_cast<UINT>(height),
 		"DXGI buffers do not match the SDL drawable");
 	drawScene(viewport, *tone, dispatch);
@@ -357,6 +436,7 @@ void run()
 int main()
 {
 	try {
+		runFrameBridge();
 		run();
 		std::puts("PASS: SDL HWND, native WARP viewport, stock primitives, R8 mask, shared lit model, SDR gamma, discard, resize");
 		return 0;

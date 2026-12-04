@@ -372,6 +372,19 @@ namespace os
 		 * @return The created viewport, may be @c nullptr if the viewport can't be created
 		 */
 		virtual std::unique_ptr<Viewport> createViewport(const ViewPortProperties& props) = 0;
+
+		/**
+		 * @brief Creates a native Windows viewport for an explicitly invoked D3D12 development backend.
+		 *
+		 * This creates only the window, not the renderer. The viewport must outlive the DXGI
+		 * swap chain; the renderer presents it without calling Viewport::swapBuffers().
+		 * The default implementation rejects this request. This does not select a game
+		 * renderer or change any persisted graphics settings.
+		 */
+		virtual std::unique_ptr<Viewport> createDirect3D12DevelopmentViewport(const ViewPortProperties&)
+		{
+			return nullptr;
+		}
 	};
 
 	/**

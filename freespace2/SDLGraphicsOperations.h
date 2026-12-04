@@ -16,6 +16,10 @@ class SDLGraphicsOperations: public os::GraphicsOperations {
 	void makeOpenGLContextCurrent(os::Viewport* view, os::OpenGLContext* ctx) override;
 
 	std::unique_ptr<os::Viewport> createViewport(const os::ViewPortProperties& props) override;
+	std::unique_ptr<os::Viewport> createDirect3D12DevelopmentViewport(const os::ViewPortProperties& props) override;
+
+ private:
+	std::unique_ptr<os::Viewport> createViewportImpl(const os::ViewPortProperties& props, bool requireWin32SwapChain);
 };
 
 #endif // _SDL_GRAPHICS_OPERATIONS

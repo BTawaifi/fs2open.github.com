@@ -11,6 +11,7 @@ namespace graphics::directx12 {
 // default-material-v/f shaders, not a custom replacement for stock geometry.
 class DefaultMaterialPass {
 public:
+	enum class ClipDepth { OpenGL, ZeroToOne };
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color;
 		D3D12_CPU_DESCRIPTOR_HANDLE depth;
@@ -20,6 +21,9 @@ public:
 		D3D12_RECT scissor;
 		bool hdr;
 		bool preserveCoverageAlpha;
+		// Shared game matrices use [-W,W] depth except in Vulkan mode.
+		ClipDepth sourceClipDepth = ClipDepth::ZeroToOne;
+		BOOL frontCounterClockwise = TRUE;
 	};
 	struct Request {
 		const material& state;

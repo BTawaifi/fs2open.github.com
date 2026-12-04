@@ -12,6 +12,8 @@
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_opengl3.h"
 
+#include <stdexcept>
+
 namespace {
 void setOGLProperties(const os::ViewPortProperties& props)
 {
@@ -94,8 +96,10 @@ class SDLOpenGLContext: public os::OpenGLContext {
 class SDLWindowViewPort: public os::Viewport {
 	SDL_Window* _window;
 	os::ViewPortProperties _props;
+	bool _direct3D12Development;
  public:
-	SDLWindowViewPort(SDL_Window* window, const os::ViewPortProperties& props) : _window(window), _props(props) {
+	SDLWindowViewPort(SDL_Window* window, const os::ViewPortProperties& props, bool direct3D12Development)
+		: _window(window), _props(props), _direct3D12Development(direct3D12Development) {
 		Assertion(window != nullptr, "Invalid window specified");
 	}
 	~SDLWindowViewPort() override {
@@ -105,6 +109,9 @@ class SDLWindowViewPort: public os::Viewport {
 
 	const os::ViewPortProperties& getProps() const {
 		return _props;
+	}
+	bool isDirect3D12Development() const {
+		return _direct3D12Development;
 	}
 	SDL_Window* toSDLWindow() override {
 		return _window;
@@ -116,6 +123,9 @@ class SDLWindowViewPort: public os::Viewport {
 		return std::make_pair(width, height);
 	}
 	void swapBuffers() override {
+		if (_direct3D12Development) {
+			throw std::logic_error("Present the D3D12 development window through its DXGI swap chain");
+		}
 		SDL_GL_SwapWindow(_window);
 	}
 	void setState(os::ViewportState state) override {
@@ -218,6 +228,26 @@ SDLGraphicsOperations::~SDLGraphicsOperations() {
 }
 std::unique_ptr<os::Viewport> SDLGraphicsOperations::createViewport(const os::ViewPortProperties& props)
 {
+	return createViewportImpl(props, false);
+}
+
+std::unique_ptr<os::Viewport> SDLGraphicsOperations::createDirect3D12DevelopmentViewport(const os::ViewPortProperties& props)
+{
+#ifdef _WIN32
+	if (props.enable_opengl || props.enable_vulkan) {
+		mprintf(("D3D12 development viewport cannot request an OpenGL or Vulkan window.\n"));
+		return nullptr;
+	}
+	return createViewportImpl(props, true);
+#else
+	SCP_UNUSED(props);
+	return nullptr;
+#endif
+}
+
+std::unique_ptr<os::Viewport> SDLGraphicsOperations::createViewportImpl(const os::ViewPortProperties& props,
+	bool requireWin32SwapChain)
+{
 	uint32_t windowflags = 0;
 	if (props.enable_opengl) {
 		windowflags |= SDL_WINDOW_OPENGL;
@@ -283,6 +313,15 @@ std::unique_ptr<os::Viewport> SDLGraphicsOperations::createViewport(const os::Vi
 		return nullptr;
 	}
 
+#ifdef _WIN32
+	if (requireWin32SwapChain &&
+		!SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr)) {
+		mprintf(("SDL did not provide a Win32 HWND for the D3D12 development viewport.\n"));
+		SDL_DestroyWindow(window);
+		return nullptr;
+	}
+#endif
+
 	// switch to fullscreen if we should
 	if (props.flags[os::ViewPortFlags::Fullscreen]) {
 		SDL_DisplayMode target;
@@ -301,7 +340,7 @@ std::unique_ptr<os::Viewport> SDLGraphicsOperations::createViewport(const os::Vi
 	SDL_SetWindowPosition(window, x, y);
 	SDL_RaiseWindow(window);
 
-	return std::unique_ptr<os::Viewport>(new SDLWindowViewPort(window, props));
+	return std::make_unique<SDLWindowViewPort>(window, props, requireWin32SwapChain);
 }
 void SDLGraphicsOperations::makeOpenGLContextCurrent(os::Viewport* view, os::OpenGLContext* ctx) {
 	if (view == nullptr && ctx == nullptr) {
@@ -312,12 +351,21 @@ void SDLGraphicsOperations::makeOpenGLContextCurrent(os::Viewport* view, os::Ope
 	Assertion(view != nullptr, "Both viewport of context must be valid at this point!");
 	Assertion(ctx != nullptr, "Both viewport of context must be valid at this point!");
 
+	auto* sdlViewport = static_cast<SDLWindowViewPort*>(view);
+	if (sdlViewport->isDirect3D12Development()) {
+		throw std::logic_error("Cannot bind an OpenGL context to a D3D12 development viewport");
+	}
+
 	auto sdlCtx = reinterpret_cast<SDLOpenGLContext*>(ctx);
 	sdlCtx->makeCurrent(view->toSDLWindow());
 }
 std::unique_ptr<os::OpenGLContext> SDLGraphicsOperations::createOpenGLContext(os::Viewport* viewport,
 																			  const os::OpenGLContextAttributes& gl_attrs) {
-	auto sdlViewport = reinterpret_cast<SDLWindowViewPort*>(viewport);
+	auto sdlViewport = static_cast<SDLWindowViewPort*>(viewport);
+	if (sdlViewport->isDirect3D12Development()) {
+		mprintf(("Cannot create an OpenGL context for a D3D12 development viewport.\n"));
+		return nullptr;
+	}
 
 	auto props = sdlViewport->getProps();
 	props.gl_attributes = gl_attrs;

@@ -102,6 +102,7 @@ public:
 	int get_layer_map() const { return Layer_map; }
 	int get_layer_filter() const { return Layer_filter; }
 
+	shader_type get_shader_type() const noexcept { return Sdr_type; }
 	int get_shader_handle() const;
 
 	// get_shader_flags should return a full set of all flags set for this shader

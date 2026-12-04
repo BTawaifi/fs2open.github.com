@@ -96,3 +96,22 @@ SPIR-V and DXIL. The linked fixture submits an indexed textured primitive via
 the shared model and uniform callbacks, then compares unlit and ambient-lit
 readbacks. This does not enable the game selector or cover shadowed, deferred,
 translucent or Alcubierre materials.
+
+A private bridge now installs a subset of the real game-facing dispatch onto
+the native viewport. It defers early clears until it knows whether a frame
+will contain scene geometry, copies or tone-maps the completed scene before
+the shared UI overlays, and applies SDR gamma once at flip. It restores the
+previous dispatch and graphics state during teardown. The Windows fixture
+uses the actual SDL development window factory and checks the early-clear
+sequence, a negative OpenGL clip-space Z, viewport placement and callback
+restoration. Ordinary GL/Vulkan startup is unchanged; there is no DX12 game
+selection. Briefing/tech-room model previews, general render-to-texture,
+movies, the remaining scene passes and Alcubierre still need production
+routing and native Windows validation.
+
+The bitmap adapter now identifies BC DDS through the bitmap manager's
+storage type even when its flags are cleared, accepts 8-bit coverage, and
+expands packed A1R5G5B5 channels to BGRA. It checks the slot signature and
+does not alias unsupported texture collections as 2D. The legacy-color
+fixture uses a CPU-backed bitmap; real DDS/PCX VFS assets, expanded PNG and
+multi-channel mask formats still need parity verification.

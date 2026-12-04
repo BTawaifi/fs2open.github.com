@@ -7,6 +7,7 @@
 #include "graphics/util/uniform_structs.h"
 #include "graphics/uniforms.h"
 
+#include <cmath>
 #include <limits>
 
 namespace graphics::directx12 {
@@ -61,7 +62,9 @@ D3D12_STENCIL_OP stencilOp(StencilOperation op)
 D3D12_RENDER_TARGET_BLEND_DESC blend(const material& m, bool coverage)
 {
 	D3D12_RENDER_TARGET_BLEND_DESC b{};
-	const auto mode = m.get_blend_mode();
+	// This pass writes exactly attachment zero; surface-specific blending
+	// takes precedence over the generic material mode, as in the engine.
+	const auto mode = m.get_blend_mode(0);
 	b.BlendEnable = mode != ALPHA_BLEND_NONE;
 	b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
 	b.LogicOp = D3D12_LOGIC_OP_NOOP;
@@ -98,11 +101,34 @@ D3D12_DEPTH_STENCIL_DESC depthStencil(const material& m, DXGI_FORMAT format)
 	if (format == DXGI_FORMAT_UNKNOWN && (depth != ZBUFFER_TYPE_NONE || m.is_stencil_enabled())) {
 		throw std::invalid_argument("Engine primitive requires an active depth/stencil target");
 	}
-	out.DepthEnable = depth != ZBUFFER_TYPE_NONE;
-	out.DepthWriteMask = (depth == ZBUFFER_TYPE_WRITE || depth == ZBUFFER_TYPE_FULL) ?
-		D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-	out.DepthFunc = (depth == ZBUFFER_TYPE_READ || depth == ZBUFFER_TYPE_FULL) ?
-		D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_ALWAYS;
+	if (m.is_stencil_enabled() && format != DXGI_FORMAT_D24_UNORM_S8_UINT &&
+		format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+		throw std::invalid_argument("Engine primitive stencil state requires a stencil-capable DSV");
+	}
+	switch (depth) {
+	case ZBUFFER_TYPE_NONE:
+		out.DepthEnable = FALSE;
+		out.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		out.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		break;
+	case ZBUFFER_TYPE_READ:
+		out.DepthEnable = TRUE;
+		out.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		out.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+		break;
+	case ZBUFFER_TYPE_WRITE:
+		out.DepthEnable = TRUE;
+		out.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		out.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		break;
+	case ZBUFFER_TYPE_FULL:
+		out.DepthEnable = TRUE;
+		out.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		out.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+		break;
+	default:
+		throw std::invalid_argument("Unknown engine primitive depth mode");
+	}
 	out.StencilEnable = m.is_stencil_enabled();
 	const auto& func = m.get_stencil_func();
 	out.StencilReadMask = static_cast<UINT8>(func.mask & 0xff);
@@ -114,6 +140,29 @@ D3D12_DEPTH_STENCIL_DESC depthStencil(const material& m, DXGI_FORMAT format)
 	out.FrontFace = operations(m.get_front_stencil_op());
 	out.BackFace = operations(m.get_back_stencil_op());
 	return out;
+}
+
+D3D12_TEXTURE_ADDRESS_MODE samplerAddress(const material& state)
+{
+	D3D12_TEXTURE_ADDRESS_MODE address;
+	switch (state.get_texture_addressing()) {
+	case TMAP_ADDRESS_WRAP: address = D3D12_TEXTURE_ADDRESS_MODE_WRAP; break;
+	case TMAP_ADDRESS_CLAMP: address = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; break;
+	case TMAP_ADDRESS_MIRROR: address = D3D12_TEXTURE_ADDRESS_MODE_MIRROR; break;
+	default: throw std::invalid_argument("Unknown engine primitive texture addressing mode");
+	}
+
+	const auto map = state.get_texture_map(TM_BASE_TYPE);
+	if (map >= 0 && bm_is_valid(map)) {
+		const auto bitmapType = bm_get_tcache_type(map);
+		const auto effectiveType = bitmapType != TCACHE_TYPE_NORMAL ? bitmapType : state.get_texture_type();
+		// Match the stock cache: font and UI atlas edges do not wrap even
+		// when world geometry left the global sampler addressing at repeat.
+		if (effectiveType == TCACHE_TYPE_AABITMAP || effectiveType == TCACHE_TYPE_INTERFACE) {
+			return D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		}
+	}
+	return address;
 }
 
 } // namespace
@@ -132,11 +181,14 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	state.PS = {_pixel.data(), _pixel.size()};
 	state.InputLayout = {ia.elements.data(), static_cast<UINT>(ia.elements.size())};
 	state.PrimitiveTopologyType = topologyType(draw.topology);
-	state.RasterizerState.FillMode = draw.state.get_fill_mode() == GR_FILL_MODE_WIRE ?
-		D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
+	switch (draw.state.get_fill_mode()) {
+	case GR_FILL_MODE_WIRE: state.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME; break;
+	case GR_FILL_MODE_SOLID: state.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; break;
+	default: throw std::invalid_argument("Unknown engine primitive fill mode");
+	}
 	state.RasterizerState.CullMode = draw.state.get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
-	// D3D viewport top-left matches Vulkan geometry's flipped viewport convention.
-	state.RasterizerState.FrontCounterClockwise = TRUE;
+	// Winding is defined in render-target coordinates, not clip space.
+	state.RasterizerState.FrontCounterClockwise = target.frontCounterClockwise;
 	state.RasterizerState.DepthClipEnable = TRUE;
 	state.RasterizerState.DepthBias = draw.state.get_depth_bias();
 	state.DepthStencilState = depthStencil(draw.state, target.depthFormat);
@@ -152,7 +204,8 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	const auto& r = d.BackFace;
 	std::vector<int64_t> key{
 		state.PrimitiveTopologyType, state.RasterizerState.FillMode, state.RasterizerState.CullMode,
-		state.RasterizerState.DepthBias, target.colorFormat, target.depthFormat, b.BlendEnable,
+		state.RasterizerState.FrontCounterClockwise, state.RasterizerState.DepthBias,
+		target.colorFormat, target.depthFormat, b.BlendEnable,
 		b.SrcBlend, b.DestBlend, b.SrcBlendAlpha, b.DestBlendAlpha, b.RenderTargetWriteMask,
 		d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask, d.StencilWriteMask,
 		f.StencilFunc, f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp,
@@ -175,10 +228,13 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buffers, FrameUpload& upload,
 	FrameDescriptors& descriptors, const Target& target, const Request& draw)
 {
-	if (!draw.count) {
+	if (draw.count == 0 || target.scissor.right <= target.scissor.left ||
+		target.scissor.bottom <= target.scissor.top) {
 		return;
 	}
-	if (!list || !target.color.ptr || (target.depthFormat != DXGI_FORMAT_UNKNOWN && !target.depth.ptr) ||
+	if (draw.count < 0 || draw.first < 0 || !std::isfinite(draw.alphaThreshold) ||
+		!list || !target.color.ptr || !(target.viewport.Width > 0) || !(target.viewport.Height > 0) ||
+		(target.depthFormat != DXGI_FORMAT_UNKNOWN && !target.depth.ptr) ||
 		!draw.texture.available(upload) || draw.layer >= draw.texture.layerCount()) {
 		throw std::invalid_argument("Missing native default-material draw resources");
 	}
@@ -207,7 +263,21 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	data.srgb = target.hdr;
 	data.intensity = draw.state.get_color_scale();
 	data.alphaThreshold = draw.alphaThreshold;
-	const graphics::matrix_uniforms matrices{gr_model_view_matrix, gr_projection_matrix};
+	graphics::matrix_uniforms matrices{gr_model_view_matrix, gr_projection_matrix};
+	switch (target.sourceClipDepth) {
+	case ClipDepth::OpenGL:
+		// Remap only clip Z: z' = (z + w) / 2. Keep shared GL matrices
+		// untouched and leave viewport Y and homogeneous W unchanged.
+		for (std::size_t column = 0; column < 4; ++column) {
+			auto* position = matrices.projMatrix.a1d + column * 4;
+			position[2] = 0.5f * (position[2] + position[3]);
+		}
+		break;
+	case ClipDepth::ZeroToOne:
+		break;
+	default:
+		throw std::invalid_argument("Unknown clip-depth convention for engine primitive");
+	}
 	const auto generic = upload.uploadConstants(&data, sizeof(data));
 	const auto viewProj = upload.uploadConstants(&matrices, sizeof(matrices));
 	upload.retain(draw.texture.resource());
@@ -219,8 +289,7 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	draw.texture.createArrayView(_layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32));
 	D3D12_SAMPLER_DESC sampler{};
 	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-	const auto address = draw.state.get_texture_addressing() == TMAP_ADDRESS_WRAP ?
-		D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	const auto address = samplerAddress(draw.state);
 	sampler.AddressU = sampler.AddressV = sampler.AddressW = address;
 	sampler.MaxAnisotropy = 1;
 	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;

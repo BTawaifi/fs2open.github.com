@@ -1,0 +1,97 @@
+#pragma once
+
+#include "engine_forward_models.h"
+#include "engine_primitives.h"
+#include "viewport.h"
+
+#include <vector>
+
+namespace graphics::directx12 {
+
+// Private development bridge for the game's shared draw dispatch. This is
+// deliberately not a selectable renderer. The screen and SDL_Window must
+// outlive the bridge. Install after screen/viewport state is initialized and
+// before bm_init. Shut down shared bitmap users and bm_close before destroying
+// the bridge, then destroy the SDL window. Do not replace callbacks while it
+// owns the screen's dispatch table.
+class EngineFrameBridge {
+public:
+	struct ToneMapping {
+		// Exact stock tonemapping-f.sdr payload, without std140 tail padding.
+		float exposure = 1.0f;
+		std::int32_t mode = 0;
+		float x0 = 0, y0 = 0, x1 = 0, toeB = 0, toeLnA = 0, shoulderB = 0;
+		float shoulderLnA = 0, shoulderOffsetX = 0, shoulderOffsetY = 0;
+		float hdrPaperwhite = 0, hdrPeak = 0;
+	};
+
+	struct Options {
+		bool warp = false;
+		bool debug = false;
+		EngineForwardModels::ClipDepth sourceClipDepth = EngineForwardModels::ClipDepth::OpenGL;
+		BOOL modelFrontCounterClockwise = FALSE;
+		BOOL primitiveFrontCounterClockwise = TRUE;
+		// Empty functions use the game's gamma and vsync settings. An empty
+		// tone mapping result means the scene is SDR and should be copied.
+		std::function<bool()> vsync;
+		std::function<float()> gamma;
+		std::function<std::optional<ToneMapping>()> toneMapping;
+	};
+
+	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
+	~EngineFrameBridge();
+	EngineFrameBridge(const EngineFrameBridge&) = delete;
+	EngineFrameBridge& operator=(const EngineFrameBridge&) = delete;
+
+	void beginScene(bool clear = true);
+	void endScene();
+	// Readback is optional for development fixtures; the engine flip callback
+	// never requests one or waits on a per-frame readback. False = no present.
+	bool flip(std::array<std::uint8_t, 4>* readback = nullptr);
+	void discardFrame();
+
+private:
+	enum class Phase { Idle, Ready, Scene, Composition };
+	struct Clear {
+		std::array<float, 4> color;
+		D3D12_RECT area;
+	};
+
+	bool acquire();
+	void setupFrame() const;
+	void beginComposition();
+	void clearColor();
+	void clearDepth(int enable);
+	void flushClears(const SwapChain::Recording& frame, D3D12_CPU_DESCRIPTOR_HANDLE target);
+	std::optional<EnginePrimitives::DrawFrame> primitiveTarget();
+	std::optional<EngineForwardModels::Frame> modelTarget();
+	D3D12_RECT clip(UINT width, UINT height) const;
+	std::optional<D3D12_VIEWPORT> drawViewport(UINT width, UINT height) const;
+	void resetFrame() noexcept;
+	void install();
+	void restoreCallbacks() noexcept;
+
+	template <typename Callback> void remember(Callback& slot)
+	{
+		_restore.emplace_back([&slot, previous = slot]() mutable { slot = std::move(previous); });
+	}
+
+	screen& _dispatch;
+	Options _options;
+	std::vector<std::function<void()>> _restore;
+	std::unique_ptr<EnginePrimitives> _primitives;
+	std::unique_ptr<EngineForwardModels> _models;
+	std::unique_ptr<FullscreenPass> _copy, _tone;
+	// Destroy/drain the viewport before freeing PSOs and buffer/bitmap owners.
+	ViewportRenderer _viewport;
+	std::optional<ToneMapping> _sceneTone;
+	std::optional<bool> _previousSceneHdr;
+	std::vector<Clear> _clears;
+	std::optional<std::array<int, 4>> _viewportRegion;
+	Phase _phase = Phase::Idle;
+	bool _skipped = false;
+	bool _pendingDepthClear = false;
+	float _alphaThreshold = 0;
+};
+
+} // namespace graphics::directx12
