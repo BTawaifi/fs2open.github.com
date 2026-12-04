@@ -1,21 +1,24 @@
-# Review the native Alcubierre change
+# Local test plan for the integrated Alcubierre branch
 
-Start at [SCP master 509f979](https://github.com/scp-fs2open/fs2open.github.com/commit/509f979c4a1abf9358fe624f9c0f3c79f9aedd76), not the older master on the fork. The combined branch preserves the detailed implementation and hardening commits. For staged PRs, use these three deltas in order:
+Use [`feat/alcubierre-merge-candidate`](https://github.com/BTawaifi/fs2open.github.com/tree/feat/alcubierre-merge-candidate) as one complete checkout. It includes the metric, engine, rendering, and converter changes together. You do not need to combine branches. Review splits and upstream merging are deferred until local playtesting is done.
 
-| Review branch | Compare against | Review scope |
-| --- | --- | --- |
-| `review/alcubierre-01-metric` | SCP master | Isolated field math, trajectory, worker pool, and their executable checks. No game activation or content. |
-| `review/alcubierre-02-engine` | `review/alcubierre-01-metric` | Native warp lifecycles, stock fallback, controls and content compatibility, swept contacts, and GL/Vulkan optics. Keep the lifecycle and collision call sites together. |
-| `review/alcubierre-03-converter` | `review/alcubierre-02-engine` | The optional overlay generator, three sound assets, documentation, and generator tests. No demo missions or generated mod included. |
-
-Use the first branch as a standalone upstream PR. After it lands, either target upstream with the next branch on the new base or use the stacked comparisons above to avoid re-reviewing previous layers. The third branch and the combined candidate must have the same tree.
-
-## Engine review map
+## What to check in game
 
 - **Compatibility:** compare stock warp effects, timing and sounds; explicit native types must fall back to conventional warp in multiplayer. Compare old custom warp names, namespaces and identifiers, mission exports, Lua handlers and subsystem replication against SCP master.
 - **Flight and contacts:** check clear Alt+J, cancel, early solid stop, arrival, linked docks, scripted departure hooks, and class changes. Ship, prop, debris and asteroid geometry use a shared swept interval for native warp checks. Ordinary physical contact still damages ships; near passes do not. The automatic metric brace can intercept or enter lockout without damaging the defender's engines.
 - **Rendering:** check stock-only, one lens, then two overlapping lenses in both renderers. Look for one draw per visible lens, correct far-to-near composition and clean fallback when lens textures are unavailable. Sample resolution, cockpit, resize and frame time; do not use compile-only shader checks as proof of synchronized Vulkan execution.
 - **Costs:** use `ALCUBIERRE_PERF_FILE` to separate CPU, draw and copy costs. `gpu_copy` is the sum of scene snapshots and inter-lens refreshes. Compare matching scenes and resolutions; software-rendered measurements are not a GPU performance budget.
+
+## Compare performance on your machine
+
+Use the same mission, camera, renderer, resolution, quality preset, and frame-rate cap (or leave it disabled for both runs). Give the scene time to warm up. Capture a stock scene, one visible lens, then two visible overlapping lenses. In PowerShell, set a different output filename for each executable you run:
+
+```powershell
+$env:ALCUBIERRE_PERF_FILE = Join-Path $PWD 'alcubierre-perf.csv'
+# Launch the engine with the same mission and options as the comparison run.
+```
+
+Within each capture, compare matching steady sections and group frames by `lens_draws`. Compare frame time percentiles and `gpu_copy` alongside `gpu_lens`; do not infer a total FPS gain from a copy timing alone. Keep Vulkan synchronization validation in a correctness run, not in the timed hardware comparison.
 
 ## Repeatable checks
 

@@ -27,7 +27,7 @@ explicit mission-level warp settings. For one ship in one mission, set its
 custom warp-in/out to native **Alcubierre** in FRED instead. In ship tables you
 can use `$Warpin native type: Alcubierre` and `$Warpout native type: Alcubierre`.
 
-See the [model notes](MODEL.md) and [merge review checklist](MERGE_REVIEW.md)
+See the [model notes](MODEL.md) and [integrated branch test plan](MERGE_REVIEW.md)
 for the engine review and gameplay test plan. Multiplayer uses conventional warp with conventional timing and sounds, and
 does not enable metric bracing. Use matching patched executables and the same
 mod data on host and client for converted missions. Older builds may reject
