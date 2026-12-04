@@ -11,7 +11,7 @@
 
 namespace dx = graphics::directx12;
 void validateTextureCopies(const dx::Device& device);
-void validateScenePresentation(const dx::Device& device, HWND window, const std::filesystem::path& path);
+void validateScenePresentation(const dx::Device& device, HWND window, const std::filesystem::path& path, bool embedded);
 void validateStockModel(const dx::Device& device, HWND window, const std::filesystem::path& path, bool embedded);
 void validateLensPipeline(const dx::Device& device, const std::filesystem::path& path);
 
@@ -69,6 +69,7 @@ int main(int argc, char* argv[])
 	bool warp = false;
 	bool debug = false;
 	bool embeddedModel = false;
+	bool embeddedPresentation = false;
 	std::filesystem::path lens, model, presentation;
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], "--warp") == 0) {
@@ -81,12 +82,19 @@ int main(int argc, char* argv[])
 			embeddedModel = true;
 		} else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
 			model = argv[++i];
+		} else if (std::strcmp(argv[i], "--embedded-presentation") == 0) {
+			embeddedPresentation = true;
 		} else if (std::strcmp(argv[i], "--presentation") == 0 && i + 1 < argc) {
 			presentation = argv[++i];
 		} else {
-			std::fprintf(stderr, "Usage: fso_dx12_probe [--warp] [--debug] [--lens shader-directory] [--model shader-directory | --embedded-model] [--presentation shader-directory]\n");
+			std::fprintf(stderr, "Usage: fso_dx12_probe [--warp] [--debug] [--lens shader-directory] [--model shader-directory | --embedded-model] [--presentation shader-directory | --embedded-presentation]\n");
 			return 2;
 		}
+	}
+
+	if ((embeddedPresentation && !presentation.empty()) || (embeddedModel && !model.empty())) {
+		std::fputs("Choose either embedded or external shaders for each fixture\n", stderr);
+		return 2;
 	}
 
 	try {
@@ -112,8 +120,8 @@ int main(int argc, char* argv[])
 			dx::check(device.gpu.As(&diagnostics), "Read D3D12 debug queue");
 		}
 		validateTextureCopies(device);
-		if (!presentation.empty()) {
-			validateScenePresentation(device, window.handle, presentation);
+		if (embeddedPresentation || !presentation.empty()) {
+			validateScenePresentation(device, window.handle, presentation, embeddedPresentation);
 			std::puts("PASS: stock HDR tone map, top-left orientation, FP16 overlay composition, final SDR gamma and discard/reuse");
 		}
 		if (embeddedModel || !model.empty()) {

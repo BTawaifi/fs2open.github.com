@@ -108,8 +108,9 @@ Compile the six named families in the Windows smoke workflow. Configure the
 probe or the development engine with `-DFSO_D3D12_SHADER_PACK_DIR=<directory>`.
 The emitter validates each DXIL bytecode hash, stage profile, current expanded
 GLSL hash and the pair's interface audit before embedding the bytes. This
-does not require Python or shader tools at runtime. The smoke test can use
-`--embedded-model` to create PSOs and draw using the embedded pairs. The game
+does not require Python or shader tools at runtime. The smoke test uses
+`--embedded-model --embedded-presentation` to draw using those embedded pairs.
+The Windows engine build consumes the same audited pack from that CI run. The game
 selector and ordinary mod shader override policy are unchanged; this is
 not a declaration of full shader coverage or reproducible release builds.
 

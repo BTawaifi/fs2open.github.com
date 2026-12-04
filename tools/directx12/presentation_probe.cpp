@@ -1,5 +1,6 @@
 #include "graphics/directx12/composition_target.h"
 #include "graphics/directx12/scene_targets.h"
+#include "graphics/directx12/shader_pack.h"
 #include "graphics/directx12/solid_draw.h"
 
 #include <cmath>
@@ -35,22 +36,33 @@ static_assert(sizeof(ToneMapping) == 52, "Match the stock tonemapping shader's p
 
 } // namespace
 
-void validateScenePresentation(const dx::Device& device, HWND window, const std::filesystem::path& directory)
+void validateScenePresentation(const dx::Device& device, HWND window, const std::filesystem::path& directory,
+	bool embedded)
 {
-	const auto vs = loadShader(directory / "scene-tonemap-v.dxil");
-	const auto ps = loadShader(directory / "scene-tonemap-f.dxil");
-	const auto gammaVs = loadShader(directory / "scene-gamma-v.dxil");
-	const auto gammaPs = loadShader(directory / "scene-gamma-f.dxil");
+	std::vector<char> toneVertex, tonePixel, gammaVertex, gammaPixel;
+	dx::StockShaderPair tone{}, gamma{};
+	if (embedded) {
+		tone = dx::embeddedStockShader(dx::StockShader::ToneMap);
+		gamma = dx::embeddedStockShader(dx::StockShader::Gamma);
+		if (!tone || !gamma) {
+			throw std::runtime_error("The probe was built without the embedded stock presentation shaders");
+		}
+	} else {
+		toneVertex = loadShader(directory / "scene-tonemap-v.dxil");
+		tonePixel = loadShader(directory / "scene-tonemap-f.dxil");
+		gammaVertex = loadShader(directory / "scene-gamma-v.dxil");
+		gammaPixel = loadShader(directory / "scene-gamma-f.dxil");
+		tone = {{toneVertex.data(), toneVertex.size()}, {tonePixel.data(), tonePixel.size()}};
+		gamma = {{gammaVertex.data(), gammaVertex.size()}, {gammaPixel.data(), gammaPixel.size()}};
+	}
 	dx::SceneTargets scene(device.gpu.Get(), 8, 6);
 	dx::FrameUpload upload(device.gpu.Get());
 	dx::FrameDescriptors descriptors(device.gpu.Get());
-	dx::FullscreenPass pass(device.gpu.Get(), dx::SwapChain::Format, sizeof(ToneMapping),
-		{vs.data(), vs.size()}, {ps.data(), ps.size()});
+	dx::FullscreenPass pass(device.gpu.Get(), dx::SwapChain::Format, sizeof(ToneMapping), tone.vertex, tone.pixel);
 	dx::CompositionTarget composition(device.gpu.Get(), 16, 12);
-	dx::FullscreenPass gammaPass(device.gpu.Get(), dx::SwapChain::Format, 16,
-		{gammaVs.data(), gammaVs.size()}, {gammaPs.data(), gammaPs.size()});
+	dx::FullscreenPass gammaPass(device.gpu.Get(), dx::SwapChain::Format, 16, gamma.vertex, gamma.pixel);
 	dx::FullscreenPass compositionPass(device.gpu.Get(), dx::CompositionTarget::Format, sizeof(ToneMapping),
-		{vs.data(), vs.size()}, {ps.data(), ps.size()});
+		tone.vertex, tone.pixel);
 	dx::SolidDraw overlay(device.gpu.Get(), dx::CompositionTarget::Format);
 	dx::SwapChain chain(device, window, 480, 320);
 	dx::SwapChain::Recording frame{};

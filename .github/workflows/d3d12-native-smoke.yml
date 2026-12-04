@@ -58,13 +58,26 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build-dx12-smoke --config Release --parallel
           exit $LASTEXITCODE
-      - name: Draw from embedded stock model bytecode and tone-map an HDR scene on Windows WARP
+      - name: Draw stock models and compose a scene from embedded DXIL on Windows WARP
         shell: pwsh
         run: |
-          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp --embedded-model --presentation .\build-dx12-smoke\shaders
+          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp --embedded-model --embedded-presentation
           exit $LASTEXITCODE
 
+      - name: Publish the audited shader pack for the engine build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: d3d12-audited-stock-shaders
+          path: |
+            build-dx12-smoke/shaders/*.dxil
+            build-dx12-smoke/shaders/shader-probe.json
+            build-dx12-smoke/shaders/pair-probe.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
   engine-build:
+    needs: warp
     concurrency:
       group: d3d12-engine-check-${{ github.ref }}
       cancel-in-progress: false
@@ -76,10 +89,16 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Build the Windows game with D3D12, Vulkan and OpenGL compiled in
+      - name: Fetch the audited shaders from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: d3d12-audited-stock-shaders
+          path: build-dx12-engine/shaders
+      - name: Build the Windows engine with all three backends and the audited DXIL pack
         shell: pwsh
         run: |
-          cmake -S . -B build-dx12-engine -A x64 -DFSO_BUILD_D3D12_DEVELOPMENT=ON -DFSO_BUILD_WITH_OPENGL=ON -DFSO_BUILD_WITH_VULKAN=ON -DFSO_BUILD_FRED2=OFF -DFSO_BUILD_QTFRED=OFF -DFSO_USE_VOICEREC=OFF -DFSO_USE_SPEECH=OFF -DFSO_BUILD_WITH_FFMPEG=OFF -DFSO_BUILD_WITH_DISCORD=OFF -DFSO_BUILD_WITH_OPENXR=OFF -DFSO_USE_LTO=OFF
+          $pack = Join-Path $PWD build-dx12-engine/shaders
+          cmake -S . -B build-dx12-engine -A x64 "-DFSO_D3D12_SHADER_PACK_DIR=$pack" -DFSO_BUILD_D3D12_DEVELOPMENT=ON -DFSO_BUILD_WITH_OPENGL=ON -DFSO_BUILD_WITH_VULKAN=ON -DFSO_BUILD_FRED2=OFF -DFSO_BUILD_QTFRED=OFF -DFSO_USE_VOICEREC=OFF -DFSO_USE_SPEECH=OFF -DFSO_BUILD_WITH_FFMPEG=OFF -DFSO_BUILD_WITH_DISCORD=OFF -DFSO_BUILD_WITH_OPENXR=OFF -DFSO_USE_LTO=OFF
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build-dx12-engine --config Release --parallel 3 -- /verbosity:minimal
           exit $LASTEXITCODE
