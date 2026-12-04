@@ -3,6 +3,7 @@
 
 #include "graphics/grinternal.h"
 #include "model/model.h"
+#include "ship/alcubierre_render.h"
 
 #include <array>
 
@@ -87,11 +88,19 @@ public:
 	StencilFunc Stencil_func;
 	StencilOp Front_stencil_op;
 	StencilOp Back_stencil_op;
+	int Layer_filter = 0;
+	int Layer_map = -1;
 
 protected:
 	void set_shader_type(shader_type init_sdr_type = SDR_TYPE_NONE);
 public:
 	material();
+
+	// Alcubierre layering (MODEL.md section 12): 0 draws every fragment, 1 only the fragments that lie beyond the
+	// field entry of their pixel (the scene the lens bends), 2 only those nearer than it (drawn after the lens).
+	void set_layer_filter(int filter, int entry_map) { Layer_filter = filter; Layer_map = entry_map; }
+	int get_layer_map() const { return Layer_map; }
+	int get_layer_filter() const { return Layer_filter; }
 
 	int get_shader_handle() const;
 
@@ -206,6 +215,8 @@ class model_material : public material
 	int Animated_effect = -1;
 	float Animated_timer = 0.0f;
 
+	const AlcubierreHullOptics* Hull_optics = nullptr;
+
 	float Thrust_scale = -1.0f;
 
 	bool Team_color_set = false;
@@ -278,6 +289,9 @@ public:
 	void set_alpha_mult(float alpha);
 	void reset_alpha_mult();
 
+	void set_hull_optics(const AlcubierreHullOptics* optics) { Hull_optics = optics; }
+	const AlcubierreHullOptics* get_hull_optics() const { return Hull_optics; }
+
 };
 
 class particle_material : public material
@@ -295,11 +309,28 @@ public:
 class distortion_material: public material
 {
 	bool Thruster_render;
+	const AlcubierreBubbleView* Warp_bubble = nullptr;
+	int Lens_pass = 0;       // 0 trace every pixel, 1 write the lens map, 2 read it, 3 entry map, 4 read it and trace the depth
+	int Lens_map_width = 0;
+	int Lens_map_height = 0;
+	float Lens_tolerance = 0.0f; // smoothness tolerance of the lens map read, in pixels (0: the configured default)
+	int Lens_effort = 0;         // 1: the exterior scan of a ray stops after fewer steps (a reduced lens precision under load)
 public:
 	distortion_material();
 
 	void set_thruster_rendering(bool enabled);
 	bool get_thruster_rendering();
+	void set_warp_bubble(const AlcubierreBubbleView* bubble) { Warp_bubble = bubble; }
+	const AlcubierreBubbleView* get_warp_bubble() const { return Warp_bubble; }
+	void set_lens_pass(int pass, int map_width, int map_height, float tolerance = 0.0f) { Lens_pass = pass; Lens_map_width = map_width; Lens_map_height = map_height; Lens_tolerance = tolerance; }
+	float get_lens_tolerance() const { return Lens_tolerance; }
+	void set_lens_effort(int effort) { Lens_effort = effort; }
+	int get_lens_effort() const { return Lens_effort; }
+	int get_lens_pass() const { return Lens_pass; }
+	int get_lens_map_width() const { return Lens_map_width; }
+	int get_lens_map_height() const { return Lens_map_height; }
+
+	uint get_shader_flags() const override;
 };
 
 class shield_material : public material
@@ -337,6 +368,7 @@ class movie_material : public material {
 class batched_bitmap_material : public material {
   public:
 	batched_bitmap_material();
+	uint get_shader_flags() const override;
 };
 
 class nanovg_material : public material {
@@ -369,6 +401,9 @@ class interface_material : public material {
 gr_alpha_blend material_determine_blend_mode(int base_bitmap, bool is_transparent);
 
 gr_zbuffer_type material_determine_depth_mode(bool depth_testing, bool is_transparent);
+
+// Optional mission-load shader precompilation; never renders a scene or allocates lens targets.
+void material_prewarm_alcubierre_shaders_if_requested();
 
 void material_set_interface(material* mat_info, int texture, bool blended, float alpha);
 void material_set_rocket_interface(interface_material* mat_info,

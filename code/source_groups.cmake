@@ -248,6 +248,9 @@ add_file_folder("Default files\\\\data\\\\effects"
 	def_files/data/effects/fxaa-f.sdr
 	def_files/data/effects/fxaa-v.sdr
 	def_files/data/effects/fxaapre-f.sdr
+	def_files/data/effects/alcubierre-spectrum.sdr
+	def_files/data/effects/alcubierre-lens.sdr
+	def_files/data/effects/alcubierre-layer.sdr
 	def_files/data/effects/gamma.sdr
 	def_files/data/effects/gamma-correct-f.sdr
 	def_files/data/effects/irrmap-f.sdr
@@ -490,6 +493,7 @@ add_file_folder("Graphics"
 	graphics/shadows.h
 	graphics/tmapper.h
 	graphics/uniforms.cpp
+	graphics/render_target_return.h
 	graphics/uniforms.h
 )
 

@@ -1,0 +1,35 @@
+// Display mapping of a frequency ratio g = nu_obs / nu_emit (tools/alcubierre/MODEL.md section 7).
+// Each scene channel is a Gaussian band in wavenumber; a Doppler factor g moves and widens the bands,
+// scales the amplitude by g^3 (I_nu / nu^3 is invariant) and the result is integrated against the
+// three observer bands. Keep the constants identical to code/ship/alcubierre_metric.h.
+
+// A transiting hull writes ALC_HULL_MARK into the alpha of the scene colour. Nothing else in the scene makes alpha
+// negative (blending and additive lighting only add or mix non-negative values into it, and the mark survives
+// them unless a surface covers the pixel completely), so a value below -ALC_HULL_THRESHOLD in the scene copy means
+// "this pixel is a transiting hull".
+const float ALC_HULL_MARK = -64.0;
+const float ALC_HULL_THRESHOLD = 8.0;
+
+const float ALC_BAND_WIDTH = 0.12;
+const vec3 ALC_BAND_CENTER = vec3(1.0 / 0.610, 1.0 / 0.545, 1.0 / 0.465);
+
+// Inverse of the raw band overlap matrix at g = 1, column major.
+const mat3 ALC_OVERLAP_INVERSE = mat3(
+	16.185814747, -8.573741726, 1.346600648,
+	-8.573741726, 16.709068782, -2.870304216,
+	1.346600648, -2.870304216, 12.279528781);
+
+vec3 alcubierreSpectrum(vec3 rgb, float g)
+{
+	g = clamp(g, 1.0 / 64.0, 64.0);
+	float variance = (g * g + 1.0) * ALC_BAND_WIDTH * ALC_BAND_WIDTH;
+	float scale = g * g * g * g * ALC_BAND_WIDTH * ALC_BAND_WIDTH * inversesqrt(variance);
+	mat3 raw;
+	for (int row = 0; row < 3; ++row) {
+		for (int col = 0; col < 3; ++col) {
+			float d = g * ALC_BAND_CENTER[col] - ALC_BAND_CENTER[row];
+			raw[col][row] = scale * exp(-d * d / (2.0 * variance));
+		}
+	}
+	return clamp((raw * ALC_OVERLAP_INVERSE) * rgb, 0.0, 64.0);
+}

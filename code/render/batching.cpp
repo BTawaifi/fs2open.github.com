@@ -1117,3 +1117,8 @@ void batching_shutdown()
 		}
 	}
 }
+
+// No producer uses the lens targets until the scene integration is enabled.
+bool Render_target_returns_to_scene = false;
+
+bool batching_warp_bubbles_queued() { return false; }

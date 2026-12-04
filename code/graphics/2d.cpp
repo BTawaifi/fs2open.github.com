@@ -915,6 +915,7 @@ void removeResolutionVROption()
 }
 
 bool Gr_enable_soft_particles = true;
+bool gr_scene_depth_has_forward_hulls = false;
 
 static void parse_soft_particle_func() {
 	bool value;

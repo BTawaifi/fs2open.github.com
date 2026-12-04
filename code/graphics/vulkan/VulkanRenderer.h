@@ -613,6 +613,7 @@ class VulkanRenderer {
 	bool m_supportsRaytracedShadows = false;  // VK_KHR_ray_query + VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations
 	vk::SampleCountFlagBits m_msaaSampleCount = vk::SampleCountFlagBits::e1;  // Validated MSAA sample count
 	bool m_renderTargetActive = false;  // True when rendering to off-screen RT (bm_set_render_target)
+	bool m_renderTargetReturnsToScene = false; // The RT was entered from the scene pass and resumes it when it ends
 	tcache_slot_vulkan* m_screenLayer = nullptr;
 
 	bool m_debugReportEnabled = false;

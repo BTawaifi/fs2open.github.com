@@ -56,6 +56,9 @@ void gr_pop_scale_matrix();
 
 void gr_setup_viewport();
 
+// Puts back the projection matrices that gr_setup_viewport() (and with it bm_set_render_target) replaced.
+void gr_restore_projection_matrices(const matrix4& projection, const matrix4& last_projection);
+
 void gr_reset_matrices();
 
 extern matrix4 gr_texture_matrix;

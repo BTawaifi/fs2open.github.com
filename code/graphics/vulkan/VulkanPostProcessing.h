@@ -69,7 +69,8 @@ struct PostProcessContext {
 	                 vk::ImageUsageFlags usage, vk::ImageAspectFlags aspect,
 	                 vk::Image& outImage, vk::ImageView& outView,
 	                 VulkanAllocation& outAllocation,
-	                 vk::SampleCountFlagBits sampleCount = vk::SampleCountFlagBits::e1)
+	                 vk::SampleCountFlagBits sampleCount = vk::SampleCountFlagBits::e1,
+	                 uint32_t mipLevels = 1)
 	                 const;
 
 	/**
@@ -1220,6 +1221,13 @@ public:
 	}
 
 	/**
+	 * @brief The scene copy with its full mip chain that this frame's warp bubble lenses read
+	 *
+	 * Falls back to the plain effect texture when no bubble was queued before the effect copy of this frame.
+	 */
+	vk::DescriptorImageInfo getLensSourceTextureInfo() const;
+
+	/**
 	 * @brief Get the scene depth copy view (for soft particle depth sampling)
 	 *
 	 * Available for sampling after copySceneDepth() has been called.
@@ -1373,6 +1381,14 @@ private:
 	RenderTarget m_sceneDepthCopy;  // Samplable copy of scene depth (for soft particles)
 	RenderTarget m_sceneDepthBackup; // Scene depth parked across the cockpit render (transfer only)
 	RenderTarget m_sceneEffect;     // RGBA16F effect/composite (snapshot of scene color)
+	mutable bool m_sceneEffectReady = false;
+	mutable vk::Sampler m_lensSampler;       // created only for a visible warp bubble
+	mutable bool m_lensSamplerAttempted = false;
+	mutable RenderTarget m_lensSource;       // m_sceneEffect with a full mip chain, made when a warp bubble needs it
+	bool m_lensSourceSupported = false;
+	mutable bool m_lensSourceAttempted = false;
+	mutable uint32_t m_lensSourceLevels = 0;
+	mutable int m_lensSourceFrame = -1;
 
 	// Scene render pass and framebuffer
 	vk::RenderPass m_sceneRenderPass;       // loadOp=eClear (initial scene begin)

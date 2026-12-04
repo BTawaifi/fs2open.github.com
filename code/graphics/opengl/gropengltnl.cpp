@@ -31,6 +31,7 @@
 #include "graphics/material.h"
 #include "graphics/matrix.h"
 #include "graphics/shadows.h"
+#include "graphics/uniforms.h"
 #include "graphics/util/uniform_structs.h"
 #include "mod_table/mod_table.h"
 #include "lighting/lighting.h"
@@ -38,6 +39,7 @@
 #include "options/Option.h"
 #include "particle/particle.h"
 #include "render/3d.h"
+#include "bmpman/bmpman.h"
 #include "weapon/trails.h"
 #ifdef USE_OPENGL_ES
 #include "es_compatibility.h"
@@ -1077,6 +1079,24 @@ void opengl_tnl_set_model_material(model_material *material_info)
 	}
 }
 
+// Texture unit of the entry map that the per-fragment layering of emitters reads (alcubierre-layer.sdr).
+static constexpr int ENTRY_MAP_TEXTURE_UNIT = 12;
+
+static void opengl_tnl_bind_entry_map(const material* material_info)
+{
+	if (material_info->get_layer_filter() == 0) {
+		return;
+	}
+	Current_shader->program->Uniforms.setTextureUniform("alcEntryMap", ENTRY_MAP_TEXTURE_UNIT);
+	if (material_info->get_layer_map() < 0) {
+		return;
+	}
+	float u_scale = 1.0f;
+	float v_scale = 1.0f;
+	uint32_t array_index = 0;
+	gr_opengl_tcache_set(material_info->get_layer_map(), TCACHE_TYPE_NORMAL, &u_scale, &v_scale, &array_index, ENTRY_MAP_TEXTURE_UNIT);
+}
+
 void opengl_tnl_set_material_particle(particle_material * material_info)
 {
 	opengl_tnl_set_material(material_info, true);
@@ -1091,8 +1111,9 @@ void opengl_tnl_set_material_particle(particle_material * material_info)
 			data->farZ          = Max_draw_distance;
 			data->srgb          = High_dynamic_range ? 1 : 0;
 			data->blend_alpha   = material_info->get_blend_mode() != ALPHA_BLEND_ADDITIVE;
+			data->layer_filter  = material_info->get_layer_filter();
 
-			if (!light_deferred_enabled()) {
+			if (!light_deferred_enabled() || gr_scene_depth_has_forward_hulls) {
 				data->linear_depth = 0;
 			} else {
 				data->linear_depth = 1;
@@ -1101,8 +1122,9 @@ void opengl_tnl_set_material_particle(particle_material * material_info)
 
 	Current_shader->program->Uniforms.setTextureUniform("baseMap", 0);
 	Current_shader->program->Uniforms.setTextureUniform("depthMap", 1);
+	opengl_tnl_bind_entry_map(material_info);
 
-	if (light_deferred_enabled()) {
+	if (light_deferred_enabled() && !gr_scene_depth_has_forward_hulls) {
 		Assert(Scene_position_texture != 0);
 
 		GL_state.Texture.Enable(1, GL_TEXTURE_2D, Scene_position_texture);
@@ -1121,11 +1143,15 @@ void opengl_tnl_set_material_batched(batched_bitmap_material* material_info)
 		[&](graphics::generic_data::batched_data* data) {
 			data->intensity = material_info->get_color_scale();
 			data->color     = material_info->get_color();
+			data->layer_filter = static_cast<float>(material_info->get_layer_filter());
+			data->layer_width  = static_cast<float>(gr_screen.max_w);
+			data->layer_height = static_cast<float>(gr_screen.max_h);
 		});
 
 	gr_matrix_set_uniforms();
 
 	Current_shader->program->Uniforms.setTextureUniform("baseMap", 0);
+	opengl_tnl_bind_entry_map(material_info);
 }
 
 void opengl_tnl_set_material_distortion(distortion_material* material_info)
@@ -1137,20 +1163,41 @@ void opengl_tnl_set_material_distortion(distortion_material* material_info)
 	Current_shader->program->Uniforms.setTextureUniform("baseMap", 0);
 	Current_shader->program->Uniforms.setTextureUniform("depthMap", 1);
 
-	opengl_set_generic_uniform_data<graphics::generic_data::effect_distort_data>(
-		[&](graphics::generic_data::effect_distort_data* data) {
-			data->window_width  = (float)gr_screen.max_w;
-			data->window_height = (float)gr_screen.max_h;
+	// A bubble reads the environment cubemap for light that comes from outside the render target.
+	bool environment_bound = false;
+	if (material_info->get_warp_bubble() != nullptr) {
+		Current_shader->program->Uniforms.setTextureUniform("alcEnvmap", 4);
+		if (ENVMAP > 0) {
+			float u_scale, v_scale;
+			uint32_t array_index;
+			environment_bound = gr_opengl_tcache_set(ENVMAP, TCACHE_TYPE_CUBEMAP, &u_scale, &v_scale, &array_index, 4) != 0;
+		}
+	}
 
-			if (material_info->get_thruster_rendering()) {
-				data->use_offset = 1.0f;
-			} else {
-				data->use_offset = 0.0f;
-			}
-		});
+	const auto set_distortion_base = [&](auto* data) {
+		data->window_width = static_cast<float>(gr_screen.max_w);
+		data->window_height = static_cast<float>(gr_screen.max_h);
+		data->use_offset = material_info->get_thruster_rendering() ? 1.0f : 0.0f;
+	};
+	if (const auto* bubble = material_info->get_warp_bubble()) {
+		opengl_set_generic_uniform_data<graphics::generic_data::effect_distort_data>(
+			[&](graphics::generic_data::effect_distort_data* data) {
+				set_distortion_base(data);
+				data->warp_bubble = 1.0f;
+				graphics::uniforms::convert_warp_bubble(data, *bubble, *material_info);
+				data->warp_misc.xyzw.z = (environment_bound && graphics::uniforms::warp_environment_usable()) ? 1.0f : 0.0f;
+			});
+	} else {
+		opengl_set_generic_uniform_data<graphics::generic_data::effect_distort_stock_data>(
+			[&](graphics::generic_data::effect_distort_stock_data* data) {
+				set_distortion_base(data);
+				data->pad = 0.0f;
+			});
+	}
 
 	Current_shader->program->Uniforms.setTextureUniform("frameBuffer", 2);
-	GL_state.Texture.Enable(2, GL_TEXTURE_2D, Scene_composite_texture);
+	const GLuint lens_source = material_info->get_warp_bubble() != nullptr ? gr_opengl_get_lens_source_texture() : 0;
+	GL_state.Texture.Enable(2, GL_TEXTURE_2D, lens_source != 0 ? lens_source : Scene_composite_texture);
 
 	Current_shader->program->Uniforms.setTextureUniform("distMap", 3);
 	if (material_info->get_thruster_rendering()) {

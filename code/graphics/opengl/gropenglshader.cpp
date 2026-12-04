@@ -73,6 +73,7 @@ struct opengl_uniform_block_binding {
 opengl_uniform_block_binding GL_uniform_blocks[] = {
     {uniform_block_type::Lights, "lightData"},
     {uniform_block_type::ModelData, "modelData"},
+    {uniform_block_type::ModelWarp, "modelWarpData"},
     {uniform_block_type::ShadowMapData, "shadowMapData"},
     {uniform_block_type::NanoVGData, "NanoVGUniformData"},
     {uniform_block_type::DecalInfo, "decalInfoData"},
@@ -565,6 +566,8 @@ void opengl_compile_shader_actual(shader_type sdr, const uint &flags, opengl_sha
 int opengl_compile_shader(shader_type sdr, uint flags)
 {
 	GR_DEBUG_SCOPE("Creating new shader");
+	const ShaderTypeInfo* creation_info = shader_get_type_info(sdr);
+	AlcubierreCreationNote creation_note("opengl program", creation_info ? creation_info->description : "?");
 
 	int sdr_index = -1;
 	int empty_idx;
