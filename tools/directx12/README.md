@@ -100,6 +100,17 @@ gated on defines injected only by this D3D12 tool. This audit does not cover
 every quality permutation, geometry/ray-tracing stages, PSO creation, resource
 binding at runtime, or visual correctness.
 
+## Optional embedded stock shader pack
+
+Compile the six named families in the Windows smoke workflow. Configure the
+probe or the development engine with `-DFSO_D3D12_SHADER_PACK_DIR=<directory>`.
+The emitter validates each DXIL bytecode hash, stage profile, current expanded
+GLSL hash and the pair's interface audit before embedding the bytes. This
+does not require Python or shader tools at runtime. The smoke test can use
+`--embedded-model` to create PSOs and draw using the embedded pairs. The game
+selector and ordinary mod shader override policy are unchanged; this is
+not a declaration of full shader coverage or reproducible release builds.
+
 ## Required before claiming in-game support
 
 1. Run the native probe under WARP and on a Windows GPU with the debug layer.

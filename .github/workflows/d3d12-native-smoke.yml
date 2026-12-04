@@ -42,18 +42,26 @@ jobs:
           $expected = 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113'
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine $expected) { throw 'Unexpected DXC archive checksum' }
           Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP dxcompiler)
-      - name: Translate and check stock forward shaders
+      - name: Translate and audit the stock shader pack
         shell: pwsh
         run: |
           $tools = 'C:\msys64\ucrt64\bin'
           $dxc = Join-Path $env:RUNNER_TEMP dxcompiler\bin\x64\dxc.exe
           if (!(Test-Path $dxc)) { throw 'DXC archive does not contain the Windows x64 compiler' }
-          python tools/directx12/compile_shader_probe.py --shaderc "$tools\libshaderc_shared.dll" --spirv-cross "$tools\spirv-cross.exe" --dxc $dxc --out build-dx12-smoke/shaders --group model-forward-diffuse --group scene-tonemap --require-all
+          python tools/directx12/compile_shader_probe.py --shaderc "$tools\libshaderc_shared.dll" --spirv-cross "$tools\spirv-cross.exe" --dxc $dxc --out build-dx12-smoke/shaders --stock --group stock-default_material --group model-forward-diffuse --group model-forward-diffuse-hdr --group scene-tonemap --group scene-copy --group scene-gamma --require-all
           exit $LASTEXITCODE
-      - name: Draw a stock model and tone-map an HDR scene on Windows WARP
+      - name: Embed audited stock DXIL in the native probe
         shell: pwsh
         run: |
-          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp --model .\build-dx12-smoke\shaders --presentation .\build-dx12-smoke\shaders
+          $pack = Join-Path $PWD build-dx12-smoke/shaders
+          cmake -S tools/directx12 -B build-dx12-smoke "-DFSO_D3D12_SHADER_PACK_DIR=$pack"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-dx12-smoke --config Release --parallel
+          exit $LASTEXITCODE
+      - name: Draw from embedded stock model bytecode and tone-map an HDR scene on Windows WARP
+        shell: pwsh
+        run: |
+          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp --embedded-model --presentation .\build-dx12-smoke\shaders
           exit $LASTEXITCODE
 
   engine-build:

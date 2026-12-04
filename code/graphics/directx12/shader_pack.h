@@ -1,0 +1,26 @@
+#pragma once
+
+#include "device.h"
+
+namespace graphics::directx12 {
+
+enum class StockShader {
+	DefaultMaterial,
+	ForwardDiffuse,
+	ForwardDiffuseHdr,
+	ToneMap,
+	SceneCopy,
+	Gamma,
+};
+
+struct StockShaderPair {
+	D3D12_SHADER_BYTECODE vertex{};
+	D3D12_SHADER_BYTECODE pixel{};
+	explicit operator bool() const noexcept { return vertex.BytecodeLength && pixel.BytecodeLength; }
+};
+
+// Empty in a development build compiled without a prepared stock shader pack.
+// Does not change the game's shader override policy or enable a renderer.
+StockShaderPair embeddedStockShader(StockShader shader) noexcept;
+
+} // namespace graphics::directx12

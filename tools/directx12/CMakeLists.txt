@@ -25,3 +25,6 @@ target_include_directories(fso_dx12_probe PRIVATE ../../code)
 target_compile_features(fso_dx12_probe PRIVATE cxx_std_17)
 target_compile_definitions(fso_dx12_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(fso_dx12_probe PRIVATE d3d12 dxgi d3dcompiler user32)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/directx12_shader_pack.cmake")
+fso_add_d3d12_shader_pack(fso_dx12_probe "${CMAKE_CURRENT_SOURCE_DIR}/../..")

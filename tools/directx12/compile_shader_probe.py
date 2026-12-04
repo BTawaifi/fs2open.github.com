@@ -2,6 +2,7 @@
 """Build selected unchanged FSO shaders into DXIL; this is not a runtime shader compiler."""
 import argparse
 import ctypes as c
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -266,6 +267,19 @@ def compare_pair(vertex, pixel):
     return mismatch
 
 
+def shader_source(root, name, flags):
+    defines = "".join(f"#define {flag}\n" for flag in flags)
+    header = "#version 450\n#extension GL_ARB_separate_shader_objects : enable\n"
+    header += "#define GLOBAL_FAR_Z 1000000.0\n#define NUM_SHADOW_CASCADES 8\n#define MAX_RT_SHADOW_LIGHTS 4\n"
+    return header + defines + preprocess(expand(root, name, flags))
+
+def shader_groups(root, include_stock):
+    groups = [(key, f"{base}-v.sdr", f"{base}-f.sdr", flags) for key, (base, flags) in SHADERS.items()]
+    groups.extend(PRESENTATION_STAGES)
+    if include_stock:
+        groups.extend(stock_stages(root))
+    return groups
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--shaderc", default="libshaderc.so.1")
@@ -280,10 +294,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     compile_spirv = compiler(args.shaderc)
     status = {}
-    groups = [(key, f"{base}-v.sdr", f"{base}-f.sdr", flags) for key, (base, flags) in SHADERS.items()]
-    groups.extend(PRESENTATION_STAGES)
-    if args.stock:
-        groups.extend(stock_stages(src))
+    groups = shader_groups(src, args.stock)
     if args.group:
         missing = set(args.group) - {group for group, *_ in groups}
         if missing:
@@ -293,10 +304,7 @@ def main():
         for name, stage, profile, filename in (("v", 0, "vs_6_0", vertex), ("f", 1, "ps_6_0", pixel)):
             key = f"{group}-{name}"
             try:
-                defines = "".join(f"#define {flag}\n" for flag in flags)
-                header = "#version 450\n#extension GL_ARB_separate_shader_objects : enable\n"
-                header += "#define GLOBAL_FAR_Z 1000000.0\n#define NUM_SHADOW_CASCADES 8\n#define MAX_RT_SHADOW_LIGHTS 4\n"
-                text = header + defines + preprocess(expand(src, filename, flags))
+                text = shader_source(src, filename, flags)
                 spv, hlsl, dxil = [args.out / f"{key}.{ext}" for ext in ("spv", "hlsl", "dxil")]
                 for path in (spv, hlsl, dxil):
                     path.unlink(missing_ok=True)
@@ -307,7 +315,8 @@ def main():
                 hlsl.write_text(rewritten, encoding="utf-8")
                 subprocess.run([args.dxc, "-T", profile, "-E", "main", "-Fo", str(dxil), str(hlsl)],
                                check=True, text=True, capture_output=True)
-                if dxil.read_bytes()[:4] != b"DXBC":
+                binary = dxil.read_bytes()
+                if binary[:4] != b"DXBC":
                     raise RuntimeError("DXC did not emit a DXIL container")
                 reflected = subprocess.run([args.spirv_cross, str(spv), "--reflect"],
                                            check=True, text=True, capture_output=True)
@@ -323,7 +332,9 @@ def main():
                 signature = dxil_signatures(dump)
                 if name == "v" and "sv_position0" not in signature["out"]:
                     raise RuntimeError("DXIL vertex signature lacks SV_Position")
-                status[key] = {"dxil_bytes": dxil.stat().st_size, "registers": registers, "resource_remap": bindings,
+                status[key] = {"dxil_bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest(),
+                               "source_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "profile": profile,
+                               "registers": registers, "resource_remap": bindings,
                                "resource_contract": [contract[k] for k in sorted(actual)],
                                "signature": signature}
                 print(f"PASS {key} ({dxil.stat().st_size} bytes)")

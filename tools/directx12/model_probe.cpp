@@ -1,4 +1,5 @@
 #include "graphics/directx12/forward_model.h"
+#include "graphics/directx12/shader_pack.h"
 
 #include <cstddef>
 #include <cstring>
@@ -185,11 +186,21 @@ void modelFrame(const dx::ForwardModel& pipeline, dx::SwapChain& chain, dx::Fram
 
 } // namespace
 
-void validateStockModel(const dx::Device& device, HWND window, const std::filesystem::path& directory)
+void validateStockModel(const dx::Device& device, HWND window, const std::filesystem::path& directory, bool embedded)
 {
 	dx::requireStockShaderSupport(device.gpu.Get());
-	const auto vertexShader = loadShader(directory / "model-forward-diffuse-v.dxil");
-	const auto pixelShader = loadShader(directory / "model-forward-diffuse-f.dxil");
+	std::vector<char> vertexShader, pixelShader;
+	dx::StockShaderPair shaders{};
+	if (embedded) {
+		shaders = dx::embeddedStockShader(dx::StockShader::ForwardDiffuse);
+		if (!shaders) {
+			throw std::runtime_error("Stock shader pack not embedded in this probe");
+		}
+	} else {
+		vertexShader = loadShader(directory / "model-forward-diffuse-v.dxil");
+		pixelShader = loadShader(directory / "model-forward-diffuse-f.dxil");
+		shaders = {{vertexShader.data(), vertexShader.size()}, {pixelShader.data(), pixelShader.size()}};
+	}
 	const D3D12_INPUT_ELEMENT_DESC elements[] = {
 		{"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 		{"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, uv), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -224,12 +235,20 @@ void validateStockModel(const dx::Device& device, HWND window, const std::filesy
 	device.gpu->CreateDepthStencilView(depth.Get(), nullptr, depthHandle);
 
 	const dx::ForwardModel model(device.gpu.Get(), {dx::SwapChain::Format, DepthFormat},
-		{elements, std::size(elements)}, {vertexShader.data(), vertexShader.size()}, {pixelShader.data(), pixelShader.size()});
+		{elements, std::size(elements)}, shaders.vertex, shaders.pixel);
 	dx::FrameUpload uploads(device.gpu.Get());
 	dx::FrameDescriptors descriptors(device.gpu.Get());
 	dx::TextureUpload diffuse(device.gpu.Get(), 2, 2, 3, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
 	const dx::ForwardModel modelReadOnly(device.gpu.Get(), {dx::SwapChain::Format, DepthFormat, D3D12_CULL_MODE_NONE, FALSE, FALSE},
-		{elements, std::size(elements)}, {vertexShader.data(), vertexShader.size()}, {pixelShader.data(), pixelShader.size()});
+		{elements, std::size(elements)}, shaders.vertex, shaders.pixel);
+	if (embedded) {
+		const auto hdr = dx::embeddedStockShader(dx::StockShader::ForwardDiffuseHdr);
+		if (!hdr) {
+			throw std::runtime_error("Missing embedded HDR forward shader");
+		}
+		const dx::ForwardModel hdrPipeline(device.gpu.Get(), {DXGI_FORMAT_R16G16B16A16_FLOAT, DepthFormat},
+			{elements, std::size(elements)}, hdr.vertex, hdr.pixel);
+	}
 	const DepthReadback readback(device.gpu.Get(), depth.Get());
 	dx::SwapChain chain(device, window, width, height);
 	modelFrame<std::uint16_t>(model, chain, uploads, descriptors, depthHandle, diffuse, readback, false, false, Green, 0.25f);

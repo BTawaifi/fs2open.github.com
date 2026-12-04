@@ -9,6 +9,8 @@ ADD_LIBRARY(code STATIC ${source_files} ${VOICE_REC_FILES})
 target_compile_features(code PUBLIC cxx_std_17)
 
 if(FSO_BUILD_D3D12_DEVELOPMENT)
+	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/directx12_shader_pack.cmake")
+	fso_add_d3d12_shader_pack(code "${CMAKE_CURRENT_SOURCE_DIR}/..")
 	target_sources(code PRIVATE
 		graphics/directx12/device.cpp
 		graphics/directx12/device.h
