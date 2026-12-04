@@ -1,6 +1,8 @@
 #include "viewport.h"
+#include "shader_pack.h"
 
 #include <SDL3/SDL_video.h>
+#include <cmath>
 #include <string>
 
 namespace graphics::directx12 {
@@ -53,6 +55,7 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 		if (changed) {
 			// Resize has drained submissions that could reference the old scene.
 			_scene.reset();
+			_composition.reset();
 			_sceneInitialized = false;
 		}
 	}
@@ -62,6 +65,7 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 	_uploads.begin(recording.slot);
 	_descriptors.begin(recording.slot);
 	_active = recording;
+	_compositionEncoded = false;
 	return true;
 }
 
@@ -72,8 +76,8 @@ bool ViewportRenderer::present(bool vsync)
 	}
 	// Do not pass ALLOW_TEARING until both monitor and swap-chain feature support
 	// are negotiated. Interval zero alone is legal on a flip-model swap chain.
-	if (_sceneOpen) {
-		throw std::logic_error("Close the D3D12 geometry pass before presentation");
+	if (_sceneOpen || _compositionOpen) {
+		throw std::logic_error("Close active D3D12 passes before presentation");
 	}
 	_active.reset();
 	_descriptors.seal();
@@ -92,6 +96,10 @@ void ViewportRenderer::discardFrame()
 	if (_swapChain) {
 		_swapChain->discardFrame();
 	}
+	if (_compositionOpen) {
+		_composition->abandon();
+		_compositionOpen = false;
+	}
 	_uploads.finish(false);
 	_descriptors.seal();
 	if (_sceneOpen) {
@@ -102,30 +110,34 @@ void ViewportRenderer::discardFrame()
 
 void ViewportRenderer::drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip)
 {
-	if (!_active || _sceneOpen) {
+	if (!_active || _sceneOpen || _compositionEncoded) {
 		throw std::logic_error("Cannot draw to the swap chain outside the D3D12 presentation pass");
 	}
-	if (!_solid) {
-		_solid = std::make_unique<SolidDraw>(_device.gpu.Get());
+	const auto composition = activeComposition();
+	auto& renderer = _solid[composition ? 1 : 0];
+	if (!renderer) {
+		renderer = std::make_unique<SolidDraw>(_device.gpu.Get(), composition ? CompositionTarget::Format : SwapChain::Format);
 	}
-	_solid->triangles(*_active, _uploads, vertices, count, clip);
+	renderer->triangles(composition.value_or(*_active), _uploads, vertices, count, clip);
 }
 
 void ViewportRenderer::drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count,
 	SolidDraw::Clip clip)
 {
-	if (!_active || _sceneOpen) {
+	if (!_active || _sceneOpen || _compositionEncoded) {
 		throw std::logic_error("Cannot draw a bitmap outside the D3D12 presentation pass");
 	}
-	if (!_bitmap) {
-		_bitmap = std::make_unique<BitmapDraw>(_device.gpu.Get());
+	const auto composition = activeComposition();
+	auto& renderer = _bitmap[composition ? 1 : 0];
+	if (!renderer) {
+		renderer = std::make_unique<BitmapDraw>(_device.gpu.Get(), composition ? CompositionTarget::Format : SwapChain::Format);
 	}
-	_bitmap->triangles(*_active, _uploads, _descriptors, texture, layer, vertices, count, clip);
+	renderer->triangles(composition.value_or(*_active), _uploads, _descriptors, texture, layer, vertices, count, clip);
 }
 
 SceneTargets& ViewportRenderer::beginScene(bool clear)
 {
-	if (!_active || _sceneOpen) {
+	if (!_active || _sceneOpen || _compositionOpen || _compositionEncoded) {
 		throw std::logic_error("D3D12 scene geometry requires an acquired frame and no open pass");
 	}
 	if (!_scene) {
@@ -146,14 +158,14 @@ std::optional<SceneTargets::WritableViews> ViewportRenderer::activeSceneGeometry
 	return _scene->sceneGeometryViews(_active->commands);
 }
 
-void ViewportRenderer::compositeScene(const FullscreenPass& pass, const FullscreenPass::Target& target,
-	const void* constants)
+void ViewportRenderer::compositeScene(const FullscreenPass& pass, const void* constants)
 {
-	if (!_active || _sceneOpen || !_sceneTouched || !_scene) {
-		throw std::logic_error("D3D12 scene composition requires a closed scene pass from the current frame");
+	if (!_active || _sceneOpen || !_sceneTouched || !_scene || !_compositionOpen) {
+		throw std::logic_error("D3D12 scene composition requires a closed scene pass and an open composition");
 	}
 	const auto sampled = _scene->sampledColor(SceneTargets::Color::Scene);
-	pass.draw(_active->commands, _descriptors, _uploads, target, {sampled.image, sampled.view}, constants);
+	pass.draw(_active->commands, _descriptors, _uploads, _composition->writable(_active->commands),
+		{sampled.image, sampled.view}, constants);
 }
 
 void ViewportRenderer::endScene()
@@ -163,6 +175,50 @@ void ViewportRenderer::endScene()
 	}
 	_scene->endGeometry(_active->commands);
 	_sceneOpen = false;
+}
+
+void ViewportRenderer::beginComposition()
+{
+	if (!_active || _sceneOpen || _compositionOpen || _compositionEncoded) {
+		throw std::logic_error("D3D12 composition requires an acquired, unencoded frame and no open pass");
+	}
+	if (!_composition) {
+		_composition = std::make_unique<CompositionTarget>(_device.gpu.Get(), _active->width, _active->height);
+	}
+	_composition->begin(_active->commands);
+	_compositionOpen = true;
+}
+
+std::optional<SwapChain::Recording> ViewportRenderer::activeComposition() const
+{
+	if (!_compositionOpen || !_active) {
+		return std::nullopt;
+	}
+	const auto target = _composition->writable(_active->commands);
+	return SwapChain::Recording{_active->commands, target.image, target.color, _active->slot,
+		target.width, target.height};
+}
+
+void ViewportRenderer::endComposition(float gamma)
+{
+	if (!_active || !_compositionOpen || !std::isfinite(gamma)) {
+		throw std::logic_error("D3D12 final encode requires an active composition and finite gamma");
+	}
+	// Match generic_data::gamma_encode_data for the stock SDR gamma variant.
+	const std::array<float, 4> data{gamma, 0, 0, 0};
+	if (!_gammaPass) {
+		const auto shader = embeddedStockShader(StockShader::Gamma);
+		if (!shader) {
+			throw std::runtime_error("D3D12 composition requires the embedded stock SDR gamma shader");
+		}
+		_gammaPass = std::make_unique<FullscreenPass>(_device.gpu.Get(), SwapChain::Format,
+			static_cast<UINT>(sizeof(data)), shader.vertex, shader.pixel);
+	}
+	const auto source = _composition->end(_active->commands);
+	_gammaPass->draw(_active->commands, _descriptors, _uploads,
+		{_active->color, _active->rtv, _active->width, _active->height}, source, data.data());
+	_compositionOpen = false;
+	_compositionEncoded = true;
 }
 
 } // namespace graphics::directx12

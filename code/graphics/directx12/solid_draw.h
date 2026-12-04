@@ -20,7 +20,7 @@ public:
 		LONG left, top, right, bottom;
 	};
 
-	explicit SolidDraw(ID3D12Device* device);
+	explicit SolidDraw(ID3D12Device* device, DXGI_FORMAT format = SwapChain::Format);
 	void triangles(const SwapChain::Recording& frame, FrameUpload& upload, const Vertex* vertices,
 		UINT count, Clip clip) const;
 
@@ -37,7 +37,7 @@ public:
 		float x, y, u, v;
 		std::array<std::uint8_t, 4> rgba;
 	};
-	explicit BitmapDraw(ID3D12Device* device);
+	explicit BitmapDraw(ID3D12Device* device, DXGI_FORMAT format = SwapChain::Format);
 	void triangles(const SwapChain::Recording& frame, FrameUpload& upload, FrameDescriptors& descriptors,
 		const TextureUpload& texture, UINT layer, const Vertex* vertices, UINT count, SolidDraw::Clip clip) const;
 

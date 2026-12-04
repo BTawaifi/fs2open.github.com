@@ -75,6 +75,9 @@ this is a correctness safeguard, not yet a performance benchmark.
 
 Scene composition uses a separate checked single-sample fullscreen target. The
 top-left D3D12 variant of the stock procedural triangle is tested with an
-asymmetric HDR source for the stock tone mapper. Display-referred HUD/UI
-composition and final whole-frame gamma remain separate gates, as does
-resize with different logical rendering and output dimensions.
+asymmetric HDR source for the stock tone mapper. The development viewport has an explicit SDR composition
+FP16 target for scene + overlays and a final whole-frame SDR gamma leg, ordered like
+the stock Vulkan path. The Windows fixture checks an alpha-blended overlay
+before gamma and repeats composition after discarding a recording. These are
+prerequisites; the shared game HUD, menus, HDR output, and resolution/fullscreen
+flows still need to be routed and exercised.

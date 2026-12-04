@@ -5,7 +5,7 @@
 #include "frame_descriptors.h"
 #include "solid_draw.h"
 #include "scene_targets.h"
-#include "fullscreen_pass.h"
+#include "composition_target.h"
 
 #include <memory>
 #include <optional>
@@ -29,11 +29,16 @@ public:
 	void drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
 	SceneTargets& beginScene(bool clear);
 	void endScene();
+	// Menu-only frames may open composition without a scene. If there is a
+	// scene, finish geometry, open composition, then tone-map/copy before UI.
+	void beginComposition();
+	std::optional<SwapChain::Recording> activeComposition() const;
+	void endComposition(float gamma);
 	const SwapChain::Recording* activeFrame() const noexcept { return _active ? &*_active : nullptr; }
 	std::optional<SceneTargets::WritableViews> activeSceneGeometry() const;
-	// Tonemap/copy into a distinct, caller-owned composition target. The
-	// caller still owns HUD/menu composition and final gamma presentation.
-	void compositeScene(const FullscreenPass& pass, const FullscreenPass::Target& target, const void* constants);
+	// Tone-map/copy into the active composition before HUD drawing. The
+	// caller must keep the supplied pass alive through frame retirement.
+	void compositeScene(const FullscreenPass& pass, const void* constants);
 	const Device& device() const noexcept { return _device; }
 	FrameUpload& transientUpload() noexcept { return _uploads; }
 	FrameDescriptors& transientDescriptors() noexcept { return _descriptors; }
@@ -45,11 +50,15 @@ private:
 	// Swap chain drains before upload pages are destroyed (reverse member order).
 	FrameUpload _uploads;
 	FrameDescriptors _descriptors;
-	std::unique_ptr<SolidDraw> _solid;
-	std::unique_ptr<BitmapDraw> _bitmap;
+	std::array<std::unique_ptr<SolidDraw>, 2> _solid;
+	std::array<std::unique_ptr<BitmapDraw>, 2> _bitmap;
 	std::unique_ptr<SceneTargets> _scene;
+	std::unique_ptr<CompositionTarget> _composition;
+	std::unique_ptr<FullscreenPass> _gammaPass;
 	std::unique_ptr<SwapChain> _swapChain;
 	std::optional<SwapChain::Recording> _active;
+	bool _compositionOpen = false;
+	bool _compositionEncoded = false;
 	bool _sceneOpen = false;
 	bool _sceneTouched = false;
 	bool _sceneInitialized = false;

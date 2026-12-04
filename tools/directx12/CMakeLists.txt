@@ -17,6 +17,7 @@ add_executable(fso_dx12_probe
 	../../code/graphics/directx12/shader_layout.cpp
 	../../code/graphics/directx12/solid_draw.cpp
 	../../code/graphics/directx12/texture_upload.cpp
+	../../code/graphics/directx12/composition_target.cpp
 	../../code/graphics/directx12/scene_targets.cpp
 	../../code/graphics/directx12/forward_model.cpp
 	../../code/graphics/directx12/fullscreen_pass.cpp

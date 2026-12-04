@@ -27,6 +27,8 @@ It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
   a running mission or a deferred/material-variant parity test.
 - With `--presentation`, tone-map the real HDR scene attachment through
   the stock shader and validate an asymmetric source and known SDR pixel.
+  Repeat after discarding an open composition, blend a translucent screen
+  primitive in the FP16 composition target, and check final whole-frame gamma.
 
 ## Engine development components
 

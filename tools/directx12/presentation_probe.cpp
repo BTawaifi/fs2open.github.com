@@ -1,5 +1,6 @@
-#include "graphics/directx12/fullscreen_pass.h"
+#include "graphics/directx12/composition_target.h"
 #include "graphics/directx12/scene_targets.h"
+#include "graphics/directx12/solid_draw.h"
 
 #include <cmath>
 #include <cstring>
@@ -38,11 +39,19 @@ void validateScenePresentation(const dx::Device& device, HWND window, const std:
 {
 	const auto vs = loadShader(directory / "scene-tonemap-v.dxil");
 	const auto ps = loadShader(directory / "scene-tonemap-f.dxil");
+	const auto gammaVs = loadShader(directory / "scene-gamma-v.dxil");
+	const auto gammaPs = loadShader(directory / "scene-gamma-f.dxil");
 	dx::SceneTargets scene(device.gpu.Get(), 8, 6);
 	dx::FrameUpload upload(device.gpu.Get());
 	dx::FrameDescriptors descriptors(device.gpu.Get());
 	dx::FullscreenPass pass(device.gpu.Get(), dx::SwapChain::Format, sizeof(ToneMapping),
 		{vs.data(), vs.size()}, {ps.data(), ps.size()});
+	dx::CompositionTarget composition(device.gpu.Get(), 16, 12);
+	dx::FullscreenPass gammaPass(device.gpu.Get(), dx::SwapChain::Format, 16,
+		{gammaVs.data(), gammaVs.size()}, {gammaPs.data(), gammaPs.size()});
+	dx::FullscreenPass compositionPass(device.gpu.Get(), dx::CompositionTarget::Format, sizeof(ToneMapping),
+		{vs.data(), vs.size()}, {ps.data(), ps.size()});
+	dx::SolidDraw overlay(device.gpu.Get(), dx::CompositionTarget::Format);
 	dx::SwapChain chain(device, window, 480, 320);
 	dx::SwapChain::Recording frame{};
 	if (!chain.beginFrame(frame)) {
@@ -82,6 +91,42 @@ void validateScenePresentation(const dx::Device& device, HWND window, const std:
 	constexpr int ExpectedRed = 186;
 	if (!submitted || std::abs(static_cast<int>(pixel[0]) - ExpectedRed) > 1 || pixel[1] || pixel[2] || pixel[3] != 255) {
 		throw std::runtime_error("HDR scene tone map readback disagreed with source orientation or color: " +
+			std::to_string(pixel[0]) + "," + std::to_string(pixel[1]) + "," + std::to_string(pixel[2]) +
+			"," + std::to_string(pixel[3]));
+	}
+	// Cancel an open composition, then reuse the same resource. No recorded
+	// barrier from the dropped frame may affect the next submission.
+	if (!chain.beginFrame(frame)) {
+		throw std::runtime_error("Failed to acquire the D3D12 discard fixture");
+	}
+	composition.begin(frame.commands);
+	chain.discardFrame();
+	composition.abandon();
+
+	if (!chain.beginFrame(frame)) {
+		throw std::runtime_error("Failed to acquire the D3D12 composition fixture");
+	}
+	upload.begin(frame.slot);
+	descriptors.begin(frame.slot);
+	composition.begin(frame.commands);
+	const auto target = composition.writable(frame.commands);
+	compositionPass.draw(frame.commands, descriptors, upload, target, {input.image, input.view}, &constants);
+	constexpr std::array<std::uint8_t, 4> Green{0, 255, 0, 128};
+	const dx::SolidDraw::Vertex triangle[] = {{0, 0, Green}, {16, 0, Green}, {0, 12, Green}};
+	overlay.triangles({frame.commands, target.image, target.color, frame.slot, target.width, target.height},
+		upload, triangle, 3, {0, 0, 16, 12});
+	const auto displaySource = composition.end(frame.commands);
+	const std::array<float, 4> gammaData{2, 0, 0, 0};
+	gammaPass.draw(frame.commands, descriptors, upload, {frame.color, frame.rtv, frame.width, frame.height},
+		displaySource, gammaData.data());
+	descriptors.seal();
+	const auto compositeSubmitted = chain.submitFrame(1, &pixel,
+		[](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &upload);
+	// Blend 50% green over the SDR scene before gamma. Applying gamma before
+	// UI would instead leave the green near 128 and the red near 109.
+	if (!compositeSubmitted || std::abs(static_cast<int>(pixel[0]) - 154) > 2 ||
+		std::abs(static_cast<int>(pixel[1]) - 181) > 2 || pixel[2] || pixel[3] != 255) {
+		throw std::runtime_error("D3D12 whole-frame gamma or overlay blend readback failed: " +
 			std::to_string(pixel[0]) + "," + std::to_string(pixel[1]) + "," + std::to_string(pixel[2]) +
 			"," + std::to_string(pixel[3]));
 	}

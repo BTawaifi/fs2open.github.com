@@ -54,7 +54,7 @@ Microsoft::WRL::ComPtr<ID3DBlob> compile(std::string_view source, const char* en
 }
 
 Microsoft::WRL::ComPtr<ID3D12PipelineState> makePipeline(ID3D12Device* device, ID3D12RootSignature* signature,
-	ID3DBlob* vs, ID3DBlob* ps, const D3D12_INPUT_ELEMENT_DESC* elements, UINT count)
+	ID3DBlob* vs, ID3DBlob* ps, const D3D12_INPUT_ELEMENT_DESC* elements, UINT count, DXGI_FORMAT format)
 {
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
 	desc.pRootSignature = signature;
@@ -83,7 +83,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> makePipeline(ID3D12Device* device, I
 	color.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 	desc.SampleMask = std::numeric_limits<UINT>::max();
 	desc.NumRenderTargets = 1;
-	desc.RTVFormats[0] = SwapChain::Format;
+	desc.RTVFormats[0] = format;
 	desc.SampleDesc.Count = 1;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> result;
 	check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(result.GetAddressOf())), "Create native D3D12 screen pipeline");
@@ -102,7 +102,7 @@ D3D12_RECT clipRect(const SwapChain::Recording& frame, SolidDraw::Clip clip)
 
 } // namespace
 
-SolidDraw::SolidDraw(ID3D12Device* device)
+SolidDraw::SolidDraw(ID3D12Device* device, DXGI_FORMAT format)
 {
 	if (!device) {
 		throw std::invalid_argument("D3D12 solid drawing requires a device");
@@ -128,7 +128,7 @@ SolidDraw::SolidDraw(ID3D12Device* device)
 		{"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(Vertex, rgba), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 	};
 
-	_pipeline = makePipeline(device, _signature.Get(), vs.Get(), ps.Get(), elements, static_cast<UINT>(std::size(elements)));
+	_pipeline = makePipeline(device, _signature.Get(), vs.Get(), ps.Get(), elements, static_cast<UINT>(std::size(elements)), format);
 }
 
 void SolidDraw::triangles(const SwapChain::Recording& frame, FrameUpload& upload, const Vertex* vertices, UINT count, Clip clip) const
@@ -166,7 +166,7 @@ void SolidDraw::triangles(const SwapChain::Recording& frame, FrameUpload& upload
 	list->DrawInstanced(count, 1, 0, 0);
 }
 
-BitmapDraw::BitmapDraw(ID3D12Device* device)
+BitmapDraw::BitmapDraw(ID3D12Device* device, DXGI_FORMAT format)
 {
 	if (!device) {
 		throw std::invalid_argument("D3D12 bitmap drawing requires a device");
@@ -205,7 +205,7 @@ BitmapDraw::BitmapDraw(ID3D12Device* device)
 		{"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, u), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 		{"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(Vertex, rgba), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 	};
-	_pipeline = makePipeline(device, _signature.Get(), vs.Get(), ps.Get(), elements, static_cast<UINT>(std::size(elements)));
+	_pipeline = makePipeline(device, _signature.Get(), vs.Get(), ps.Get(), elements, static_cast<UINT>(std::size(elements)), format);
 }
 
 void BitmapDraw::triangles(const SwapChain::Recording& frame, FrameUpload& upload, FrameDescriptors& descriptors,

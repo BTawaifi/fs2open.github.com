@@ -114,7 +114,7 @@ int main(int argc, char* argv[])
 		validateTextureCopies(device);
 		if (!presentation.empty()) {
 			validateScenePresentation(device, window.handle, presentation);
-			std::puts("PASS: stock HDR scene tonemapping, top-left orientation and exact SDR pixel");
+			std::puts("PASS: stock HDR tone map, top-left orientation, FP16 overlay composition, final SDR gamma and discard/reuse");
 		}
 		if (embeddedModel || !model.empty()) {
 			validateStockModel(device, window.handle, model, embeddedModel);
