@@ -8,6 +8,7 @@ endif()
 add_executable(fso_dx12_probe
 	probe.cpp
 	lens_pipeline.cpp
+	texture_probe.cpp
 	../../code/graphics/directx12/device.cpp
 )
 target_include_directories(fso_dx12_probe PRIVATE ../../code)

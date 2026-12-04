@@ -18,6 +18,8 @@ It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
   unchanged source lens programs translated to DXIL. This does **not** issue a
   lens draw, verify Windows startup, or establish optical parity.
 
+- An exact upload/readback of a two-layer, two-mip texture with unaligned source rows.
+
 ## Build and run on Windows
 
 Use a Developer PowerShell with Visual Studio C++ and the Windows SDK:

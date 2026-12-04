@@ -7,6 +7,7 @@
 #include <utility>
 
 namespace dx = graphics::directx12;
+void validateTextureCopies(const dx::Device& device);
 void validateLensPipeline(const dx::Device& device, const std::filesystem::path& path);
 
 namespace {
@@ -98,6 +99,7 @@ int main(int argc, char* argv[])
 		if (debug) {
 			dx::check(device.gpu.As(&diagnostics), "Read D3D12 debug queue");
 		}
+		validateTextureCopies(device);
 		if (!lens.empty()) {
 			validateLensPipeline(device, lens);
 			std::puts("PASS: native D3D12 Alcubierre lens PSO creation (no warp drawing)");
