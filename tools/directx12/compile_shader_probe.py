@@ -3,11 +3,16 @@
 import argparse
 import ctypes as c
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 
 SHADERS = {
+    # First stock forward material: single scene RTV and real depth. This is
+    # not a substitute for the separate deferred or motion-output variants.
+    "model-forward-diffuse": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE")),
+    "model-forward-diffuse-hdr": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR")),
     "lens": ("effect-distort", ("FLAG_ALCUBIERRE",)),
     "particle-layer": ("effect", ("FLAG_ALCUBIERRE_LAYER",)),
     "bitmap-layer": ("batched", ("FLAG_ALCUBIERRE_LAYER",)),
@@ -80,7 +85,15 @@ def preprocess(lines):
     return "\n".join(out) + "\n"
 
 def compiler(path):
-    lib = c.CDLL(path)
+    dll_directory = None
+    if os.name == "nt" and Path(path).is_file():
+        path = str(Path(path).resolve())
+        dll_directory = os.add_dll_directory(str(Path(path).parent))
+    try:
+        lib = c.CDLL(path)
+    finally:
+        if dll_directory:
+            dll_directory.close()
     ptr, cp, size, integer = c.c_void_p, c.c_char_p, c.c_size_t, c.c_int
 
     def bind(name, restype, *args):
@@ -189,20 +202,51 @@ def dxil_contract(dump):
         result[key] = int(count)
     return result
 
+# Named stock GLSL fields are stripped by shaderc's optimized SPIR-V.
+# Compare the reflected member order to the host std140 offsets and DXIL.
+FORWARD_MODEL_OFFSETS = (
+    0, 64, 128, 192, 256, 320, 336, 848, 852, 856, 860, 864, 880, 884, 888, 892,
+    896, 908, 912, 924, 928, 940, 944, 948, 952, 956, 960, 976, 988, 992, 1004, 1008,
+    1012, 1016, 1020, 1024, 1028, 1032, 1036, 1040, 1044, 1048, 1056, 1120, 1184, 1248, 1256,
+)
+
+def verify_forward_model_constants(info, dump):
+    blocks = [b for b in info.get("ubos", []) if (b["set"], b["binding"]) == (1, 0)]
+    if len(blocks) != 1 or blocks[0]["block_size"] != 1260:
+        raise RuntimeError("Unexpected forward ModelData block size or binding")
+    block = blocks[0]
+    members = info["types"][block["type"]]["members"]
+    if tuple(m["offset"] for m in members) != FORWARD_MODEL_OFFSETS:
+        raise RuntimeError("SPIR-V ModelData member offsets disagree with host layout")
+    # Match each top-level variable by the numeric member suffix emitted by
+    # SPIRV-Cross. Nested light fields have different names and offsets.
+    section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    rows = re.findall(r"(?m)^;\s*.*?\b_\d+_m(\d+)(?:\[\d+\])?;[; ]*; Offset:\s*(\d+)", section)
+    actual = {int(name): int(offset) for name, offset in rows}
+    if actual != dict(enumerate(FORWARD_MODEL_OFFSETS)):
+        raise RuntimeError("DXIL ModelData member offsets disagree with host layout")
+
 def dxil_signatures(dump):
     # Read the first signature tables (not the later PSV interpolation tables).
     block = dump.split("; Pipeline Runtime Information:",1)[0]
     result = {"in": {}, "out": {}}
     active = None
-    expression = re.compile(r"^;\s*(\w+)\s+(\d+)\s+([xyzw]+|N/A)\s+(?:\d+|N/A)\s+(\w+)\s+(\w+)")
+    seen = set()
+    expression = re.compile(r"^;\s*(\w+)\s+(\d+)\s+([xyzw]+|N/A)\s+(?:\d+|N/A|oDepth\w*|oMask|oStencilRef)\s+(\w+)\s+(\w+)\b")
     for line in block.splitlines():
         if line.startswith("; Input signature:"):
             active = "in"
+            seen.add(active)
         elif line.startswith("; Output signature:"):
             active = "out"
+            seen.add(active)
         elif active and (match := expression.match(line)):
-            name,index,mask,system,fmt = match.groups()
-            result[active][name.lower()+index] = {"mask": mask, "system": system, "type": fmt}
+            name, index, mask, system, fmt = match.groups()
+            result[active][name.lower() + index] = {"mask": mask, "system": system, "type": fmt}
+        elif active and re.match(r"^;\s*\w+\s+\d+\s+", line):
+            raise RuntimeError(f"Unrecognized DXIL signature row: {line}")
+    if seen != {"in", "out"}:
+        raise RuntimeError("DXIL input/output signature tables were not found")
     return result
 
 def compare_pair(vertex, pixel):
@@ -223,6 +267,7 @@ def main():
     p.add_argument("--dxc", default="dxc")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--stock", action="store_true", help="Also compile one selected vertex/fragment permutation per shared stock shader")
+    p.add_argument("--group", action="append", help="Only compile a named shader pair (repeat to select several)")
     p.add_argument("--require-all", action="store_true", help="Fail if any selected stage cannot translate or compile")
     args = p.parse_args()
     src = Path(__file__).resolve().parents[2] / "code/def_files/data/effects"
@@ -232,6 +277,11 @@ def main():
     groups = [(key, f"{base}-v.sdr", f"{base}-f.sdr", flags) for key, (base, flags) in SHADERS.items()]
     if args.stock:
         groups.extend(stock_stages(src))
+    if args.group:
+        missing = set(args.group) - {group for group, *_ in groups}
+        if missing:
+            p.error(f"unknown shader group(s): {', '.join(sorted(missing))}")
+        groups = [item for item in groups if item[0] in args.group]
     for group, vertex, pixel, flags in groups:
         for name, stage, profile, filename in (("v", 0, "vs_6_0", vertex), ("f", 1, "ps_6_0", pixel)):
             key = f"{group}-{name}"
@@ -254,15 +304,21 @@ def main():
                     raise RuntimeError("DXC did not emit a DXIL container")
                 reflected = subprocess.run([args.spirv_cross, str(spv), "--reflect"],
                                            check=True, text=True, capture_output=True)
-                contract = reflected_contract(json.loads(reflected.stdout))
+                reflection = json.loads(reflected.stdout)
+                contract = reflected_contract(reflection)
                 dump = subprocess.run([args.dxc, "-dumpbin", str(dxil)], check=True, text=True, capture_output=True).stdout
                 actual = dxil_contract(dump)
                 if any(k not in contract or contract[k]["count"] != n for k,n in actual.items()):
                     raise RuntimeError(f"DXIL descriptor binding disagrees with SPIR-V reflection: {actual}")
                 registers = sorted(set(re.findall(r"register\(([^)]+)\)", hlsl.read_text(encoding="utf-8"))))
+                if group.startswith("model-forward-diffuse"):
+                    verify_forward_model_constants(reflection, dump)
+                signature = dxil_signatures(dump)
+                if name == "v" and "sv_position0" not in signature["out"]:
+                    raise RuntimeError("DXIL vertex signature lacks SV_Position")
                 status[key] = {"dxil_bytes": dxil.stat().st_size, "registers": registers, "resource_remap": bindings,
                                "resource_contract": [contract[k] for k in sorted(actual)],
-                               "signature": dxil_signatures(dump)}
+                               "signature": signature}
                 print(f"PASS {key} ({dxil.stat().st_size} bytes)")
             except (RuntimeError, subprocess.CalledProcessError) as error:
                 details = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)

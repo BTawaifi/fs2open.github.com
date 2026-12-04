@@ -1,0 +1,39 @@
+#pragma once
+
+#include "shader_layout.h"
+#include "texture_upload.h"
+
+namespace graphics::directx12 {
+
+// Stock opaque/cutout forward shader family. Other material families must
+// select separately matched PSO and target contracts, not this pipeline as
+// a fallback. The game does not yet select this backend.
+class ForwardModel {
+public:
+	static constexpr UINT ModelDataBytes = 1260;
+	struct Format {
+		DXGI_FORMAT color;
+		DXGI_FORMAT depth;
+		D3D12_CULL_MODE cull = D3D12_CULL_MODE_NONE;
+		BOOL frontCounterClockwise = FALSE;
+		BOOL depthWrite = TRUE;
+	};
+	struct Target {
+		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
+		D3D12_VIEWPORT viewport;
+		D3D12_RECT scissor;
+	};
+
+	ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
+		D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel);
+	void bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+		const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
+		const D3D12_SAMPLER_DESC& sampler) const;
+
+private:
+	Microsoft::WRL::ComPtr<ID3D12Device> _device;
+	ShaderLayout _layout;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> _pipeline;
+};
+
+} // namespace graphics::directx12

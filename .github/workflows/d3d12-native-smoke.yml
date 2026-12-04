@@ -30,3 +30,27 @@ jobs:
         run: |
           & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp
           exit $LASTEXITCODE
+      - name: Install stock shader translation tools
+        shell: pwsh
+        run: |
+          & C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-spirv-cross"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP dxcompiler.zip
+          $uri = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $expected = 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine $expected) { throw 'Unexpected DXC archive checksum' }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP dxcompiler)
+      - name: Translate and check stock forward shaders
+        shell: pwsh
+        run: |
+          $tools = 'C:\msys64\ucrt64\bin'
+          $dxc = Join-Path $env:RUNNER_TEMP dxcompiler\bin\x64\dxc.exe
+          if (!(Test-Path $dxc)) { throw 'DXC archive does not contain the Windows x64 compiler' }
+          python tools/directx12/compile_shader_probe.py --shaderc "$tools\libshaderc_shared.dll" --spirv-cross "$tools\spirv-cross.exe" --dxc $dxc --out build-dx12-smoke/shaders --group model-forward-diffuse --require-all
+          exit $LASTEXITCODE
+      - name: Draw a stock indexed model on Windows WARP
+        shell: pwsh
+        run: |
+          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp --model .\build-dx12-smoke\shaders
+          exit $LASTEXITCODE

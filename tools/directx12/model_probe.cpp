@@ -1,0 +1,168 @@
+#include "graphics/directx12/forward_model.h"
+
+#include <cstddef>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+namespace dx = graphics::directx12;
+namespace {
+
+using Pixel = std::array<std::uint8_t, 4>;
+const Pixel Red{255, 0, 0, 255}, Blue{0, 0, 255, 255}, Green{0, 255, 0, 255}, Cutout{255, 255, 0, 0};
+constexpr std::array<float, 4> Clear{1, 0, 0, 1};
+
+std::vector<char> loadShader(const std::filesystem::path& path)
+{
+	std::ifstream stream(path, std::ios::binary | std::ios::ate);
+	const auto size = stream.tellg();
+	if (size < 4 || size > 1024 * 1024) {
+		throw std::runtime_error("Missing or invalid model shader: " + path.string());
+	}
+	std::vector<char> data(static_cast<std::size_t>(size));
+	stream.seekg(0);
+	if (!stream.read(data.data(), size) || std::memcmp(data.data(), "DXBC", 4) != 0) {
+		throw std::runtime_error("Could not read native model shader: " + path.string());
+	}
+	return data;
+}
+
+struct Vertex {
+	float position[4], uv[4], normal[3], tangent[4];
+};
+
+Vertex vertex(float x, float y, float depth)
+{
+	return {{x, y, depth, 1}, {0.75f, 0.25f, 0, 1}, {0, 0, 1}, {1, 0, 0, 1}};
+}
+
+dx::FrameUpload::Slice stockModelConstants(dx::FrameUpload& uploads, std::int32_t layer)
+{
+	std::array<std::uint8_t, dx::ForwardModel::ModelDataBytes> block{};
+	auto write = [&](std::size_t offset, const auto& value) {
+		std::memcpy(block.data() + offset, &value, sizeof(value));
+	};
+	constexpr std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+	for (auto offset : {0, 64, 128, 192, 256, 1056, 1120, 1184}) {
+		write(offset, identity);
+	}
+	write(320, std::array<float, 4>{1, 1, 1, 1});
+	write(952, std::int32_t{-1}); // no effect can sample an unbound scene snapshot
+	write(956, layer);
+	return uploads.uploadConstants(block.data(), block.size());
+}
+
+template <typename Index>
+void modelFrame(const dx::ForwardModel& pipeline, dx::SwapChain& chain, dx::FrameUpload& uploads,
+	dx::FrameDescriptors& descriptors, D3D12_CPU_DESCRIPTOR_HANDLE depth, dx::TextureUpload& diffuse,
+	bool reverse, bool cutout, Pixel expect)
+{
+	dx::SwapChain::Recording frame{};
+	if (!chain.beginFrame(frame)) {
+		throw std::runtime_error("Stock D3D12 model probe window was occluded");
+	}
+	uploads.begin(frame.slot);
+	descriptors.begin(frame.slot);
+	const std::array<Pixel, 4> first{Red, Blue, Red, Red}, second{Red, Green, Red, Red},
+		third{Red, Cutout, Red, Red};
+	const std::array<dx::TextureUpload::Source, 3> source{{{first.data(), 8, 16},
+		{second.data(), 8, 16}, {third.data(), 8, 16}}};
+	if (!diffuse.available(uploads)) {
+		diffuse.recordUpload(frame.commands, uploads, source.data(), static_cast<UINT>(source.size()));
+	}
+	frame.commands->ClearRenderTargetView(frame.rtv, Clear.data(), 0, nullptr);
+	frame.commands->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+
+	// Three poison vertices on the opposite side, then separate near/far
+	// model parts. The expected pixel needs both index offsets and base vertex.
+	const std::array vertices{vertex(0.6f, -0.6f, 0.1f), vertex(1, -0.6f, 0.1f), vertex(0.6f, -1, 0.1f),
+		vertex(-1, 1, 0.25f), vertex(0.5f, 1, 0.25f), vertex(-1, -0.5f, 0.25f),
+		vertex(-1, 1, 0.75f), vertex(0.5f, 1, 0.75f), vertex(-1, -0.5f, 0.75f)};
+	const std::array<Index, 15> indices{0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0};
+	auto vb = uploads.allocate(sizeof(vertices), alignof(float));
+	auto ib = uploads.allocate(sizeof(indices), alignof(Index));
+	std::memcpy(vb.cpu, vertices.data(), sizeof(vertices));
+	std::memcpy(ib.cpu, indices.data(), sizeof(indices));
+	const D3D12_VERTEX_BUFFER_VIEW vertexView{vb.gpu, sizeof(vertices), sizeof(Vertex)};
+	const D3D12_INDEX_BUFFER_VIEW indexView{ib.gpu + 4 * sizeof(Index), sizeof(indices) - 4 * sizeof(Index),
+		sizeof(Index) == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
+	const dx::ForwardModel::Target target{frame.rtv, depth,
+		{0, 0, static_cast<float>(frame.width), static_cast<float>(frame.height), 0, 1},
+		{0, 0, static_cast<LONG>(frame.width), static_cast<LONG>(frame.height)}};
+
+	D3D12_SAMPLER_DESC sampler{};
+	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+	sampler.MaxAnisotropy = 1;
+	sampler.MaxLOD = D3D12_FLOAT32_MAX;
+	auto draw = [&](bool nearPart) {
+		const auto constants = stockModelConstants(uploads, nearPart ? (cutout ? 2 : 1) : 0);
+		pipeline.bind(frame.commands, descriptors, uploads, target, constants, diffuse, sampler);
+		frame.commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		frame.commands->IASetVertexBuffers(0, 1, &vertexView);
+		frame.commands->IASetIndexBuffer(&indexView);
+		frame.commands->DrawIndexedInstanced(3, 1, nearPart ? 3 : 6, 2, 0);
+	};
+	draw(!reverse);
+	draw(reverse);
+	descriptors.seal();
+	Pixel actual{};
+	if (!chain.submitFrame(1, &actual, [](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); },
+		&uploads) || actual != expect) {
+		throw std::runtime_error("Stock indexed model readback mismatch: " + std::to_string(actual[0]) + "," +
+			std::to_string(actual[1]) + "," + std::to_string(actual[2]) + "," + std::to_string(actual[3]));
+	}
+}
+
+} // namespace
+
+void validateStockModel(const dx::Device& device, HWND window, const std::filesystem::path& directory)
+{
+	dx::requireStockShaderSupport(device.gpu.Get());
+	const auto vertexShader = loadShader(directory / "model-forward-diffuse-v.dxil");
+	const auto pixelShader = loadShader(directory / "model-forward-diffuse-f.dxil");
+	const D3D12_INPUT_ELEMENT_DESC elements[] = {
+		{"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, uv), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"TEXCOORD", 3, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, tangent), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+	};
+	constexpr UINT width = 480, height = 320;
+	constexpr auto DepthFormat = DXGI_FORMAT_D32_FLOAT;
+	Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> depthHeap;
+	D3D12_DESCRIPTOR_HEAP_DESC heap{};
+	heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+	heap.NumDescriptors = 1;
+	dx::check(device.gpu->CreateDescriptorHeap(&heap, IID_PPV_ARGS(depthHeap.GetAddressOf())), "Create model probe DSV heap");
+	D3D12_HEAP_PROPERTIES memory{};
+	memory.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC image{};
+	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	image.Width = width;
+	image.Height = height;
+	image.DepthOrArraySize = image.MipLevels = 1;
+	image.Format = DepthFormat;
+	image.SampleDesc.Count = 1;
+	image.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	D3D12_CLEAR_VALUE depthClear{};
+	depthClear.Format = DepthFormat;
+	depthClear.DepthStencil.Depth = 1;
+	dx::check(device.gpu->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &image,
+		D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear, IID_PPV_ARGS(depth.GetAddressOf())),
+		"Create stock model probe depth target");
+	const auto depthHandle = depthHeap->GetCPUDescriptorHandleForHeapStart();
+	device.gpu->CreateDepthStencilView(depth.Get(), nullptr, depthHandle);
+
+	const dx::ForwardModel model(device.gpu.Get(), {dx::SwapChain::Format, DepthFormat},
+		{elements, std::size(elements)}, {vertexShader.data(), vertexShader.size()}, {pixelShader.data(), pixelShader.size()});
+	dx::FrameUpload uploads(device.gpu.Get());
+	dx::FrameDescriptors descriptors(device.gpu.Get());
+	dx::TextureUpload diffuse(device.gpu.Get(), 2, 2, 3, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+	dx::SwapChain chain(device, window, width, height);
+	modelFrame<std::uint16_t>(model, chain, uploads, descriptors, depthHandle, diffuse, false, false, Green);
+	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, true, false, Green);
+	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, false, true, Blue);
+	chain.finish();
+}

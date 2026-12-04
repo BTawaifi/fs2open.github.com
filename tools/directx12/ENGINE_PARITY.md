@@ -50,8 +50,11 @@ The stock default-material primitive hook now has a native implementation:
 shared color/texture/clip/depth/stencil state, native uploaded buffers and
 bitmap mips, stock translated VS/PS, per-pass root tables, and indexed fan
 expansion. The geometry adapter records actual model material-group index
-ranges, but model shader/material binding is not yet registered. Stock
-game startup still does not select this incomplete dispatch.
+ranges. A separate development pipeline now binds the real stock forward
+diffuse ModelData block, texture array and depth, with a native Windows
+pixel fixture for 16/32-bit indexed geometry, texture layers, ordered depth
+and alpha cutout. The fixture is not a stock-game start; model variants and
+the game dispatch are not yet registered.
 
 Texture state now commits when the native queue accepts a command list, not
 when a copy is recorded or when the subsequent swap succeeds. Dropping a
@@ -61,3 +64,8 @@ The Windows probe includes a discard/retry with a subsequent sampled-image
 readback. The common shader audit now checks reflected register/array ranges
 against DXIL and compares vertex/pixel user varyings for compiled pairs.
 These are development gates, not substitutes for the actual Windows mission.
+
+Native descriptor reservations now keep a matched resource/sampler page per
+draw, with each page retained by its frame slot until the fence is retired.
+Rollover no longer limits even a dense model layout to one sampler page;
+this is a correctness safeguard, not yet a performance benchmark.

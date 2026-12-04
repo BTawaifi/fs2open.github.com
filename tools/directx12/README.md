@@ -19,6 +19,11 @@ It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
   lens draw, verify Windows startup, or establish optical parity.
 
 - An exact upload/readback of a two-layer, two-mip texture with unaligned source rows.
+- Paired descriptor-heap rollover and rebinding an earlier reservation.
+- With `--model`, draw a stock forward diffuse fixture using a three-layer checker
+  texture, real ModelData, nonzero index offsets/base vertex, depth testing, and
+  alpha cutout; compare the presented pixels for both index widths. This is not
+  a running mission or a deferred/material-variant parity test.
 
 ## Engine development components
 
@@ -48,7 +53,7 @@ cmake --build build-dx12-probe --config Release
 
 Run in a visible interactive Windows session. Add `--debug` if the Windows
 Graphics Tools optional feature is installed. With the shader outputs present,
-append `--lens .\shader-out`.
+append `--lens .\shader-out` or `--model .\shader-out`.
 
 The Windows x64 probe was cross-compiled and linked with LLVM-MinGW, warnings as
 errors. It imports `d3d12.dll` and `dxgi.dll`. It was **not executed on Windows**
@@ -63,8 +68,10 @@ python3 tools/directx12/compile_shader_probe.py \
   --spirv-cross spirv-cross --dxc dxc --out shader-out --require-all
 ```
 
-The probe selects ten stages: lens, layered particles, layered batched bitmaps,
-and small/large model shaders (including hull optics). It does not change the
+The probe selects lens, layered particles, layered batched bitmaps, small/large
+models (including hull optics), and single-target forward diffuse models
+with and without HDR. Use `--group model-forward-diffuse` to compile only
+the pair needed by the indexed Windows fixture. It does not change the
 GPU algorithms. SPIRV-Cross produces SM6 HLSL from the engine's Vulkan-style
 binding declarations. A Vulkan descriptor array occupies one binding, whereas
 HLSL assigns a register to each member. In the model shaders, the span of
@@ -76,14 +83,15 @@ The root signature probe uses that mapping for the lens. Do not mistake the
 offline remap or an independently compiled VS/PS pair for validated binding or
 visual correctness.
 
-All ten DXIL outputs built and passed Microsoft's DXIL validator on Linux.
+The core Alcubierre DXIL outputs built and passed Microsoft's DXIL validator on Linux.
 
 Use `--stock --require-all` to additionally walk the common shader type
-table, with an extra world-copy array variant. All 72 selected stock stages
-and the ten Alcubierre stages translate and validate offline. This includes
+table, with an extra world-copy array variant. This includes
 explicit D3D12 bindings for deferred clear, passthrough, world copy (2D and
 array), and environment-map export. The checker verifies reflected resource
-bindings and user varyings for all 41 selected pairs. The shared GLSL keeps
+bindings and user varyings for the selected pairs. A SPIRV-Cross build that
+rejects layered vertex output cannot translate the stock shadow stage; the
+tool reports that as a failure, not as support. The shared GLSL keeps
 its existing OpenGL/Vulkan paths; the declarations for those cases are
 gated on defines injected only by this D3D12 tool. This audit does not cover
 every quality permutation, geometry/ray-tracing stages, PSO creation, resource

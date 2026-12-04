@@ -120,10 +120,12 @@ uniform modelData {
 
 
 layout(location = 0) out vec4 fragOut0;
+#ifndef FSO_D3D12_FORWARD
 layout(location = 1) out vec4 fragOut1;
 layout(location = 2) out vec4 fragOut2;
 layout(location = 3) out vec4 fragOut3;
 layout(location = 4) out vec4 fragOut4;
+#endif
 
 #ifdef VULKAN
 layout(set = 1, binding = 1) uniform sampler2DArray materialTextures[16];
@@ -165,7 +167,9 @@ layout(location = 0) in VertexOutput {
 #endif
 } vertIn;
 
+#ifndef FSO_D3D12_FORWARD
 layout(location = 6) out vec4 fragOut6;
+#endif
 #else
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_DIFFUSE
 uniform sampler2DArray sBasemap;
@@ -571,7 +575,7 @@ void main()
 	}
 #endif
 
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(FSO_D3D12_FORWARD)
 	// Alpha selects whether this replaces the motion already there: faint transparent surfaces keep what's behind them.
 	vec2 velocity = motion_uv(vertIn.velocityCurClip, vertIn.velocityPrevClip, velocityUvScale);
 	float velocityAlpha = baseColor.a >= 0.5 ? 1.0 : 0.0;
@@ -581,6 +585,7 @@ void main()
 	fragOut6 = vec4(velocity, motion_depth(vertIn.velocityCurClip), velocityAlpha);
 #endif
 
+#ifndef FSO_D3D12_FORWARD
 	#prereplace IF_FLAG MODEL_SDR_FLAG_DEFERRED
 		fragOut1 = vec4(vertIn.position.xy, compress_depth_value(vertIn.position.z), aoFactors.x);
 		fragOut2 = vec4(normal, glossData);
@@ -593,4 +598,5 @@ void main()
     	fragOut3 = vec4(0.0);
     	fragOut4 = vec4(0.0);
     #prereplace ENDIF_FLAG //MODEL_SDR_FLAG_DEFERRED
+#endif
 }

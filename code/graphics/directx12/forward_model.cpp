@@ -1,0 +1,109 @@
+#include "forward_model.h"
+
+namespace graphics::directx12 {
+namespace {
+
+constexpr UINT ModelSpace = 1, DiffuseRegister = 32, MaterialSlots = 16, SceneRegister = 160;
+constexpr ShaderLayout::Register Registers[] = {
+	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, DiffuseRegister, MaterialSlots},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, SceneRegister, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, ModelSpace, DiffuseRegister, MaterialSlots},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, ModelSpace, SceneRegister, 1},
+};
+
+D3D12_SHADER_RESOURCE_VIEW_DESC nullTexture(D3D12_SRV_DIMENSION dimension)
+{
+	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	desc.ViewDimension = dimension;
+	if (dimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+		desc.Texture2DArray.MipLevels = 1;
+		desc.Texture2DArray.ArraySize = 1;
+	} else {
+		desc.Texture2D.MipLevels = 1;
+	}
+	return desc;
+}
+
+} // namespace
+
+ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
+	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
+	: _device(device), _layout(device, Registers, std::size(Registers))
+{
+	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
+		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
+		format.depth == DXGI_FORMAT_UNKNOWN) {
+		throw std::invalid_argument("Stock model pipeline requires shaders, vertex input, color and depth");
+	}
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+	pso.pRootSignature = _layout.signature();
+	pso.VS = vertex;
+	pso.PS = pixel;
+	pso.InputLayout = input;
+	pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pso.RasterizerState.CullMode = format.cull;
+	pso.RasterizerState.FrontCounterClockwise = format.frontCounterClockwise;
+	pso.RasterizerState.DepthClipEnable = TRUE;
+	pso.DepthStencilState.DepthEnable = TRUE;
+	pso.DepthStencilState.DepthWriteMask = format.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+	pso.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+		D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+	pso.DepthStencilState.BackFace = pso.DepthStencilState.FrontFace;
+	auto& color = pso.BlendState.RenderTarget[0];
+	color.SrcBlend = color.SrcBlendAlpha = D3D12_BLEND_ONE;
+	color.DestBlend = color.DestBlendAlpha = D3D12_BLEND_ZERO;
+	color.BlendOp = color.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+	color.LogicOp = D3D12_LOGIC_OP_NOOP;
+	color.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pso.SampleMask = UINT_MAX;
+	pso.SampleDesc.Count = 1;
+	pso.NumRenderTargets = 1;
+	pso.RTVFormats[0] = format.color;
+	pso.DSVFormat = format.depth;
+	check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(_pipeline.GetAddressOf())),
+		"Create stock native D3D12 forward model pipeline");
+}
+
+void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
+	const D3D12_SAMPLER_DESC& sampler) const
+{
+	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
+	if (!list || !target.color.ptr || !target.depth.ptr || target.viewport.Width <= 0 ||
+		target.viewport.Height <= 0 || target.scissor.left >= target.scissor.right ||
+		target.scissor.top >= target.scissor.bottom || !constants.resource || !constants.gpu ||
+		constants.gpu % alignment || constants.size < paddedSize || !diffuse.available(upload)) {
+		throw std::invalid_argument("Invalid stock model draw resources or targets");
+	}
+	upload.retain(diffuse.resource());
+	const auto tables = _layout.reserve(descriptors);
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{constants.gpu, paddedSize};
+	_device->CreateConstantBufferView(&cbv, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0));
+	auto slotFor = [&](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg) {
+		return _layout.cpuSlot(tables, type, ModelSpace, reg);
+	};
+	const auto unusedMaterial = nullTexture(D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+	diffuse.createArrayView(slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, DiffuseRegister));
+	for (UINT reg = DiffuseRegister + 1; reg < DiffuseRegister + MaterialSlots; ++reg) {
+		_device->CreateShaderResourceView(nullptr, &unusedMaterial, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg));
+	}
+	const auto unusedScene = nullTexture(D3D12_SRV_DIMENSION_TEXTURE2D);
+	_device->CreateShaderResourceView(nullptr, &unusedScene, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SceneRegister));
+	for (UINT reg = DiffuseRegister; reg < DiffuseRegister + MaterialSlots; ++reg) {
+		_device->CreateSampler(&sampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg));
+	}
+	_device->CreateSampler(&sampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, SceneRegister));
+	_layout.apply(list, descriptors, tables);
+	list->SetPipelineState(_pipeline.Get());
+	list->OMSetRenderTargets(1, &target.color, FALSE, &target.depth);
+	list->RSSetViewports(1, &target.viewport);
+	list->RSSetScissorRects(1, &target.scissor);
+}
+
+} // namespace graphics::directx12
