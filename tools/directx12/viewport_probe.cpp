@@ -1,8 +1,10 @@
 #include "bmpman/bmpman.h"
+#include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
 #include "graphics/material.h"
 #include "graphics/matrix.h"
+#include "graphics/util/uniform_structs.h"
 #include "graphics/directx12/viewport.h"
 
 #include <SDL3/SDL.h>
@@ -149,6 +151,81 @@ void drawStockBitmap(screen& dispatch, int handle, bool alphaMask)
 	dispatch.gf_delete_buffer(buffer);
 }
 
+std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRenderer& viewport)
+{
+	const auto target = viewport.activeSceneGeometry();
+	if (!target) {
+		return std::nullopt;
+	}
+	return dx::EngineForwardModels::Frame{
+		*viewport.activeFrame(), viewport.transientUpload(), viewport.transientDescriptors(),
+		{target->color, target->depth,
+			{0, 0, static_cast<float>(target->width), static_cast<float>(target->height), 0, 1},
+			{0, 0, static_cast<LONG>(target->width), static_cast<LONG>(target->height)}},
+		dx::SceneTargets::colorFormat(dx::SceneTargets::Color::Scene), dx::SceneTargets::DepthFormat,
+		dx::EngineForwardModels::ClipDepth::ZeroToOne, FALSE};
+}
+
+void drawStockModel(dx::ViewportRenderer& viewport, screen& dispatch, const dx::FullscreenPass& copy,
+	int bitmap, bool lit)
+{
+	struct Vertex {
+		float position[4], uv[4], normal[3], tangent[4];
+	};
+	const auto vertex = [](float x, float y) -> Vertex {
+		return {{x, y, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0, 0, 1}, {1, 0, 0, 1}};
+	};
+	const Vertex vertices[] = {vertex(-1, 1), vertex(0, 1), vertex(-1, 0)};
+	const std::uint16_t indices[] = {0, 1, 2};
+	vertex_buffer mesh;
+	mesh.stride = sizeof(Vertex);
+	mesh.layout.add_vertex_component(vertex_format_data::POSITION4, mesh.stride, offsetof(Vertex, position));
+	mesh.layout.add_vertex_component(vertex_format_data::TEX_COORD4, mesh.stride, offsetof(Vertex, uv));
+	mesh.layout.add_vertex_component(vertex_format_data::NORMAL, mesh.stride, offsetof(Vertex, normal));
+	mesh.layout.add_vertex_component(vertex_format_data::TANGENT, mesh.stride, offsetof(Vertex, tangent));
+	mesh.tex_buf.emplace_back();
+	mesh.tex_buf.front().n_verts = std::size(indices);
+	indexed_vertex_source source;
+	source.Vbuffer_handle = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+	source.Ibuffer_handle = dispatch.gf_create_buffer(BufferType::Index, BufferUsageHint::Streaming, false);
+	const auto uniform = dispatch.gf_create_buffer(BufferType::Uniform, BufferUsageHint::Streaming, false);
+	dispatch.gf_update_buffer_data(source.Vbuffer_handle, sizeof(vertices), vertices);
+	dispatch.gf_update_buffer_data(source.Ibuffer_handle, sizeof(indices), indices);
+	graphics::model_uniform_data data{};
+	for (auto* matrix : {&data.modelViewMatrix, &data.modelMatrix, &data.viewMatrix, &data.projMatrix,
+			&data.textureMatrix, &data.prevModelMatrix}) {
+		vm_matrix4_set_identity(matrix);
+	}
+	for (auto& channel : data.color.a1d) {
+		channel = 1;
+	}
+	data.effect_num = -1;
+	data.sBasemapIndex = bm_get_array_index(bitmap);
+	// Exact ambient-only lighting makes lit and unlit output distinguishable
+	// without depending on a variable exposure or point-light geometry.
+	data.ambientFactor.xyz.x = 0.5f;
+	data.ambientFactor.xyz.y = 0.25f;
+	data.ambientFactor.xyz.z = 1.0f;
+	dispatch.gf_update_buffer_data(uniform, sizeof(data), &data);
+	dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelData, 0, sizeof(data), uniform);
+	model_material state;
+	state.set_cull_mode(false);
+	state.set_depth_mode(ZBUFFER_TYPE_FULL);
+	state.set_blend_mode(ALPHA_BLEND_NONE);
+	state.set_lighting(lit);
+	state.set_texture_map(TM_BASE_TYPE, bitmap);
+	viewport.beginScene(true);
+	dispatch.gf_render_model(&state, &source, &mesh, 0);
+	viewport.endScene();
+	viewport.beginComposition();
+	viewport.compositeScene(copy, nullptr);
+	viewport.endComposition(1.0f);
+	dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelData, 0, 0, {});
+	dispatch.gf_delete_buffer(uniform);
+	dispatch.gf_delete_buffer(source.Ibuffer_handle);
+	dispatch.gf_delete_buffer(source.Vbuffer_handle);
+}
+
 void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone, screen& dispatch)
 {
 	viewport.beginScene(true);
@@ -177,8 +254,9 @@ void run()
 	const auto primitiveShader = dx::embeddedStockShader(dx::StockShader::DefaultMaterial);
 	require(shader && primitiveShader, "Engine library did not embed the stock tone map and material shaders");
 	// Keep the pass alive until viewport destruction even when submission throws.
-	std::unique_ptr<dx::FullscreenPass> tone;
+	std::unique_ptr<dx::FullscreenPass> tone, copy;
 	std::unique_ptr<dx::EnginePrimitives> primitives;
+	std::unique_ptr<dx::EngineForwardModels> models;
 	dx::ViewportRenderer viewport(window.get(), true);
 	tone = std::make_unique<dx::FullscreenPass>(viewport.device().gpu.Get(), dx::CompositionTarget::Format,
 		sizeof(ToneMapping), shader.vertex, shader.pixel);
@@ -187,6 +265,21 @@ void run()
 	// bmpman dispatches through the actual global engine callback table.
 	auto& dispatch = gr_screen;
 	primitives->install(dispatch);
+	const auto copyShader = dx::embeddedStockShader(dx::StockShader::SceneCopy);
+	require(static_cast<bool>(copyShader), "Engine library did not embed the stock scene copy shader");
+	copy = std::make_unique<dx::FullscreenPass>(viewport.device().gpu.Get(), dx::CompositionTarget::Format,
+		0, copyShader.vertex, copyShader.pixel);
+	const auto modelShaders = [](dx::StockShader kind) {
+		const auto shader = dx::embeddedStockShader(kind);
+		require(static_cast<bool>(shader), "Engine library did not embed a stock forward model shader");
+		return dx::EngineForwardModels::ShaderPair{shader.vertex, shader.pixel};
+	};
+	models = std::make_unique<dx::EngineForwardModels>(viewport.device().gpu.Get(),
+		primitives->buffers(), primitives->uniforms(), primitives->bitmaps(),
+		modelShaders(dx::StockShader::ForwardDiffuse), modelShaders(dx::StockShader::ForwardDiffuseHdr),
+		modelShaders(dx::StockShader::ForwardLit), modelShaders(dx::StockShader::ForwardLitHdr),
+		[&viewport] { return activeModelTarget(viewport); });
+	models->install(dispatch);
 	std::array<Pixel, 4> colorPixels{{{20, 40, 160, 255}, {20, 40, 160, 255},
 		{20, 40, 160, 255}, {20, 40, 160, 255}}};
 	std::array<std::uint8_t, 4> maskPixels{128, 128, 128, 128};
@@ -226,6 +319,13 @@ void run()
 	viewport.endComposition(1.0f);
 	present(viewport, {127, 128, 0, 255}); // R8 coverage of a green glyph over red.
 
+	require(viewport.beginFrame(frame), "Could not acquire stock unlit model frame");
+	drawStockModel(viewport, dispatch, *copy, color, false);
+	present(viewport, {160, 40, 20, 255});
+	require(viewport.beginFrame(frame), "Could not acquire stock lit model frame");
+	drawStockModel(viewport, dispatch, *copy, color, true);
+	present(viewport, {80, 10, 20, 255});
+
 	// Drop a recording between passes, then verify both render targets remain reusable.
 	require(viewport.beginFrame(frame), "Could not acquire discard frame");
 	viewport.beginScene(true);
@@ -258,7 +358,7 @@ int main()
 {
 	try {
 		run();
-		std::puts("PASS: SDL HWND, native WARP viewport, stock primitive and bitmap dispatch, R8 mask, SDR gamma, discard, resize");
+		std::puts("PASS: SDL HWND, native WARP viewport, stock primitives, R8 mask, shared lit model, SDR gamma, discard, resize");
 		return 0;
 	} catch (const std::exception& error) {
 		std::fprintf(stderr, "D3D12 SDL viewport fixture: %s\n", error.what());

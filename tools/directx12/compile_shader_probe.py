@@ -14,6 +14,8 @@ SHADERS = {
     # not a substitute for the separate deferred or motion-output variants.
     "model-forward-diffuse": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE")),
     "model-forward-diffuse-hdr": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR")),
+    "model-forward-lit": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_LIGHT")),
+    "model-forward-lit-hdr": ("main", ("FSO_D3D12_FORWARD", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_HDR")),
     "lens": ("effect-distort", ("FLAG_ALCUBIERRE",)),
     "particle-layer": ("effect", ("FLAG_ALCUBIERRE_LAYER",)),
     "bitmap-layer": ("batched", ("FLAG_ALCUBIERRE_LAYER",)),
@@ -225,6 +227,14 @@ def verify_forward_model_constants(info, dump):
     members = info["types"][block["type"]]["members"]
     if tuple(m["offset"] for m in members) != FORWARD_MODEL_OFFSETS:
         raise RuntimeError("SPIR-V ModelData member offsets disagree with host layout")
+    # std140 aligns each of the eight shared model_light entries to a
+    # 64-byte stride; top-level member offsets alone cannot catch repacking
+    # inside the array when the lit variant starts consuming these values.
+    light_array = members[6]
+    light_offsets = (0, 16, 28, 32, 44, 48)
+    if (light_array.get("array") != [8] or light_array.get("array_stride") != 64
+            or tuple(m["offset"] for m in info["types"][light_array["type"]]["members"]) != light_offsets):
+        raise RuntimeError("SPIR-V forward light array disagrees with host layout")
     # Match each top-level variable by the numeric member suffix emitted by
     # SPIRV-Cross. Nested light fields have different names and offsets.
     section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
@@ -232,6 +242,11 @@ def verify_forward_model_constants(info, dump):
     actual = {int(name): int(offset) for name, offset in rows}
     if actual != dict(enumerate(FORWARD_MODEL_OFFSETS)):
         raise RuntimeError("DXIL ModelData member offsets disagree with host layout")
+    light_rows = re.findall(r"(?m)^;\s+(?:float\d*|int) _m(\d+);\s+; Offset:\s*(\d+)", section)
+    expected_light_rows = {i: FORWARD_MODEL_OFFSETS[6] + offset for i, offset in enumerate(light_offsets)}
+    if ({int(name): int(offset) for name, offset in light_rows} != expected_light_rows
+            or not re.search(r"_\d+_m6\[8\];", section)):
+        raise RuntimeError("DXIL forward light array disagrees with host layout")
 
 def dxil_signatures(dump):
     # Read the first signature tables (not the later PSV interpolation tables).
@@ -327,7 +342,7 @@ def main():
                 if any(k not in contract or contract[k]["count"] != n for k,n in actual.items()):
                     raise RuntimeError(f"DXIL descriptor binding disagrees with SPIR-V reflection: {actual}")
                 registers = sorted(set(re.findall(r"register\(([^)]+)\)", hlsl.read_text(encoding="utf-8"))))
-                if group.startswith("model-forward-diffuse"):
+                if group.startswith("model-forward-"):
                     verify_forward_model_constants(reflection, dump)
                 signature = dxil_signatures(dump)
                 if name == "v" and "sv_position0" not in signature["out"]:

@@ -22,6 +22,13 @@ static_assert(offsetof(ModelData, projMatrix) == 192);
 static_assert(offsetof(ModelData, textureMatrix) == 256);
 static_assert(offsetof(ModelData, color) == 320);
 static_assert(offsetof(ModelData, lights) == 336);
+static_assert(graphics::MAX_UNIFORM_LIGHTS == 8 && sizeof(graphics::model_light) == 64);
+static_assert(offsetof(graphics::model_light, position) == 0 &&
+	offsetof(graphics::model_light, diffuse_color) == 16 &&
+	offsetof(graphics::model_light, light_type) == 28 &&
+	offsetof(graphics::model_light, direction) == 32 &&
+	offsetof(graphics::model_light, attenuation) == 44 &&
+	offsetof(graphics::model_light, ml_sourceRadius) == 48);
 static_assert(offsetof(ModelData, clip_equation) == 864);
 static_assert(offsetof(ModelData, effect_num) == 952);
 static_assert(offsetof(ModelData, sBasemapIndex) == 956);
@@ -42,7 +49,7 @@ std::vector<std::uint8_t> shaderBytes(D3D12_SHADER_BYTECODE code)
 
 void validateMaterial(const model_material& material)
 {
-	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR;
+	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT;
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
 	const auto depth = material.get_depth_mode();
 	const auto& mask = material.get_color_mask();
@@ -54,6 +61,23 @@ void validateMaterial(const model_material& material)
 		(depth != ZBUFFER_TYPE_FULL && depth != ZBUFFER_TYPE_READ)) {
 		throw std::invalid_argument("Material requires a D3D12 model pipeline outside the opaque forward subset");
 	}
+}
+
+bool sameNativeLayout(const vertex_layout& left, const vertex_layout& right)
+{
+	if (left.get_num_vertex_components() != right.get_num_vertex_components()) {
+		return false;
+	}
+	for (std::size_t i = 0; i != left.get_num_vertex_components(); ++i) {
+		const auto& a = *left.get_vertex_component(i);
+		const auto& b = *right.get_vertex_component(i);
+		// The shared equality deliberately omits stream and instance divisor.
+		// They matter here: an unsupported layout must not hit a valid PSO.
+		if (!(a == b) || a.buffer_number != b.buffer_number || a.divisor != b.divisor) {
+			return false;
+		}
+	}
+	return true;
 }
 
 D3D12_SAMPLER_DESC samplerFor(const model_material& material)
@@ -77,10 +101,12 @@ D3D12_SAMPLER_DESC samplerFor(const model_material& material)
 } // namespace
 
 EngineForwardModels::EngineForwardModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
-	EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ActiveFrame activeFrame)
+	EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ShaderPair lit, ShaderPair litHdr, ActiveFrame activeFrame)
 	: _device(device), _buffers(buffers), _uniforms(uniforms), _bitmaps(bitmaps),
 	  _diffuse{shaderBytes(diffuse.vertex), shaderBytes(diffuse.pixel)},
 	  _diffuseHdr{shaderBytes(diffuseHdr.vertex), shaderBytes(diffuseHdr.pixel)},
+	  _lit{shaderBytes(lit.vertex), shaderBytes(lit.pixel)},
+	  _litHdr{shaderBytes(litHdr.vertex), shaderBytes(litHdr.pixel)},
 	  _activeFrame(std::move(activeFrame))
 {
 	if (!_device || !_activeFrame) {
@@ -88,13 +114,14 @@ EngineForwardModels::EngineForwardModels(ID3D12Device* device, BufferStore& buff
 	}
 }
 
-const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr)
+const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr, bool lit)
 {
 	for (const auto& entry : _pipelines) {
 		const auto& f = entry.format;
-		if (entry.hdr == hdr && f.color == format.color && f.depth == format.depth &&
+		if (entry.hdr == hdr && entry.lit == lit && f.color == format.color && f.depth == format.depth &&
 			f.depthWrite == format.depthWrite && f.cull == format.cull &&
-			f.frontCounterClockwise == format.frontCounterClockwise && entry.layout == mesh.layout) {
+			f.frontCounterClockwise == format.frontCounterClockwise && entry.stride == mesh.stride &&
+			sameNativeLayout(entry.layout, mesh.layout)) {
 			return *entry.pipeline;
 		}
 	}
@@ -104,12 +131,12 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 	if (layout.fallbackInputs || layout.rgb3Offset || layout.stride != mesh.stride || layout.inputs != Attributes) {
 		throw std::invalid_argument("Invalid indexed vertex layout for native stock forward models");
 	}
-	const auto& shaders = hdr ? _diffuseHdr : _diffuse;
+	const auto& shaders = lit ? (hdr ? _litHdr : _lit) : (hdr ? _diffuseHdr : _diffuse);
 	auto native = std::make_unique<ForwardModel>(_device.Get(), format,
 		D3D12_INPUT_LAYOUT_DESC{layout.elements.data(), static_cast<UINT>(layout.elements.size())},
 		D3D12_SHADER_BYTECODE{shaders.vertex.data(), shaders.vertex.size()},
 		D3D12_SHADER_BYTECODE{shaders.pixel.data(), shaders.pixel.size()});
-	_pipelines.push_back({mesh.layout, format, hdr, std::move(native)});
+	_pipelines.push_back({mesh.layout, mesh.stride, format, hdr, lit, std::move(native)});
 	return *_pipelines.back().pipeline;
 }
 
@@ -133,7 +160,7 @@ void EngineForwardModels::install(screen& dispatch)
 		const ForwardModel::Format format{frame->colorFormat, frame->depthFormat,
 			material->get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE, frame->frontCounterClockwise,
 			material->get_depth_mode() == ZBUFFER_TYPE_FULL ? TRUE : FALSE};
-		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr());
+		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit());
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
 		// The shared model packer addresses animated frames in a logical bitmap
 		// array. Our texture table binds the selected frame as its own 1-layer

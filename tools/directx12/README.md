@@ -75,7 +75,7 @@ python3 tools/directx12/compile_shader_probe.py \
 
 The probe selects lens, layered particles, layered batched bitmaps, small/large
 models (including hull optics), and single-target forward diffuse models
-with and without HDR. Use `--group model-forward-diffuse` to compile only
+with and without HDR. Use `--group model-forward-diffuse` (or `--group model-forward-lit` for lighting) to compile only
 the pair needed by the indexed Windows fixture. It does not change the
 GPU algorithms. SPIRV-Cross produces SM6 HLSL from the engine's Vulkan-style
 binding declarations. A Vulkan descriptor array occupies one binding, whereas
@@ -104,7 +104,7 @@ binding at runtime, or visual correctness.
 
 ## Optional embedded stock shader pack
 
-Compile the six named families in the Windows smoke workflow. Configure the
+Compile the eight named families in the Windows smoke workflow. Configure the
 probe or the development engine with `-DFSO_D3D12_SHADER_PACK_DIR=<directory>`.
 The emitter validates each DXIL bytecode hash, stage profile, current expanded
 GLSL hash and the pair's interface audit before embedding the bytes. This

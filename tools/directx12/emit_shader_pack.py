@@ -12,6 +12,8 @@ FAMILIES = {
     "DefaultMaterial": "stock-default_material",
     "ForwardDiffuse": "model-forward-diffuse",
     "ForwardDiffuseHdr": "model-forward-diffuse-hdr",
+    "ForwardLit": "model-forward-lit",
+    "ForwardLitHdr": "model-forward-lit-hdr",
     "ToneMap": "scene-tonemap",
     "SceneCopy": "scene-copy",
     "Gamma": "scene-gamma",

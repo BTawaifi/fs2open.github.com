@@ -8,6 +8,8 @@ enum class StockShader {
 	DefaultMaterial,
 	ForwardDiffuse,
 	ForwardDiffuseHdr,
+	ForwardLit,
+	ForwardLitHdr,
 	ToneMap,
 	SceneCopy,
 	Gamma,

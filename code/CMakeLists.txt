@@ -65,6 +65,7 @@ if(FSO_BUILD_D3D12_DEVELOPMENT AND FSO_D3D12_SHADER_PACK_DIR AND MSVC)
 		../tools/directx12/viewport_probe.cpp
 		../test/src/test_stubs.cpp)
 	target_compile_definitions(fso_dx12_viewport_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+	target_include_directories(fso_dx12_viewport_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 	target_link_libraries(fso_dx12_viewport_probe PRIVATE code)
 	COPY_FILES_TO_TARGET(fso_dx12_viewport_probe)
 	add_custom_target(check_d3d12_viewport

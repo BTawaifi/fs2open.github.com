@@ -15,7 +15,7 @@ function(fso_add_d3d12_shader_pack target repo_root)
 	set(generator "${repo_root}/tools/directx12/emit_shader_pack.py")
 	set(files "${pack}/shader-probe.json" "${pack}/pair-probe.json")
 	foreach(shader stock-default_material model-forward-diffuse model-forward-diffuse-hdr
-			scene-tonemap scene-copy scene-gamma)
+			model-forward-lit model-forward-lit-hdr scene-tonemap scene-copy scene-gamma)
 		foreach(stage v f)
 			list(APPEND files "${pack}/${shader}-${stage}.dxil")
 		endforeach()

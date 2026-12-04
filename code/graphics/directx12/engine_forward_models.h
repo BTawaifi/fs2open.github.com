@@ -27,23 +27,25 @@ public:
 	using ActiveFrame = std::function<std::optional<Frame>()>;
 
 	EngineForwardModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
-		EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ActiveFrame activeFrame);
+		EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ShaderPair lit, ShaderPair litHdr,
+		ActiveFrame activeFrame);
 	void install(screen& dispatch);
 
 private:
 	struct Cached {
 		vertex_layout layout;
+		std::size_t stride;
 		ForwardModel::Format format;
-		bool hdr;
+		bool hdr, lit;
 		std::unique_ptr<ForwardModel> pipeline;
 	};
-	const ForwardModel& pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr);
+	const ForwardModel& pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr, bool lit);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore& _buffers;
 	EngineUniforms& _uniforms;
 	EngineBitmaps& _bitmaps;
 	struct ShaderStorage { std::vector<std::uint8_t> vertex, pixel; };
-	ShaderStorage _diffuse, _diffuseHdr;
+	ShaderStorage _diffuse, _diffuseHdr, _lit, _litHdr;
 	ActiveFrame _activeFrame;
 	std::vector<Cached> _pipelines;
 };

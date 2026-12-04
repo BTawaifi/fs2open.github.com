@@ -88,3 +88,11 @@ callback. Its pixel assertions cover BGRA channel order, a tinted mask
 blended over an opaque stock primitive, and retrying the initial bitmap
 upload after discarding the command list. The linked fixture is part of the
 opt-in full Windows verification, not the routine standalone WARP smoke.
+
+Opaque textured forward models can now select dedicated unlit/lit and SDR/HDR
+stock shader pairs. The PSO cache distinguishes both flags and the audit
+checks top-level ModelData plus the eight-element light array layout in both
+SPIR-V and DXIL. The linked fixture submits an indexed textured primitive via
+the shared model and uniform callbacks, then compares unlit and ambient-lit
+readbacks. This does not enable the game selector or cover shadowed, deferred,
+translucent or Alcubierre materials.
