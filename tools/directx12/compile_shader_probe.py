@@ -147,6 +147,70 @@ def remap_descriptors(hlsl):
         raise RuntimeError("unrecognized resource declaration from SPIRV-Cross")
     return result, binding_map
 
+def reflected_contract(info):
+    result = {}
+    classes = {"ubos":"b", "textures":"ts", "separate_images":"t", "separate_samplers":"s",
+               "ssbos":"t", "images":"u"}
+    for category, kinds in classes.items():
+        for value in info.get(category, []):
+            kind = "u" if category == "ssbos" and not value.get("readonly", False) else kinds
+            dimensions = value.get("array", [])
+            if any(not n for n in dimensions) or not all(value.get("array_size_is_literal", [])):
+                raise RuntimeError("unbounded/nonliteral descriptor arrays not supported by this ABI audit")
+            count = 1
+            for dimension in dimensions:
+                count *= dimension
+            if count > 32:
+                raise RuntimeError("descriptor array overlaps the next binding")
+            for char in kind:
+                space = value["set"]
+                register = value["binding"] * (1 if char == "b" else 32)
+                key = (char, register, space)
+                if key in result:
+                    raise RuntimeError(f"duplicate reflected descriptor {key}")
+                result[key] = {"kind": char, "register": register, "space": space, "count": count,
+                               "type": value["type"], "source_binding": value["binding"],
+                               "bytes": value.get("block_size")}
+    return result
+
+def dxil_contract(dump):
+    section = dump.split("; Resource Bindings:",1)[-1].split("; ViewId state:",1)[0]
+    pattern = r"(?m)^;\s*\S+\s+\S+\s+\S+\s+\S+\s+(?:CB|[STU])\d+\s+(cb|[stu])(\d+)(?:,space(\d+))?\s+(\d+)\s*$"
+    result = {}
+    for kind, register, space, count in re.findall(pattern, section):
+        key = (kind[-1], int(register), int(space or 0))
+        if key in result:
+            raise RuntimeError(f"duplicate reflected DXIL register {key}")
+        result[key] = int(count)
+    return result
+
+def dxil_signatures(dump):
+    # Read the first signature tables (not the later PSV interpolation tables).
+    block = dump.split("; Pipeline Runtime Information:",1)[0]
+    result = {"in": {}, "out": {}}
+    active = None
+    expression = re.compile(r"^;\s*(\w+)\s+(\d+)\s+([xyzw]+|N/A)\s+(?:\d+|N/A)\s+(\w+)\s+(\w+)")
+    for line in block.splitlines():
+        if line.startswith("; Input signature:"):
+            active = "in"
+        elif line.startswith("; Output signature:"):
+            active = "out"
+        elif active and (match := expression.match(line)):
+            name,index,mask,system,fmt = match.groups()
+            result[active][name.lower()+index] = {"mask": mask, "system": system, "type": fmt}
+    return result
+
+def compare_pair(vertex, pixel):
+    mismatch = []
+    for key, dst in pixel["in"].items():
+        if dst["system"] != "NONE":
+            continue
+        src = vertex["out"].get(key)
+        if src is None or src["type"] != dst["type"] or not set(dst["mask"]).issubset(src["mask"]):
+            mismatch.append(key)
+    return mismatch
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--shaderc", default="libshaderc.so.1")
@@ -183,15 +247,33 @@ def main():
                                check=True, text=True, capture_output=True)
                 if dxil.read_bytes()[:4] != b"DXBC":
                     raise RuntimeError("DXC did not emit a DXIL container")
+                reflected = subprocess.run([args.spirv_cross, str(spv), "--reflect"],
+                                           check=True, text=True, capture_output=True)
+                contract = reflected_contract(json.loads(reflected.stdout))
+                dump = subprocess.run([args.dxc, "-dumpbin", str(dxil)], check=True, text=True, capture_output=True).stdout
+                actual = dxil_contract(dump)
+                if any(k not in contract or contract[k]["count"] != n for k,n in actual.items()):
+                    raise RuntimeError(f"DXIL descriptor binding disagrees with SPIR-V reflection: {actual}")
                 registers = sorted(set(re.findall(r"register\(([^)]+)\)", hlsl.read_text(encoding="utf-8"))))
-                status[key] = {"dxil_bytes": dxil.stat().st_size, "registers": registers, "resource_remap": bindings}
+                status[key] = {"dxil_bytes": dxil.stat().st_size, "registers": registers, "resource_remap": bindings,
+                               "resource_contract": [contract[k] for k in sorted(actual)],
+                               "signature": dxil_signatures(dump)}
                 print(f"PASS {key} ({dxil.stat().st_size} bytes)")
             except (RuntimeError, subprocess.CalledProcessError) as error:
                 details = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
                 status[key] = {"error": details}
                 print(f"FAIL {key}: {details}")
+    pairs = {}
+    for group, *_ in groups:
+        v, p = status[group + "-v"], status[group + "-f"]
+        if "signature" in v and "signature" in p:
+            mismatches = compare_pair(v["signature"], p["signature"])
+            pairs[group] = mismatches
+            if mismatches:
+                print(f"PAIR MISMATCH {group}: {', '.join(mismatches)}")
     (args.out / "shader-probe.json").write_text(json.dumps(status, indent=2) + "\n")
-    return int(args.require_all and any("error" in v for v in status.values()))
+    (args.out / "pair-probe.json").write_text(json.dumps(pairs, indent=2) + "\n")
+    return int(args.require_all and (any("error" in v for v in status.values()) or any(pairs.values())))
 
 if __name__ == "__main__":
     raise SystemExit(main())

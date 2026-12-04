@@ -55,7 +55,9 @@ public:
 	// to RENDER_TARGET. The caller must leave it in that state when submitting.
 	// All returned pointers expire at submit/discard/resize.
 	bool beginFrame(Recording& recording);
-	bool submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback = nullptr);
+	using Submission = void (*)(void* context) noexcept;
+	bool submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback = nullptr,
+		Submission onSubmit = nullptr, void* context = nullptr);
 	void discardFrame();
 
 	// Clear/readback helper used by the standalone probe.
@@ -86,7 +88,7 @@ private:
 	void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
 	void prepareReadback();
 	void checkDevice(HRESULT result, const char* operation) const;
-	bool submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback);
+	bool submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context);
 
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	Microsoft::WRL::ComPtr<ID3D12CommandQueue> _queue;

@@ -62,6 +62,11 @@ FrameUpload::FrameUpload(ID3D12Device* device) : _device(device)
 	}
 }
 
+FrameUpload::~FrameUpload()
+{
+	finish(false);
+}
+
 void FrameUpload::begin(UINT slot)
 {
 	if (_slot != SwapChain::BufferCount || slot >= SwapChain::BufferCount) {
@@ -69,14 +74,60 @@ void FrameUpload::begin(UINT slot)
 	}
 	_slot = slot;
 	_activePage = 0;
+	_resources[slot].retained.clear();
+	_resources[slot].seen.clear();
 	for (auto& page : _pages[slot]) {
 		page->used = 0;
 	}
 }
 
-void FrameUpload::seal() noexcept
+void FrameUpload::finish(bool submitted) noexcept
 {
+	if (_slot >= SwapChain::BufferCount) {
+		return;
+	}
+	if (_ticket) {
+		_ticket->state = submitted ? SubmissionState::Submitted : SubmissionState::Discarded;
+		_ticket.reset();
+	}
+	if (!submitted) {
+		_resources[_slot].retained.clear();
+		_resources[_slot].seen.clear();
+	}
 	_slot = SwapChain::BufferCount;
+}
+
+void FrameUpload::retain(ID3D12Resource* resource)
+{
+	if (_slot >= SwapChain::BufferCount || !resource) {
+		throw std::logic_error("Cannot retain a D3D12 resource outside the active frame");
+	}
+	auto& entry = _resources[_slot];
+	const auto [where, added] = entry.seen.emplace(resource);
+	if (added) {
+		try {
+			entry.retained.emplace_back(resource);
+		} catch (...) {
+			entry.seen.erase(where);
+			throw;
+		}
+	}
+}
+
+std::shared_ptr<const FrameUpload::Ticket> FrameUpload::ticket()
+{
+	if (_slot >= SwapChain::BufferCount) {
+		throw std::logic_error("Cannot journal D3D12 changes outside the active frame");
+	}
+	if (!_ticket) {
+		_ticket = std::make_shared<Ticket>();
+	}
+	return _ticket;
+}
+
+bool FrameUpload::owns(const std::shared_ptr<const Ticket>& ticket) const noexcept
+{
+	return ticket && ticket == _ticket;
 }
 
 FrameUpload::Slice FrameUpload::allocate(UINT64 size, UINT64 alignment)

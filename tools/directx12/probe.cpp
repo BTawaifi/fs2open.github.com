@@ -128,16 +128,10 @@ int main(int argc, char* argv[])
 			}};
 			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
 			solid.triangles(frame, uploads, triangle.data(), static_cast<UINT>(triangle.size()), {0, 0, 48, 48});
-			uploads.seal();
 			std::array<std::uint8_t, 4> drawn{};
-			if (!chain.submitFrame(1, &drawn) || drawn != blue) {
+			if (!chain.submitFrame(1, &drawn, [](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &uploads) || drawn != blue) {
 				throw std::runtime_error("D3D12 solid triangle did not reach the acquired back buffer");
 			}
-			if (!chain.beginFrame(frame)) {
-				throw std::runtime_error("No acquired D3D12 frame for the textured draw test");
-			}
-			uploads.begin(frame.slot);
-			descriptors.begin(frame.slot);
 			const std::array<std::uint8_t, 4> white{255, 255, 255, 255};
 			const std::array<std::uint8_t, 4> greenPx{0, 255, 0, 255};
 			const std::array firstLayer{blue, blue, blue, blue};
@@ -145,6 +139,25 @@ int main(int argc, char* argv[])
 			const std::array<dx::TextureUpload::Source, 2> layers{{
 				{firstLayer.data(), 8, 16}, {secondLayer.data(), 8, 16},
 			}};
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("No acquired D3D12 frame for the discard-and-reupload test");
+			}
+			uploads.begin(frame.slot);
+			image.recordUpload(frame.commands, uploads, layers.data(), static_cast<UINT>(layers.size()));
+			if (!image.available(uploads)) {
+				throw std::runtime_error("A same-list texture upload was not visible to later draws");
+			}
+			chain.discardFrame();
+			uploads.finish(false);
+			if (image.available(uploads)) {
+				throw std::runtime_error("A discarded D3D12 upload incorrectly published texture contents");
+			}
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("No acquired D3D12 frame for the textured draw test");
+			}
+			uploads.begin(frame.slot);
+			descriptors.begin(frame.slot);
+
 			image.recordUpload(frame.commands, uploads, layers.data(), static_cast<UINT>(layers.size()));
 			const std::array<dx::BitmapDraw::Vertex, 3> textured{{
 				{0.0f, 0.0f, 0.0f, 0.0f, white}, {48.0f, 0.0f, 1.0f, 0.0f, white}, {0.0f, 48.0f, 0.0f, 1.0f, white},
@@ -152,9 +165,8 @@ int main(int argc, char* argv[])
 			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
 			bitmap.triangles(frame, uploads, descriptors, image, 1, textured.data(),
 				static_cast<UINT>(textured.size()), {0, 0, 48, 48});
-			uploads.seal();
 			descriptors.seal();
-			if (!chain.submitFrame(1, &drawn) || drawn != greenPx) {
+			if (!chain.submitFrame(1, &drawn, [](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &uploads) || drawn != greenPx) {
 				throw std::runtime_error("D3D12 textured triangle did not sample the expected array layer");
 			}
 			if (!chain.beginFrame(frame)) {

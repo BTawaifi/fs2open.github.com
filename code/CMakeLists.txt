@@ -24,9 +24,24 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/texture_upload.h
 		graphics/directx12/scene_targets.cpp
 		graphics/directx12/scene_targets.h
+		graphics/directx12/buffer_store.cpp
+		graphics/directx12/buffer_store.h
+		graphics/directx12/engine_buffer_hooks.cpp
+		graphics/directx12/engine_buffer_hooks.h
+		graphics/directx12/geometry.cpp
+		graphics/directx12/geometry.h
+		graphics/directx12/shader_layout.cpp
+		graphics/directx12/shader_layout.h
+		graphics/directx12/default_material_pass.cpp
+		graphics/directx12/default_material_pass.h
+		graphics/directx12/engine_bitmaps.cpp
+		graphics/directx12/engine_bitmaps.h
+		graphics/directx12/engine_primitives.cpp
+		graphics/directx12/engine_primitives.h
 	)
 	target_link_libraries(code PRIVATE d3d12 dxgi d3dcompiler user32)
 	set_source_files_properties(graphics/directx12/device.cpp graphics/directx12/viewport.cpp graphics/directx12/frame_upload.cpp graphics/directx12/solid_draw.cpp graphics/directx12/texture_upload.cpp graphics/directx12/frame_descriptors.cpp graphics/directx12/scene_targets.cpp
+		graphics/directx12/buffer_store.cpp graphics/directx12/engine_buffer_hooks.cpp graphics/directx12/geometry.cpp graphics/directx12/shader_layout.cpp graphics/directx12/default_material_pass.cpp graphics/directx12/engine_bitmaps.cpp graphics/directx12/engine_primitives.cpp
 		PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
 endif()
 

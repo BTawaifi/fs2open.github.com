@@ -161,13 +161,12 @@ void validateTextureCopies(const dx::Device& device)
 	} catch (const std::invalid_argument&) {
 		rejected = true;
 	}
-	if (!rejected || image.hasRecordedUpload()) {
+	if (!rejected || image.available(upload)) {
 		throw std::runtime_error("Invalid D3D12 row data was not rejected before recording");
 	}
 	// Force a nonzero staging suballocation offset and verify the array path uses it.
 	upload.allocate(31, 4);
 	image.recordUpload(commands.Get(), upload, sources.data(), Subresources);
-	upload.seal();
 	constexpr auto readable = static_cast<D3D12_RESOURCE_STATES>(
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -192,6 +191,7 @@ void validateTextureCopies(const dx::Device& device)
 	const LocalEvent event;
 	ID3D12CommandList* lists[] = {commands.Get()};
 	device.graphicsQueue->ExecuteCommandLists(1, lists);
+	upload.finish(true);
 	dx::check(device.graphicsQueue->Signal(fence.Get(), 1), "Signal texture transfer completion");
 	waitForCopy(gpu, fence.Get(), event);
 

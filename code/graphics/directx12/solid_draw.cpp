@@ -216,7 +216,7 @@ void BitmapDraw::triangles(const SwapChain::Recording& frame, FrameUpload& uploa
 	}
 	if (!frame.commands || !frame.width || !frame.height || !vertices || count % 3 ||
 		count > std::numeric_limits<UINT>::max() / sizeof(Vertex) ||
-		!texture.hasRecordedUpload() || layer >= texture.layerCount()) {
+		!texture.available(upload) || layer >= texture.layerCount()) {
 		throw std::invalid_argument("Invalid Direct3D bitmap triangle batch");
 	}
 	const auto rect = clipRect(frame, clip);
@@ -226,6 +226,7 @@ void BitmapDraw::triangles(const SwapChain::Recording& frame, FrameUpload& uploa
 	const auto bytes = static_cast<UINT>(count * sizeof(Vertex));
 	const auto slice = upload.allocate(bytes, alignof(Vertex));
 	std::memcpy(slice.cpu, vertices, bytes);
+	upload.retain(texture.resource());
 	const auto descriptor = descriptors.allocate();
 	texture.createArrayView(descriptor.cpu);
 	const D3D12_VERTEX_BUFFER_VIEW vb{slice.gpu, bytes, sizeof(Vertex)};

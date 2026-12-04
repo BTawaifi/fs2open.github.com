@@ -20,22 +20,22 @@ public:
 	TextureUpload(const TextureUpload&) = delete;
 	TextureUpload& operator=(const TextureUpload&) = delete;
 
-	// Copy data into this frame's owned upload pages and record the copies. The
-	// receiving texture must stay live until the frame's fence completes. If the
-	// caller discards the list, it must discard this texture or locate its last
-	// submitted state and restore it before any later recording.
+	// Queue an upload in the current frame. State and resource ownership are
+	// journaled until ExecuteCommandLists; a dropped recording never changes
+	// the last submitted texture state.
 	void recordUpload(ID3D12GraphicsCommandList* list, FrameUpload& upload, const Source* sources, UINT count);
 	void createArrayView(D3D12_CPU_DESCRIPTOR_HANDLE destination) const;
 
 	ID3D12Resource* resource() const noexcept { return _texture.Get(); }
-	bool hasRecordedUpload() const noexcept { return _recordedUpload; }
+	bool available(const FrameUpload& upload) const noexcept;
 	UINT layerCount() const noexcept { return _desc.DepthOrArraySize; }
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	Microsoft::WRL::ComPtr<ID3D12Resource> _texture;
 	D3D12_RESOURCE_DESC _desc{};
-	bool _recordedUpload = false;
+	std::shared_ptr<const FrameUpload::Ticket> _lastUpload;
+	bool _previouslySubmitted = false;
 };
 
 } // namespace graphics::directx12

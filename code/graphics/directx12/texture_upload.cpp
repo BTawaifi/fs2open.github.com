@@ -102,6 +102,12 @@ void TextureUpload::recordUpload(ID3D12GraphicsCommandList* list, FrameUpload& u
 		}
 	}
 
+	if (_lastUpload && _lastUpload->state == FrameUpload::SubmissionState::Recording && !upload.owns(_lastUpload)) {
+		throw std::logic_error("D3D12 texture upload is pending on another recording");
+	}
+	const bool wasReadable = available(upload);
+	const auto ticket = upload.ticket();
+	upload.retain(_texture.Get());
 	const auto staging = upload.allocate(total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
 	for (UINT i = 0; i < count; ++i) {
 		const auto* cpu = static_cast<const std::uint8_t*>(sources[i].pixels);
@@ -112,7 +118,7 @@ void TextureUpload::recordUpload(ID3D12GraphicsCommandList* list, FrameUpload& u
 		}
 	}
 
-	if (_recordedUpload) {
+	if (wasReadable) {
 		transition(list, _texture.Get(), ReadState, D3D12_RESOURCE_STATE_COPY_DEST);
 	}
 	for (UINT i = 0; i < count; ++i) {
@@ -128,7 +134,16 @@ void TextureUpload::recordUpload(ID3D12GraphicsCommandList* list, FrameUpload& u
 		list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
 	}
 	transition(list, _texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, ReadState);
-	_recordedUpload = true;
+	_previouslySubmitted |= _lastUpload && _lastUpload->state == FrameUpload::SubmissionState::Submitted;
+	_lastUpload = ticket;
+}
+
+bool TextureUpload::available(const FrameUpload& upload) const noexcept
+{
+	if (_lastUpload && _lastUpload->state == FrameUpload::SubmissionState::Recording) {
+		return upload.owns(_lastUpload);
+	}
+	return _previouslySubmitted || (_lastUpload && _lastUpload->state == FrameUpload::SubmissionState::Submitted);
 }
 
 void TextureUpload::createArrayView(D3D12_CPU_DESCRIPTOR_HANDLE destination) const

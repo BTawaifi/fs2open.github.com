@@ -43,3 +43,21 @@ copy those as working DX12 features.
   `VulkanDrawAPI.cpp` and `VulkanPostProcessingDistortion.cpp`,
   then verify output parity against the game. State transitions, resource
   ownership and in-flight lifetime have to be designed for D3D12, not removed.
+
+## Native implementation checkpoint
+
+The stock default-material primitive hook now has a native implementation:
+shared color/texture/clip/depth/stencil state, native uploaded buffers and
+bitmap mips, stock translated VS/PS, per-pass root tables, and indexed fan
+expansion. The geometry adapter records actual model material-group index
+ranges, but model shader/material binding is not yet registered. Stock
+game startup still does not select this incomplete dispatch.
+
+Texture state now commits when the native queue accepts a command list, not
+when a copy is recorded or when the subsequent swap succeeds. Dropping a
+recorded upload does not change the last completed texture state, and GPU
+objects are retained until the reused frame slot's fence has been waited.
+The Windows probe includes a discard/retry with a subsequent sampled-image
+readback. The common shader audit now checks reflected register/array ranges
+against DXIL and compares vertex/pixel user varyings for compiled pairs.
+These are development gates, not substitutes for the actual Windows mission.

@@ -9,6 +9,7 @@ namespace graphics::directx12 {
 class FrameDescriptors {
 public:
 	static constexpr UINT Capacity = 4096;
+	static constexpr UINT SamplerCapacity = 2048;
 
 	struct Slot {
 		D3D12_CPU_DESCRIPTOR_HANDLE cpu;
@@ -22,13 +23,18 @@ public:
 	void begin(UINT slot);
 	void seal() noexcept;
 	Slot allocate(UINT count = 1);
+	Slot allocateSamplers(UINT count);
 	ID3D12DescriptorHeap* heap() const;
+	ID3D12DescriptorHeap* samplerHeap() const;
 
 private:
 	std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, SwapChain::BufferCount> _heaps;
+	std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, SwapChain::BufferCount> _samplers;
 	UINT _slot = SwapChain::BufferCount;
 	UINT _used = 0;
+	UINT _usedSamplers = 0;
 	UINT _stride;
+	UINT _samplerStride;
 };
 
 } // namespace graphics::directx12

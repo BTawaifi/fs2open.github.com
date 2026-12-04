@@ -76,23 +76,24 @@ bool ViewportRenderer::present(bool vsync)
 		throw std::logic_error("Close the D3D12 geometry pass before presentation");
 	}
 	_active.reset();
-	_uploads.seal();
 	_descriptors.seal();
-	const auto presented = _swapChain->submitFrame(vsync ? 1 : 0);
-	_sceneInitialized |= _sceneTouched;
-	_sceneTouched = false;
-	return presented;
+	return _swapChain->submitFrame(vsync ? 1 : 0, nullptr, [](void* context) noexcept {
+		auto& viewport = *static_cast<ViewportRenderer*>(context);
+		viewport._uploads.finish(true);
+		viewport._sceneInitialized |= viewport._sceneTouched;
+		viewport._sceneTouched = false;
+	}, this);
 }
 
 void ViewportRenderer::discardFrame()
 {
 	_active.reset();
 	_sceneTouched = false;
-	_uploads.seal();
-	_descriptors.seal();
 	if (_swapChain) {
 		_swapChain->discardFrame();
 	}
+	_uploads.finish(false);
+	_descriptors.seal();
 	if (_sceneOpen) {
 		_scene->abandonGeometry();
 		_sceneOpen = false;

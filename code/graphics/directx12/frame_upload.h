@@ -5,6 +5,7 @@
 #include <array>
 #include <memory>
 #include <vector>
+#include <unordered_set>
 
 namespace graphics::directx12 {
 
@@ -20,12 +21,23 @@ public:
 		UINT64 size = 0;
 	};
 
+	enum class SubmissionState { Recording, Submitted, Discarded };
+	struct Ticket {
+		SubmissionState state = SubmissionState::Recording;
+	};
+
 	explicit FrameUpload(ID3D12Device* device);
+	~FrameUpload();
 	FrameUpload(const FrameUpload&) = delete;
 	FrameUpload& operator=(const FrameUpload&) = delete;
 
 	void begin(UINT slot);
-	void seal() noexcept;
+	// Call finish(true) exactly after ExecuteCommandLists accepted the list,
+	// regardless of Present status; finish(false) for a discarded list.
+	void finish(bool submitted) noexcept;
+	void retain(ID3D12Resource* resource);
+	std::shared_ptr<const Ticket> ticket();
+	bool owns(const std::shared_ptr<const Ticket>& ticket) const noexcept;
 	Slice allocate(UINT64 size, UINT64 alignment);
 	Slice uploadConstants(const void* data, UINT64 bytes);
 
@@ -45,6 +57,12 @@ private:
 
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	std::array<std::vector<std::unique_ptr<Page>>, SwapChain::BufferCount> _pages;
+	struct Resources {
+		std::unordered_set<ID3D12Resource*> seen;
+		std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retained;
+	};
+	std::array<Resources, SwapChain::BufferCount> _resources;
+	std::shared_ptr<Ticket> _ticket;
 	UINT _slot = SwapChain::BufferCount;
 	std::size_t _activePage = 0;
 };

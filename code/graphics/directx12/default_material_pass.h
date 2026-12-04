@@ -1,0 +1,50 @@
+#pragma once
+
+#include "geometry.h"
+#include "shader_layout.h"
+#include "texture_upload.h"
+#include <map>
+
+namespace graphics::directx12 {
+
+// First engine material pipeline. Uses the translated shared
+// default-material-v/f shaders, not a custom replacement for stock geometry.
+class DefaultMaterialPass {
+public:
+	struct Target {
+		D3D12_CPU_DESCRIPTOR_HANDLE color;
+		D3D12_CPU_DESCRIPTOR_HANDLE depth;
+		DXGI_FORMAT colorFormat;
+		DXGI_FORMAT depthFormat;
+		D3D12_VIEWPORT viewport;
+		D3D12_RECT scissor;
+		bool hdr;
+		bool preserveCoverageAlpha;
+	};
+	struct Request {
+		const material& state;
+		const vertex_layout& layout;
+		primitive_type topology;
+		gr_buffer_handle buffer;
+		std::size_t byteOffset;
+		int first;
+		int count;
+		// Includes a valid, white 2D-array fallback for untextured geometry.
+		const TextureUpload& texture;
+		UINT layer;
+		float alphaThreshold;
+	};
+
+	DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel);
+	void draw(ID3D12GraphicsCommandList* list, BufferStore& buffers, FrameUpload& upload,
+		FrameDescriptors& descriptors, const Target& target, const Request& draw);
+
+private:
+	ID3D12PipelineState* pipeline(const InputAssembly& geometry, const Target& target, const Request& draw);
+	Microsoft::WRL::ComPtr<ID3D12Device> _device;
+	ShaderLayout _layout;
+	std::vector<std::uint8_t> _vertex, _pixel;
+	std::map<std::vector<int64_t>, Microsoft::WRL::ComPtr<ID3D12PipelineState>> _pipelines;
+};
+
+} // namespace graphics::directx12

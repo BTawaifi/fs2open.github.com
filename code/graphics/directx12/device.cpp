@@ -313,9 +313,9 @@ void SwapChain::discardFrame()
 	_failed = false;
 }
 
-bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback)
+bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context)
 {
-	return submit(syncInterval, readback);
+	return submit(syncInterval, readback, onSubmit, context);
 }
 
 bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback)
@@ -325,10 +325,10 @@ bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::u
 		return false;
 	}
 	recording.commands->ClearRenderTargetView(recording.rtv, color.data(), 0, nullptr);
-	return submit(1, readback);
+	return submit(1, readback, nullptr, nullptr);
 }
 
-bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback)
+bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context)
 {
 	if (!_recording || _failed || syncInterval > 4) {
 		throw std::logic_error("Cannot submit a D3D12 frame in the current state");
@@ -357,6 +357,9 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback)
 	_recording = false;
 	ID3D12CommandList* lists[] = {_commands.Get()};
 	_queue->ExecuteCommandLists(1, lists);
+	if (onSubmit) {
+		onSubmit(context);
+	}
 	const auto presented = _chain->Present(syncInterval, 0);
 	// Signal even when Present fails: the submitted commands may still be in flight.
 	frame.fence = signal();
