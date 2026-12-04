@@ -42,7 +42,23 @@ public:
 	SwapChain(const SwapChain&) = delete;
 	SwapChain& operator=(const SwapChain&) = delete;
 
-	// Returns false without a submission when minimized or occluded.
+	struct Recording {
+		ID3D12GraphicsCommandList* commands;
+		ID3D12Resource* color;
+		D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+		UINT slot;
+		UINT width;
+		UINT height;
+	};
+
+	// Acquires a fenced frame, opens the command list and transitions the color
+	// to RENDER_TARGET. The caller must leave it in that state when submitting.
+	// All returned pointers expire at submit/discard/resize.
+	bool beginFrame(Recording& recording);
+	bool submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback = nullptr);
+	void discardFrame();
+
+	// Clear/readback helper used by the standalone probe.
 	// The caller must stop using this instance after any error.
 	bool renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback = nullptr);
 	void resize(UINT width, UINT height);
@@ -70,6 +86,7 @@ private:
 	void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
 	void prepareReadback();
 	void checkDevice(HRESULT result, const char* operation) const;
+	bool submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback);
 
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	Microsoft::WRL::ComPtr<ID3D12CommandQueue> _queue;
@@ -83,6 +100,8 @@ private:
 	UINT64 _nextFence = 1;
 	UINT _width = 0;
 	UINT _height = 0;
+	UINT _recordingIndex = 0;
+	bool _recording = false;
 	bool _minimized = false;
 	bool _occluded = false;
 	// Retain resources until teardown on a fatal partial submission or device error.

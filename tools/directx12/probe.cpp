@@ -1,4 +1,5 @@
 #include "graphics/directx12/device.h"
+#include "graphics/directx12/solid_draw.h"
 #include <d3d12sdklayers.h>
 
 #include <filesystem>
@@ -105,9 +106,32 @@ int main(int argc, char* argv[])
 			std::puts("PASS: native D3D12 Alcubierre lens PSO creation (no warp drawing)");
 		}
 		{
+			dx::FrameUpload uploads(device.gpu.Get());
+			dx::SolidDraw solid(device.gpu.Get());
 			dx::SwapChain chain(device, window.handle, 480, 320);
 			const std::array<float, 4> green{0, 1, 0, 1};
 			const std::array<float, 4> red{1, 0, 0, 1};
+			checkClear(chain, red, {255, 0, 0, 255});
+			dx::SwapChain::Recording frame{};
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("No acquired D3D12 frame for the draw test");
+			}
+			uploads.begin(frame.slot);
+			const std::array<std::uint8_t, 4> blue{0, 0, 255, 255};
+			const std::array<dx::SolidDraw::Vertex, 3> triangle{{
+				{0.0f, 0.0f, blue}, {48.0f, 0.0f, blue}, {0.0f, 48.0f, blue},
+			}};
+			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
+			solid.triangles(frame, uploads, triangle.data(), static_cast<UINT>(triangle.size()), {0, 0, 48, 48});
+			uploads.seal();
+			std::array<std::uint8_t, 4> drawn{};
+			if (!chain.submitFrame(1, &drawn) || drawn != blue) {
+				throw std::runtime_error("D3D12 solid triangle did not reach the acquired back buffer");
+			}
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("No acquired D3D12 frame for the discard test");
+			}
+			chain.discardFrame();
 			checkClear(chain, red, {255, 0, 0, 255});
 			// Push past the swap-chain ring without a CPU readback wait on every frame.
 			for (unsigned i = 0; i != 12; ++i) {

@@ -8,6 +8,25 @@ ADD_LIBRARY(code STATIC ${source_files} ${VOICE_REC_FILES})
 
 target_compile_features(code PUBLIC cxx_std_17)
 
+if(FSO_BUILD_D3D12_DEVELOPMENT)
+	target_sources(code PRIVATE
+		graphics/directx12/device.cpp
+		graphics/directx12/device.h
+		graphics/directx12/frame_upload.cpp
+		graphics/directx12/frame_upload.h
+		graphics/directx12/viewport.cpp
+		graphics/directx12/viewport.h
+		graphics/directx12/solid_draw.cpp
+		graphics/directx12/solid_draw.h
+		graphics/directx12/texture_upload.cpp
+		graphics/directx12/texture_upload.h
+	)
+	target_link_libraries(code PRIVATE d3d12 dxgi d3dcompiler user32)
+	set_source_files_properties(graphics/directx12/device.cpp graphics/directx12/viewport.cpp graphics/directx12/frame_upload.cpp graphics/directx12/solid_draw.cpp graphics/directx12/texture_upload.cpp
+		PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
+endif()
+
+
 if (MSVC)
 	target_compile_definitions(code PUBLIC "PDB_DEBUGGING=1")
 endif(MSVC)

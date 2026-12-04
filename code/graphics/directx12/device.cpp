@@ -131,6 +131,11 @@ SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height)
 
 SwapChain::~SwapChain()
 {
+	// Do not submit uncommitted work; no GPU state changed for this frame.
+	if (_recording) {
+		_commands->Close();
+		_recording = false;
+	}
 	// Best effort during unwinding. Do not hang indefinitely on a removed or hung device.
 	if (_fence && _nextFence > 1 && SUCCEEDED(_device->GetDeviceRemovedReason())) {
 		try {
@@ -197,11 +202,17 @@ UINT64 SwapChain::signal()
 
 void SwapChain::finish()
 {
+	if (_recording) {
+		throw std::logic_error("Cannot drain a recording D3D12 frame");
+	}
 	wait(signal());
 }
 
 void SwapChain::resize(UINT width, UINT height)
 {
+	if (_recording) {
+		throw std::logic_error("Cannot resize during D3D12 frame recording");
+	}
 	if (_failed) {
 		throw std::logic_error("D3D12 swap chain cannot be reused after failure");
 	}
@@ -259,11 +270,12 @@ void SwapChain::prepareReadback()
 		nullptr, IID_PPV_ARGS(_readback.GetAddressOf())), "Create D3D12 pixel readback buffer");
 }
 
-bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback)
+bool SwapChain::beginFrame(Recording& recording)
 {
-	if (_failed) {
-		throw std::logic_error("D3D12 swap chain cannot be reused after failure");
+	if (_failed || _recording) {
+		throw std::logic_error("Cannot begin a D3D12 frame in the current state");
 	}
+	recording = {};
 	if (_minimized) {
 		return false;
 	}
@@ -277,16 +289,55 @@ bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::u
 		}
 		_occluded = false;
 	}
-	if (readback) {
-		prepareReadback();
-	}
 
-	auto& frame = _frames[_chain->GetCurrentBackBufferIndex()];
+	_recordingIndex = _chain->GetCurrentBackBufferIndex();
+	auto& frame = _frames.at(_recordingIndex);
 	wait(frame.fence);
 	checkDevice(frame.allocator->Reset(), "Reset D3D12 frame allocator");
 	checkDevice(_commands->Reset(frame.allocator.Get(), nullptr), "Reset D3D12 command list");
 	transition(frame.target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-	_commands->ClearRenderTargetView(frame.rtv, color.data(), 0, nullptr);
+	recording = {_commands.Get(), frame.target.Get(), frame.rtv, _recordingIndex, _width, _height};
+	_recording = true;
+	_failed = false;
+	return true;
+}
+
+void SwapChain::discardFrame()
+{
+	if (!_recording) {
+		return;
+	}
+	_recording = false;
+	_failed = true;
+	checkDevice(_commands->Close(), "Close discarded D3D12 graphics list");
+	_failed = false;
+}
+
+bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback)
+{
+	return submit(syncInterval, readback);
+}
+
+bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback)
+{
+	Recording recording{};
+	if (!beginFrame(recording)) {
+		return false;
+	}
+	recording.commands->ClearRenderTargetView(recording.rtv, color.data(), 0, nullptr);
+	return submit(1, readback);
+}
+
+bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback)
+{
+	if (!_recording || _failed || syncInterval > 4) {
+		throw std::logic_error("Cannot submit a D3D12 frame in the current state");
+	}
+	_failed = true;
+	auto& frame = _frames[_recordingIndex];
+	if (readback) {
+		prepareReadback();
+	}
 	if (readback) {
 		transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		D3D12_TEXTURE_COPY_LOCATION source{};
@@ -303,9 +354,10 @@ bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::u
 		transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 	}
 	checkDevice(_commands->Close(), "Close D3D12 graphics list");
+	_recording = false;
 	ID3D12CommandList* lists[] = {_commands.Get()};
 	_queue->ExecuteCommandLists(1, lists);
-	const auto presented = _chain->Present(1, 0);
+	const auto presented = _chain->Present(syncInterval, 0);
 	// Signal even when Present fails: the submitted commands may still be in flight.
 	frame.fence = signal();
 	checkDevice(presented, "Present DXGI frame");

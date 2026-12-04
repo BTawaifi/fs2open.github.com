@@ -1,0 +1,40 @@
+#pragma once
+
+#include "device.h"
+#include "frame_upload.h"
+#include "solid_draw.h"
+
+#include <memory>
+#include <optional>
+
+struct SDL_Window;
+
+namespace graphics::directx12 {
+
+// The game platform owns the SDL viewport. Destroy this renderer before SDL
+// destroys that window. All rendering and window operations use the main thread.
+class ViewportRenderer {
+public:
+	ViewportRenderer(SDL_Window* window, bool warp = false, bool debug = false);
+	ViewportRenderer(const ViewportRenderer&) = delete;
+	ViewportRenderer& operator=(const ViewportRenderer&) = delete;
+
+	bool beginFrame(SwapChain::Recording& recording);
+	bool present(bool vsync);
+	void discardFrame();
+	void drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
+	const Device& device() const noexcept { return _device; }
+	FrameUpload& transientUpload() noexcept { return _uploads; }
+
+private:
+	SDL_Window* _window;
+	HWND _hwnd;
+	Device _device;
+	// Swap chain drains before upload pages are destroyed (reverse member order).
+	FrameUpload _uploads;
+	std::unique_ptr<SolidDraw> _solid;
+	std::unique_ptr<SwapChain> _swapChain;
+	std::optional<SwapChain::Recording> _active;
+};
+
+} // namespace graphics::directx12

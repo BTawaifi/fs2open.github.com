@@ -1,4 +1,5 @@
 #include "graphics/directx12/device.h"
+#include "graphics/directx12/texture_upload.h"
 
 #include <cstdio>
 #include <cstdint>
@@ -126,27 +127,23 @@ void validateTextureCopies(const dx::Device& device)
 		}
 	}
 
-	const auto upload = makeBuffer(gpu, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 	const auto download = makeBuffer(gpu, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-	const auto local = heap(D3D12_HEAP_TYPE_DEFAULT);
-	ComPtr<ID3D12Resource> image;
-	dx::check(gpu->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-		IID_PPV_ARGS(image.GetAddressOf())), "Create D3D12 two-layer, two-mip texture");
-
-	const D3D12_RANGE noReads{0, 0};
-	void* mapped = nullptr;
-	dx::check(upload->Map(0, &noReads, &mapped), "Map texture upload buffer");
-	auto* output = static_cast<std::uint8_t*>(mapped);
-	for (UINT i = 0; i != Subresources; ++i) {
-		for (UINT y = 0; y != rows[i]; ++y) {
-			const auto offset = footprints[i].Offset + y * footprints[i].Footprint.RowPitch;
-			for (UINT b = 0; b != rowBytes[i]; ++b) {
-				output[offset + b] = pattern(i, y, b);
+	dx::FrameUpload upload(gpu);
+	dx::TextureUpload image(gpu, static_cast<UINT>(desc.Width), desc.Height, Layers, Mips, desc.Format);
+	std::array<std::vector<std::uint8_t>, Subresources> storage;
+	std::array<dx::TextureUpload::Source, Subresources> sources{};
+	for (UINT i = 0; i < Subresources; ++i) {
+		const auto stride = rowBytes[i] + 7; // Intentionally not D3D12-aligned.
+		storage[i].resize(static_cast<std::size_t>(stride * rows[i]));
+		for (UINT y = 0; y < rows[i]; ++y) {
+			for (UINT b = 0; b < rowBytes[i]; ++b) {
+				storage[i][y * stride + b] = pattern(i, y, b);
 			}
 		}
+		sources[i] = {storage[i].data(), stride, storage[i].size()};
 	}
 	const D3D12_RANGE allBytes{0, static_cast<SIZE_T>(bytes)};
-	upload->Unmap(0, &allBytes);
+	void* mapped = nullptr;
 
 	ComPtr<ID3D12CommandAllocator> allocator;
 	dx::check(gpu->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf())),
@@ -155,31 +152,38 @@ void validateTextureCopies(const dx::Device& device)
 	dx::check(gpu->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
 		IID_PPV_ARGS(commands.GetAddressOf())), "Create texture transfer command list");
 
-	for (UINT i = 0; i != Subresources; ++i) {
-		D3D12_TEXTURE_COPY_LOCATION staging{};
-		staging.pResource = upload.Get();
-		staging.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-		staging.PlacedFootprint = footprints[i];
-		D3D12_TEXTURE_COPY_LOCATION texture{};
-		texture.pResource = image.Get();
-		texture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-		texture.SubresourceIndex = i;
-		commands->CopyTextureRegion(&texture, 0, 0, 0, &staging, nullptr);
-		transition(commands.Get(), image.Get(), i, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	upload.begin(0);
+	auto invalid = sources;
+	invalid[0].sizeBytes = 1;
+	bool rejected = false;
+	try {
+		image.recordUpload(commands.Get(), upload, invalid.data(), Subresources);
+	} catch (const std::invalid_argument&) {
+		rejected = true;
 	}
+	if (!rejected || image.hasRecordedUpload()) {
+		throw std::runtime_error("Invalid D3D12 row data was not rejected before recording");
+	}
+	// Force a nonzero staging suballocation offset and verify the array path uses it.
+	upload.allocate(31, 4);
+	image.recordUpload(commands.Get(), upload, sources.data(), Subresources);
+	upload.seal();
+	constexpr auto readable = static_cast<D3D12_RESOURCE_STATES>(
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
 	// Different iteration order makes accidentally reusing the last footprint visible.
 	for (UINT i = Subresources; i-- > 0;) {
-		transition(commands.Get(), image.Get(), i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		transition(commands.Get(), image.resource(), i, readable, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		D3D12_TEXTURE_COPY_LOCATION staging{};
 		staging.pResource = download.Get();
 		staging.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 		staging.PlacedFootprint = footprints[i];
 		D3D12_TEXTURE_COPY_LOCATION texture{};
-		texture.pResource = image.Get();
+		texture.pResource = image.resource();
 		texture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 		texture.SubresourceIndex = i;
 		commands->CopyTextureRegion(&staging, 0, 0, 0, &texture, nullptr);
-		transition(commands.Get(), image.Get(), i, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		transition(commands.Get(), image.resource(), i, D3D12_RESOURCE_STATE_COPY_SOURCE, readable);
 	}
 	dx::check(commands->Close(), "Close texture transfer list");
 	ComPtr<ID3D12Fence> fence;
@@ -202,7 +206,8 @@ void validateTextureCopies(const dx::Device& device)
 			}
 		}
 	}
-	download->Unmap(0, &noReads);
+	const D3D12_RANGE noWrites{0, 0};
+	download->Unmap(0, &noWrites);
 	if (!same) {
 		throw std::runtime_error("Texture array or mip readback did not match upload");
 	}

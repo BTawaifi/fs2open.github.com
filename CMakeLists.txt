@@ -149,6 +149,11 @@ OPTION(FSO_BUILD_WITH_OPENGL "Enable compilation of the OpenGL renderer" ON)
 OPTION(FSO_BUILD_WITH_OPENGL_DEBUG "Enables debug option for OpenGL" OFF)
 OPTION(FSO_BUILD_WITH_OPENGL_ES "When building OpenGL, use OpenGL ES compatibility layer" OFF)
 
+OPTION(FSO_BUILD_D3D12_DEVELOPMENT "Compile the unpublished Direct3D 12 backend implementation (Windows)" OFF)
+if(FSO_BUILD_D3D12_DEVELOPMENT AND NOT WIN32)
+	message(FATAL_ERROR "The Direct3D 12 backend requires a Windows target.")
+endif()
+
 OPTION(FSO_BUILD_WITH_VULKAN "Enable compilation of the Vulkan renderer" ON)
 OPTION(FSO_BUILD_WITH_FFX "Enable AMD FSR in the Vulkan renderer. Downloads AMD's binaries at configure time" ON)
 

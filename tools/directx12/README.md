@@ -20,6 +20,18 @@ It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
 
 - An exact upload/readback of a two-layer, two-mip texture with unaligned source rows.
 
+## Engine development components
+
+The Windows build can compile the in-progress backend into the engine with
+`-DFSO_BUILD_D3D12_DEVELOPMENT=ON`. It deliberately does not register an API
+until the draw dispatch is implemented. The SDL adapter resolves the existing
+native window handle, manages drawable resize and acquires/presents an
+explicit command list. Native implementations also exist for frame-fenced
+vertex/constant upload pages, basic solid triangles with clipping, and
+staged bitmap uploads with mip and array subresources. Draw and staged-upload
+checks are wired into the standalone Windows probe. The standard main menu
+and stock renderer have not been wired to those paths yet.
+
 ## Build and run on Windows
 
 Use a Developer PowerShell with Visual Studio C++ and the Windows SDK:
