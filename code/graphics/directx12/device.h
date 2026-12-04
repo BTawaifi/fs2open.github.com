@@ -1,0 +1,92 @@
+#pragma once
+
+// Windows-only backend building block. This scaffold does not register a GraphicsAPI.
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstdint>
+#include <stdexcept>
+
+namespace graphics::directx12 {
+
+class HResultError : public std::runtime_error {
+public:
+	HResultError(HRESULT code, const char* operation);
+	HRESULT code() const noexcept { return _code; }
+
+private:
+	HRESULT _code;
+};
+
+void check(HRESULT result, const char* operation);
+
+struct Device {
+	Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+	Microsoft::WRL::ComPtr<ID3D12Device> gpu;
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> graphicsQueue;
+
+	// WARP and the debug layer are explicitly requested. Never fall back to WARP silently.
+	static Device create(bool warp, bool debug);
+};
+
+class SwapChain {
+public:
+	static constexpr UINT BufferCount = 2;
+	static constexpr DXGI_FORMAT Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+	SwapChain(const Device& device, HWND window, UINT width, UINT height);
+	~SwapChain();
+	SwapChain(const SwapChain&) = delete;
+	SwapChain& operator=(const SwapChain&) = delete;
+
+	// Returns false without a submission when minimized or occluded.
+	// The caller must stop using this instance after any error.
+	bool renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback = nullptr);
+	void resize(UINT width, UINT height);
+	void finish();
+	UINT width() const noexcept { return _width; }
+	UINT height() const noexcept { return _height; }
+
+private:
+	struct Event {
+		HANDLE handle = nullptr;
+		Event();
+		~Event();
+		Event(const Event&) = delete;
+		Event& operator=(const Event&) = delete;
+	};
+	struct Frame {
+		Microsoft::WRL::ComPtr<ID3D12Resource> target;
+		Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+		D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+		UINT64 fence = 0;
+	};
+	void bindTargets();
+	void wait(UINT64 value);
+	UINT64 signal();
+	void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
+	void prepareReadback();
+	void checkDevice(HRESULT result, const char* operation) const;
+
+	Microsoft::WRL::ComPtr<ID3D12Device> _device;
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> _queue;
+	Microsoft::WRL::ComPtr<IDXGISwapChain3> _chain;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _rtvs;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> _commands;
+	Microsoft::WRL::ComPtr<ID3D12Fence> _fence;
+	Microsoft::WRL::ComPtr<ID3D12Resource> _readback;
+	std::array<Frame, BufferCount> _frames;
+	Event _event;
+	UINT64 _nextFence = 1;
+	UINT _width = 0;
+	UINT _height = 0;
+	bool _minimized = false;
+	bool _occluded = false;
+	// Retain resources until teardown on a fatal partial submission or device error.
+	bool _failed = false;
+};
+
+} // namespace graphics::directx12

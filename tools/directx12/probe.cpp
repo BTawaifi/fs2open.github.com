@@ -1,0 +1,155 @@
+#include "graphics/directx12/device.h"
+#include <d3d12sdklayers.h>
+
+#include <filesystem>
+#include <cstdio>
+#include <cstring>
+#include <utility>
+
+namespace dx = graphics::directx12;
+void validateLensPipeline(const dx::Device& device, const std::filesystem::path& path);
+
+namespace {
+
+LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	if (message == WM_CLOSE) {
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+struct Window {
+	HWND handle = nullptr;
+	~Window()
+	{
+		if (handle) {
+			DestroyWindow(handle);
+		}
+	}
+};
+
+void pumpMessages()
+{
+	MSG message{};
+	while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+		if (message.message == WM_QUIT) {
+			throw std::runtime_error("Probe window was closed before completing the test");
+		}
+		TranslateMessage(&message);
+		DispatchMessageW(&message);
+	}
+}
+
+void checkClear(dx::SwapChain& chain, const std::array<float, 4>& color, const std::array<std::uint8_t, 4>& expected)
+{
+	std::array<std::uint8_t, 4> pixel{};
+	if (!chain.renderClear(color, &pixel)) {
+		throw std::runtime_error("DXGI did not present the probe frame (window minimized or occluded)");
+	}
+	if (pixel != expected) {
+		std::fprintf(stderr, "Unexpected RGBA pixel: %u, %u, %u, %u\n",
+			static_cast<unsigned>(pixel[0]), static_cast<unsigned>(pixel[1]),
+			static_cast<unsigned>(pixel[2]), static_cast<unsigned>(pixel[3]));
+		throw std::runtime_error("D3D12 readback did not match the expected clear color");
+	}
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+	bool warp = false;
+	bool debug = false;
+	std::filesystem::path lens;
+	for (int i = 1; i < argc; ++i) {
+		if (std::strcmp(argv[i], "--warp") == 0) {
+			warp = true;
+		} else if (std::strcmp(argv[i], "--debug") == 0) {
+			debug = true;
+		} else if (std::strcmp(argv[i], "--lens") == 0 && i + 1 < argc) {
+			lens = argv[++i];
+		} else {
+			std::fprintf(stderr, "Usage: fso_dx12_probe [--warp] [--debug] [--lens shader-directory]\n");
+			return 2;
+		}
+	}
+
+	try {
+		const auto module = GetModuleHandleW(nullptr);
+		const wchar_t name[] = L"FSOD3D12Probe";
+		WNDCLASSW klass{};
+		klass.lpfnWndProc = windowProc;
+		klass.hInstance = module;
+		klass.lpszClassName = name;
+		if (!RegisterClassW(&klass)) {
+			throw dx::HResultError(HRESULT_FROM_WIN32(GetLastError()), "Register probe window class");
+		}
+		Window window{CreateWindowW(name, L"FreeSpace Open D3D12 probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+			CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, nullptr, nullptr, module, nullptr)};
+		if (!window.handle) {
+			throw dx::HResultError(HRESULT_FROM_WIN32(GetLastError()), "Create probe window");
+		}
+		pumpMessages();
+
+		const auto device = dx::Device::create(warp, debug);
+		Microsoft::WRL::ComPtr<ID3D12InfoQueue> diagnostics;
+		if (debug) {
+			dx::check(device.gpu.As(&diagnostics), "Read D3D12 debug queue");
+		}
+		if (!lens.empty()) {
+			validateLensPipeline(device, lens);
+			std::puts("PASS: native D3D12 Alcubierre lens PSO creation (no warp drawing)");
+		}
+		{
+			dx::SwapChain chain(device, window.handle, 480, 320);
+			const std::array<float, 4> green{0, 1, 0, 1};
+			const std::array<float, 4> red{1, 0, 0, 1};
+			checkClear(chain, red, {255, 0, 0, 255});
+			// Push past the swap-chain ring without a CPU readback wait on every frame.
+			for (unsigned i = 0; i != 12; ++i) {
+				pumpMessages();
+				if (!chain.renderClear(i % 2 ? red : green)) {
+					throw std::runtime_error("Probe window occluded during the frame-ring test");
+				}
+			}
+			chain.resize(0, 0);
+			if (chain.renderClear(green)) {
+				throw std::runtime_error("Minimized swap chain submitted a frame");
+			}
+			chain.resize(720, 400);
+			if (chain.width() != 720 || chain.height() != 400) {
+				throw std::runtime_error("Swap-chain resize was not applied");
+			}
+			checkClear(chain, green, {0, 255, 0, 255});
+			chain.finish();
+		}
+		if (diagnostics) {
+			bool hasErrors = false;
+			const auto count = diagnostics->GetNumStoredMessagesAllowedByRetrievalFilter();
+			for (UINT64 i = 0; i != count; ++i) {
+				SIZE_T length = 0;
+				dx::check(diagnostics->GetMessage(i, nullptr, &length), "Size D3D12 debug message");
+				auto* entry = static_cast<D3D12_MESSAGE*>(::operator new(length));
+				const auto hr = diagnostics->GetMessage(i, entry, &length);
+				if (SUCCEEDED(hr) && (entry->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+						entry->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
+					std::fprintf(stderr, "D3D12 validation: %s\n", entry->pDescription);
+					hasErrors = true;
+				}
+				::operator delete(entry);
+				dx::check(hr, "Read D3D12 debug message");
+			}
+			if (hasErrors || diagnostics->GetNumMessagesDiscardedByMessageCountLimit()) {
+				throw std::runtime_error("D3D12 debug queue contained errors or dropped messages");
+			}
+		}
+		std::printf("PASS: D3D12 %s, frame ring, minimize/resize, present, and two RGBA readbacks\n",
+			warp ? "WARP" : "hardware");
+		return 0;
+	} catch (const std::exception& ex) {
+		std::fprintf(stderr, "FAIL: %s\n", ex.what());
+		return 1;
+	}
+}

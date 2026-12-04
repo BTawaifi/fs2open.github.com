@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(fso_dx12_probe LANGUAGES CXX)
+
+if(NOT WIN32)
+	message(FATAL_ERROR "The native D3D12 probe requires a Windows target.")
+endif()
+
+add_executable(fso_dx12_probe
+	probe.cpp
+	lens_pipeline.cpp
+	../../code/graphics/directx12/device.cpp
+)
+target_include_directories(fso_dx12_probe PRIVATE ../../code)
+target_compile_features(fso_dx12_probe PRIVATE cxx_std_17)
+target_compile_definitions(fso_dx12_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(fso_dx12_probe PRIVATE d3d12 dxgi user32)

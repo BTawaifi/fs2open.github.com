@@ -1,0 +1,82 @@
+# Direct3D 12 compatibility probe (not an in-game renderer)
+
+This opt-in, Windows-only tool is the first checkpoint for the experimental
+Direct3D 12 branch. It does not add a game flag or modify any OpenGL/Vulkan path.
+It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
+`--warp` explicitly selects Windows' built-in software adapter.
+
+## What the probe verifies when it runs
+
+- A real HWND swap chain, direct command queue, two back buffers, and a separate
+  allocator for each buffer.
+- Reuse only after the corresponding fence has completed. Present and resize
+  failures are surfaced; a failed swap-chain object must not be reused.
+- Two exact RGBA readbacks before and after resize, multiple frames without a
+  per-frame readback wait, and no frame submission while the drawable is zero.
+- With `--debug`, failure on errors or dropped messages in the D3D12 debug queue.
+- With `--lens`, creation of full-precision map and HDR resolve PSOs from the
+  unchanged source lens programs translated to DXIL. This does **not** issue a
+  lens draw, verify Windows startup, or establish optical parity.
+
+## Build and run on Windows
+
+Use a Developer PowerShell with Visual Studio C++ and the Windows SDK:
+
+```powershell
+cmake -S tools/directx12 -B build-dx12-probe -A x64
+cmake --build build-dx12-probe --config Release
+.\build-dx12-probe\Release\fso_dx12_probe.exe
+.\build-dx12-probe\Release\fso_dx12_probe.exe --warp
+```
+
+Run in a visible interactive Windows session. Add `--debug` if the Windows
+Graphics Tools optional feature is installed. With the shader outputs present,
+append `--lens .\shader-out`.
+
+The Windows x64 probe was cross-compiled and linked with LLVM-MinGW, warnings as
+errors. It imports `d3d12.dll` and `dxgi.dll`. It was **not executed on Windows**
+in that build environment.
+
+## Offline shader check
+
+With Python 3.9+, Shaderc, SPIRV-Cross, and DXC:
+
+```sh
+python3 tools/directx12/compile_shader_probe.py \
+  --spirv-cross spirv-cross --dxc dxc --out shader-out --require-all
+```
+
+The probe selects ten stages: lens, layered particles, layered batched bitmaps,
+and small/large model shaders (including hull optics). It does not change the
+GPU algorithms. SPIRV-Cross produces SM6 HLSL from the engine's Vulkan-style
+binding declarations. A Vulkan descriptor array occupies one binding, whereas
+HLSL assigns a register to each member. In the model shaders, the span of
+`t1[16]` overlapped a texture at `t5` (and the same for its samplers). The probe
+preserves descriptor set as register space, assigns each texture/sampler/UAV
+binding 32 register numbers, and rejects unbounded or oversized arrays. The
+JSON manifest records the ranges; eventual heap offsets need not be sparse.
+The root signature probe uses that mapping for the lens. Do not mistake the
+offline remap or an independently compiled VS/PS pair for validated binding or
+visual correctness.
+
+All ten DXIL outputs built and passed Microsoft's DXIL validator on Linux.
+Stock OpenGL/Vulkan source files and the active Alcubierre branch were not
+modified for this experiment.
+
+## Required before claiming in-game support
+
+1. Run the native probe under WARP and on a Windows GPU with the debug layer.
+2. Implement the common engine drawing interfaces without no-op fallbacks.
+   Verify uploads, synchronization, texture formats, material flags and model
+   draws, UI/cockpit, deferred lighting, post-processing, and presentation.
+3. Bind the actual warp graph, not just the lens pipeline: model hull optics
+   and depth markers, layered effects and per-lens entry maps, filtered scene
+   snapshots and inter-lens refresh, then the lens map and full-resolution resolve.
+4. Run the same stock and native warp missions on Windows on D3D12 and OpenGL
+   or Vulkan. Verify cockpit/chase, overlapping bubbles, foreground occlusion,
+   resize/focus recovery, and device-loss reporting. Inspect render captures
+   and compare images and depth, not just successful compilation.
+
+Microsoft references: [D3D12 graphics samples](https://github.com/microsoft/DirectX-Graphics-Samples),
+[Fence completion](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue),
+[DXCompiler](https://github.com/microsoft/DirectXShaderCompiler).

@@ -1,0 +1,326 @@
+#include "device.h"
+
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+
+namespace graphics::directx12 {
+namespace {
+
+std::string describe(HRESULT code, const char* operation)
+{
+	char hex[16];
+	std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(static_cast<DWORD>(code)));
+	return std::string(operation) + " failed (" + hex + ")";
+}
+
+} // namespace
+
+HResultError::HResultError(HRESULT code, const char* operation)
+	: std::runtime_error(describe(code, operation)), _code(code)
+{
+}
+
+void check(HRESULT result, const char* operation)
+{
+	if (FAILED(result)) {
+		throw HResultError(result, operation);
+	}
+}
+
+Device Device::create(bool warp, bool debug)
+{
+	Device result;
+	UINT factoryFlags = 0;
+	if (debug) {
+		Microsoft::WRL::ComPtr<ID3D12Debug> layer;
+		check(D3D12GetDebugInterface(IID_PPV_ARGS(layer.GetAddressOf())), "Get D3D12 debug layer (install Windows Graphics Tools)");
+		layer->EnableDebugLayer();
+		factoryFlags |= DXGI_CREATE_FACTORY_DEBUG;
+	}
+	check(CreateDXGIFactory2(factoryFlags, IID_PPV_ARGS(result.factory.GetAddressOf())), "Create DXGI factory");
+
+	if (warp) {
+		Microsoft::WRL::ComPtr<IDXGIAdapter> software;
+		check(result.factory->EnumWarpAdapter(IID_PPV_ARGS(software.GetAddressOf())), "Enumerate WARP adapter");
+		check(D3D12CreateDevice(software.Get(), D3D_FEATURE_LEVEL_11_0,
+			IID_PPV_ARGS(result.gpu.GetAddressOf())), "Create D3D12 WARP device");
+	} else {
+		// Prefer DXGI GPU preference ordering. Older runtimes can enumerate the ordinary list.
+		Microsoft::WRL::ComPtr<IDXGIFactory6> preferred;
+		result.factory.As(&preferred);
+		for (UINT i = 0;; ++i) {
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+			const auto hr = preferred ?
+				preferred->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+					IID_PPV_ARGS(adapter.GetAddressOf())) :
+				result.factory->EnumAdapters1(i, adapter.GetAddressOf());
+			if (hr == DXGI_ERROR_NOT_FOUND) {
+				break;
+			}
+			check(hr, "Enumerate DXGI hardware adapter");
+			DXGI_ADAPTER_DESC1 desc{};
+			check(adapter->GetDesc1(&desc), "Read DXGI adapter description");
+			if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+				continue;
+			}
+			if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0,
+					IID_PPV_ARGS(result.gpu.ReleaseAndGetAddressOf())))) {
+				break;
+			}
+		}
+		if (!result.gpu) {
+			throw HResultError(DXGI_ERROR_UNSUPPORTED, "Create D3D12 hardware device (no compatible adapter)");
+		}
+	}
+	D3D12_COMMAND_QUEUE_DESC queue{};
+	queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+	check(result.gpu->CreateCommandQueue(&queue, IID_PPV_ARGS(result.graphicsQueue.GetAddressOf())), "Create D3D12 graphics queue");
+	return result;
+}
+
+SwapChain::Event::Event() : handle(CreateEventW(nullptr, FALSE, FALSE, nullptr))
+{
+	if (!handle) {
+		throw HResultError(HRESULT_FROM_WIN32(GetLastError()), "Create fence event");
+	}
+}
+
+SwapChain::Event::~Event()
+{
+	CloseHandle(handle);
+}
+
+SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height)
+	: _device(device.gpu), _queue(device.graphicsQueue), _width(width), _height(height)
+{
+	if (!window || !width || !height) {
+		throw std::invalid_argument("D3D12 swap chain requires a window and nonzero drawable size");
+	}
+	DXGI_SWAP_CHAIN_DESC1 desc{};
+	desc.Width = width;
+	desc.Height = height;
+	desc.Format = Format;
+	desc.SampleDesc.Count = 1;
+	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	desc.BufferCount = BufferCount;
+	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+	desc.Scaling = DXGI_SCALING_STRETCH;
+	desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+	Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
+	check(device.factory->CreateSwapChainForHwnd(_queue.Get(), window, &desc, nullptr, nullptr, chain.GetAddressOf()),
+		"Create DXGI swap chain");
+	check(chain.As(&_chain), "Get DXGI flip-model swap chain");
+	check(device.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "Disable implicit DXGI fullscreen toggle");
+
+	D3D12_DESCRIPTOR_HEAP_DESC views{};
+	views.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	views.NumDescriptors = BufferCount;
+	check(_device->CreateDescriptorHeap(&views, IID_PPV_ARGS(_rtvs.GetAddressOf())), "Create D3D12 RTV heap");
+	for (auto& frame : _frames) {
+		check(_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(frame.allocator.GetAddressOf())),
+			"Create D3D12 frame allocator");
+	}
+	check(_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _frames[0].allocator.Get(), nullptr,
+		IID_PPV_ARGS(_commands.GetAddressOf())), "Create D3D12 graphics list");
+	check(_commands->Close(), "Close initial D3D12 command list");
+	check(_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(_fence.GetAddressOf())), "Create D3D12 frame fence");
+	bindTargets();
+}
+
+SwapChain::~SwapChain()
+{
+	// Best effort during unwinding. Do not hang indefinitely on a removed or hung device.
+	if (_fence && _nextFence > 1 && SUCCEEDED(_device->GetDeviceRemovedReason())) {
+		try {
+			finish();
+		} catch (...) {
+		}
+	}
+}
+
+void SwapChain::checkDevice(HRESULT result, const char* operation) const
+{
+	if (FAILED(result)) {
+		const auto removed = _device->GetDeviceRemovedReason();
+		check(FAILED(removed) ? removed : result, operation);
+	}
+}
+
+void SwapChain::bindTargets()
+{
+	auto handle = _rtvs->GetCPUDescriptorHandleForHeapStart();
+	const auto stride = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	for (UINT i = 0; i != BufferCount; ++i, handle.ptr += stride) {
+		auto& frame = _frames[i];
+		checkDevice(_chain->GetBuffer(i, IID_PPV_ARGS(frame.target.GetAddressOf())), "Get DXGI back buffer");
+		frame.rtv = handle;
+		_device->CreateRenderTargetView(frame.target.Get(), nullptr, frame.rtv);
+	}
+}
+
+void SwapChain::wait(UINT64 value)
+{
+	constexpr UINT64 Removed = std::numeric_limits<UINT64>::max();
+	const auto completed = _fence->GetCompletedValue();
+	if (completed == Removed) {
+		checkDevice(DXGI_ERROR_DEVICE_REMOVED, "Query D3D12 fence");
+	}
+	if (completed >= value) {
+		return;
+	}
+	checkDevice(_fence->SetEventOnCompletion(value, _event.handle), "Arm D3D12 fence event");
+	const auto status = WaitForSingleObject(_event.handle, 10000);
+	if (status != WAIT_OBJECT_0) {
+		const auto error = status == WAIT_TIMEOUT ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : HRESULT_FROM_WIN32(GetLastError());
+		checkDevice(error, "Wait for D3D12 fence");
+	}
+	const auto reached = _fence->GetCompletedValue();
+	if (reached == Removed || reached < value) {
+		// A device loss or a stale completion must never authorize allocator reuse.
+		checkDevice(reached == Removed ? DXGI_ERROR_DEVICE_REMOVED : E_FAIL, "Verify D3D12 fence completion");
+	}
+}
+
+UINT64 SwapChain::signal()
+{
+	// UINT64_MAX is reserved as GetCompletedValue's device-removed sentinel.
+	if (_nextFence == std::numeric_limits<UINT64>::max()) {
+		throw std::overflow_error("D3D12 fence sequence exhausted");
+	}
+	const auto target = _nextFence;
+	checkDevice(_queue->Signal(_fence.Get(), target), "Signal D3D12 graphics fence");
+	++_nextFence;
+	return target;
+}
+
+void SwapChain::finish()
+{
+	wait(signal());
+}
+
+void SwapChain::resize(UINT width, UINT height)
+{
+	if (_failed) {
+		throw std::logic_error("D3D12 swap chain cannot be reused after failure");
+	}
+	if (!width || !height) {
+		_minimized = true;
+		return;
+	}
+	_minimized = false;
+	if (width == _width && height == _height) {
+		return;
+	}
+	_failed = true;
+	finish();
+	for (auto& frame : _frames) {
+		frame.target.Reset();
+		frame.fence = 0;
+	}
+	checkDevice(_chain->ResizeBuffers(BufferCount, width, height, Format, 0), "Resize DXGI back buffers");
+	bindTargets();
+	_width = width;
+	_height = height;
+	_occluded = false;
+	_failed = false;
+}
+
+void SwapChain::transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+{
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition.pResource = resource;
+	barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	barrier.Transition.StateBefore = before;
+	barrier.Transition.StateAfter = after;
+	_commands->ResourceBarrier(1, &barrier);
+}
+
+void SwapChain::prepareReadback()
+{
+	if (_readback) {
+		return;
+	}
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_READBACK;
+	heap.CreationNodeMask = 1;
+	heap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	desc.Width = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+	desc.Height = 1;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	checkDevice(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+		nullptr, IID_PPV_ARGS(_readback.GetAddressOf())), "Create D3D12 pixel readback buffer");
+}
+
+bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback)
+{
+	if (_failed) {
+		throw std::logic_error("D3D12 swap chain cannot be reused after failure");
+	}
+	if (_minimized) {
+		return false;
+	}
+	_failed = true;
+	if (_occluded) {
+		const auto probe = _chain->Present(0, DXGI_PRESENT_TEST);
+		checkDevice(probe, "Test DXGI presentation");
+		if (probe == DXGI_STATUS_OCCLUDED) {
+			_failed = false;
+			return false;
+		}
+		_occluded = false;
+	}
+	if (readback) {
+		prepareReadback();
+	}
+
+	auto& frame = _frames[_chain->GetCurrentBackBufferIndex()];
+	wait(frame.fence);
+	checkDevice(frame.allocator->Reset(), "Reset D3D12 frame allocator");
+	checkDevice(_commands->Reset(frame.allocator.Get(), nullptr), "Reset D3D12 command list");
+	transition(frame.target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	_commands->ClearRenderTargetView(frame.rtv, color.data(), 0, nullptr);
+	if (readback) {
+		transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		D3D12_TEXTURE_COPY_LOCATION source{};
+		source.pResource = frame.target.Get();
+		source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		D3D12_TEXTURE_COPY_LOCATION dest{};
+		dest.pResource = _readback.Get();
+		dest.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		dest.PlacedFootprint.Footprint = {Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+		const D3D12_BOX region{0, 0, 0, 1, 1, 1};
+		_commands->CopyTextureRegion(&dest, 0, 0, 0, &source, &region);
+		transition(frame.target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+	} else {
+		transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+	}
+	checkDevice(_commands->Close(), "Close D3D12 graphics list");
+	ID3D12CommandList* lists[] = {_commands.Get()};
+	_queue->ExecuteCommandLists(1, lists);
+	const auto presented = _chain->Present(1, 0);
+	// Signal even when Present fails: the submitted commands may still be in flight.
+	frame.fence = signal();
+	checkDevice(presented, "Present DXGI frame");
+	_occluded = presented == DXGI_STATUS_OCCLUDED;
+	if (readback) {
+		wait(frame.fence);
+		const D3D12_RANGE readRange{0, readback->size()};
+		void* data = nullptr;
+		checkDevice(_readback->Map(0, &readRange, &data), "Map D3D12 pixel readback");
+		std::memcpy(readback->data(), data, readback->size());
+		const D3D12_RANGE noWrites{0, 0};
+		_readback->Unmap(0, &noWrites);
+	}
+	_failed = false;
+	return !_occluded;
+}
+
+} // namespace graphics::directx12
