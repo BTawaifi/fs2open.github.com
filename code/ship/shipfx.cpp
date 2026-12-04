@@ -3814,6 +3814,7 @@ void shipfx_alcubierre_reset()
 	Alcubierre_engineless_logged.clear();
 	Alcubierre_next_prediction = 0.0;
 	Alcubierre_fixed_clock = 0.0;
+	Alcubierre_collision_frame_step = 0.0f;
 	Alcubierre_tide_resume = -1;
 	Alcubierre_tide_rotation = 0;
 	Alcubierre_tide_pressure = false;
@@ -7278,21 +7279,26 @@ bool shipfx_alcubierre_solid_contact(const object* member)
 	return false;
 }
 
+static float alcubierre_transit_collision_prefix(const AlcubierreTransit& transit)
+{
+	const double interval = transit.clock - transit.previous_clock;
+	if (Alcubierre_collision_frame_step <= 0.0f ||
+		(interval <= 0.0 && !transit.buffer_contact_pending && !transit.finish_after_mechanics)) {
+		return 1.0f; // no current motion to trim (e.g. just captured this frame)
+	}
+	return static_cast<float>(std::clamp(interval / Alcubierre_collision_frame_step, 0.0, 1.0));
+}
+
 float shipfx_alcubierre_collision_prefix(const object* member)
 {
-	if (!member->flags[Object::Object_Flags::Alcubierre_transit] || Alcubierre_collision_frame_step <= 0.0f) {
+	if (!member->flags[Object::Object_Flags::Alcubierre_transit]) {
 		return 1.0f;
 	}
 	for (const auto& transit : Alcubierre_transits) {
-		if (!transit->ship_active || !std::any_of(transit->members.cbegin(), transit->members.cend(),
+		if (transit->ship_active && std::any_of(transit->members.cbegin(), transit->members.cend(),
 			[member](const auto& handle) { return handle.sig == member->signature; })) {
-			continue;
+			return alcubierre_transit_collision_prefix(*transit);
 		}
-		const double interval = transit->clock - transit->previous_clock;
-		if (interval <= 0.0 && !transit->buffer_contact_pending && !transit->finish_after_mechanics) {
-			return 1.0f; // no current motion to trim (e.g. just captured this frame)
-		}
-		return static_cast<float>(std::clamp(interval / Alcubierre_collision_frame_step, 0.0, 1.0));
 	}
 	return 1.0f; // a released member retains its saved sweep
 }
@@ -7304,7 +7310,7 @@ bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_t
 	}
 	for (const auto& transit : Alcubierre_transits) {
 		if (transit->ship_active && transit->buffer_contact_pending &&
-			(hit_time >= (frame_time ? shipfx_alcubierre_collision_prefix(member) : 1.0f) ||
+			(hit_time >= (frame_time ? alcubierre_transit_collision_prefix(*transit) : 1.0f) ||
 			 transit->clock <= transit->previous_clock) &&
 			std::any_of(transit->members.begin(), transit->members.end(),
 				[member](const auto& handle) { return handle.sig == member->signature; })) {
