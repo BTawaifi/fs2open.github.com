@@ -1,5 +1,6 @@
 #include "graphics/directx12/device.h"
 #include "graphics/directx12/solid_draw.h"
+#include "graphics/directx12/scene_targets.h"
 #include <d3d12sdklayers.h>
 
 #include <filesystem>
@@ -107,6 +108,7 @@ int main(int argc, char* argv[])
 		}
 		{
 			dx::FrameUpload uploads(device.gpu.Get());
+			dx::SceneTargets geometry(device.gpu.Get(), 64, 48);
 			dx::SolidDraw solid(device.gpu.Get());
 			dx::FrameDescriptors descriptors(device.gpu.Get());
 			dx::BitmapDraw bitmap(device.gpu.Get());
@@ -158,7 +160,22 @@ int main(int argc, char* argv[])
 			if (!chain.beginFrame(frame)) {
 				throw std::runtime_error("No acquired D3D12 frame for the discard test");
 			}
+			geometry.beginGeometry(frame.commands, true);
 			chain.discardFrame();
+			geometry.abandonGeometry();
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("No acquired D3D12 frame for geometry transitions");
+			}
+			geometry.beginGeometry(frame.commands, true);
+			geometry.endGeometry(frame.commands);
+			descriptors.begin(frame.slot);
+			geometry.colorView(dx::SceneTargets::Color::Scene, descriptors.allocate().cpu);
+			geometry.depthView(descriptors.allocate().cpu);
+			descriptors.seal();
+			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
+			if (!chain.submitFrame(1, &drawn) || drawn != std::array<std::uint8_t, 4>{255, 0, 0, 255}) {
+				throw std::runtime_error("D3D12 geometry transitions did not preserve the swap-chain target");
+			}
 			checkClear(chain, red, {255, 0, 0, 255});
 			// Push past the swap-chain ring without a CPU readback wait on every frame.
 			for (unsigned i = 0; i != 12; ++i) {

@@ -4,6 +4,7 @@
 #include "frame_upload.h"
 #include "frame_descriptors.h"
 #include "solid_draw.h"
+#include "scene_targets.h"
 
 #include <memory>
 #include <optional>
@@ -25,6 +26,8 @@ public:
 	void discardFrame();
 	void drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
 	void drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
+	SceneTargets& beginScene(bool clear);
+	void endScene();
 	const Device& device() const noexcept { return _device; }
 	FrameUpload& transientUpload() noexcept { return _uploads; }
 	FrameDescriptors& transientDescriptors() noexcept { return _descriptors; }
@@ -38,8 +41,12 @@ private:
 	FrameDescriptors _descriptors;
 	std::unique_ptr<SolidDraw> _solid;
 	std::unique_ptr<BitmapDraw> _bitmap;
+	std::unique_ptr<SceneTargets> _scene;
 	std::unique_ptr<SwapChain> _swapChain;
 	std::optional<SwapChain::Recording> _active;
+	bool _sceneOpen = false;
+	bool _sceneTouched = false;
+	bool _sceneInitialized = false;
 };
 
 } // namespace graphics::directx12

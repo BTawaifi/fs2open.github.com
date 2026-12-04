@@ -29,7 +29,9 @@ native window handle, manages drawable resize and acquires/presents an
 explicit command list. Native implementations also exist for frame-fenced
 vertex/constant upload pages, solid and textured triangles with clipping, and
 staged bitmap uploads with mip and array subresources. Shader-visible
-descriptors are fenced per frame, as are temporary vertices/constants. Draw and staged-upload
+descriptors are fenced per frame, as are temporary vertices/constants. A separate
+six-target scene color/position/normal/specular/emissive/composite and typed
+depth/stencil allocation carries the stock G-buffer format/ordering contract. Draw and staged-upload
 checks are wired into the standalone Windows probe. The standard main menu
 and stock renderer have not been wired to those paths yet.
 

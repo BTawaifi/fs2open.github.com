@@ -14,6 +14,7 @@ add_executable(fso_dx12_probe
 	../../code/graphics/directx12/frame_descriptors.cpp
 	../../code/graphics/directx12/solid_draw.cpp
 	../../code/graphics/directx12/texture_upload.cpp
+	../../code/graphics/directx12/scene_targets.cpp
 )
 target_include_directories(fso_dx12_probe PRIVATE ../../code)
 target_compile_features(fso_dx12_probe PRIVATE cxx_std_17)

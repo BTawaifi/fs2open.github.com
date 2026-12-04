@@ -47,7 +47,14 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 	if (!_swapChain) {
 		_swapChain = std::make_unique<SwapChain>(_device, _hwnd, static_cast<UINT>(width), static_cast<UINT>(height));
 	} else {
+		const auto changed = _swapChain->width() != static_cast<UINT>(width) ||
+		                     _swapChain->height() != static_cast<UINT>(height);
 		_swapChain->resize(static_cast<UINT>(width), static_cast<UINT>(height));
+		if (changed) {
+			// Resize has drained submissions that could reference the old scene.
+			_scene.reset();
+			_sceneInitialized = false;
+		}
 	}
 	if (!_swapChain->beginFrame(recording)) {
 		return false;
@@ -65,26 +72,37 @@ bool ViewportRenderer::present(bool vsync)
 	}
 	// Do not pass ALLOW_TEARING until both monitor and swap-chain feature support
 	// are negotiated. Interval zero alone is legal on a flip-model swap chain.
+	if (_sceneOpen) {
+		throw std::logic_error("Close the D3D12 geometry pass before presentation");
+	}
 	_active.reset();
 	_uploads.seal();
 	_descriptors.seal();
-	return _swapChain->submitFrame(vsync ? 1 : 0);
+	const auto presented = _swapChain->submitFrame(vsync ? 1 : 0);
+	_sceneInitialized |= _sceneTouched;
+	_sceneTouched = false;
+	return presented;
 }
 
 void ViewportRenderer::discardFrame()
 {
 	_active.reset();
+	_sceneTouched = false;
 	_uploads.seal();
 	_descriptors.seal();
 	if (_swapChain) {
 		_swapChain->discardFrame();
 	}
+	if (_sceneOpen) {
+		_scene->abandonGeometry();
+		_sceneOpen = false;
+	}
 }
 
 void ViewportRenderer::drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip)
 {
-	if (!_active) {
-		throw std::logic_error("Cannot draw outside an acquired D3D12 frame");
+	if (!_active || _sceneOpen) {
+		throw std::logic_error("Cannot draw to the swap chain outside the D3D12 presentation pass");
 	}
 	if (!_solid) {
 		_solid = std::make_unique<SolidDraw>(_device.gpu.Get());
@@ -95,13 +113,37 @@ void ViewportRenderer::drawSolid(const SolidDraw::Vertex* vertices, UINT count, 
 void ViewportRenderer::drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count,
 	SolidDraw::Clip clip)
 {
-	if (!_active) {
-		throw std::logic_error("Cannot draw a bitmap outside an acquired D3D12 frame");
+	if (!_active || _sceneOpen) {
+		throw std::logic_error("Cannot draw a bitmap outside the D3D12 presentation pass");
 	}
 	if (!_bitmap) {
 		_bitmap = std::make_unique<BitmapDraw>(_device.gpu.Get());
 	}
 	_bitmap->triangles(*_active, _uploads, _descriptors, texture, layer, vertices, count, clip);
+}
+
+SceneTargets& ViewportRenderer::beginScene(bool clear)
+{
+	if (!_active || _sceneOpen) {
+		throw std::logic_error("D3D12 scene geometry requires an acquired frame and no open pass");
+	}
+	if (!_scene) {
+		_scene = std::make_unique<SceneTargets>(_device.gpu.Get(), _active->width, _active->height);
+		clear = true;
+	}
+	_scene->beginGeometry(_active->commands, clear || (!_sceneInitialized && !_sceneTouched));
+	_sceneOpen = true;
+	_sceneTouched = true;
+	return *_scene;
+}
+
+void ViewportRenderer::endScene()
+{
+	if (!_active || !_sceneOpen) {
+		throw std::logic_error("No D3D12 scene geometry pass is open");
+	}
+	_scene->endGeometry(_active->commands);
+	_sceneOpen = false;
 }
 
 } // namespace graphics::directx12
