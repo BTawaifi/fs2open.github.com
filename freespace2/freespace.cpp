@@ -1588,7 +1588,7 @@ void game_post_level_init()
 		Game_mode &= ~GM_IN_MISSION;
 	}
 
-	material_prewarm_alcubierre_shaders_if_requested();
+	material_prewarm_alcubierre_shaders_for_mission();
 }
 
 /**
