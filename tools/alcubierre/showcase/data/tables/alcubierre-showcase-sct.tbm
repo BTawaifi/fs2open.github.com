@@ -1,0 +1,660 @@
+#Conditional Hooks
+
+/* Alcubierre showcase driver. One state machine runs segments 1 to 7. Segments 1 to 6 take the camera and spawn
+   their own ships far from Alpha 1; segment 7 hands the controls back. If the file data/showcase-capture.txt
+   exists the script runs unattended: it saves one frame per scripted time, presses the cancel itself and quits at
+   the debriefing. The script uses only the Lua API and draws only captions: the warp effects are the engine's. */
+
+$On Mission Start:
+[
+    Show = {idx = 0, t0 = 0, names = {}, shotsTaken = {}, errors = 0}
+    Show.capture = cf.fileExists("showcase-capture.txt", "data")
+    -- data/showcase-video.txt runs unattended like capture but saves no frames, for screen recording.
+    Show.video = cf.fileExists("showcase-video.txt", "data")
+    Show.capture = Show.capture or Show.video
+    Show.only = nil
+    if Show.capture and cf.fileExists("showcase-only.txt", "data") then
+        local f = cf.openFile("showcase-only.txt", "r", "data")
+        if f then
+            Show.only = tonumber(f:read("*a"))
+            f:close()
+        end
+    end
+
+    function Show_log(text)
+        if not Show.capture then return end
+        local f = cf.openFile("showcase-log.txt", "a", "data")
+        if f then
+            f:write(string.format("%.3f %s\n", mn.getMissionTime(), text))
+            f:close()
+        end
+    end
+
+    function Show_vec(x, y, z)
+        return ba.createVector(x, y, z)
+    end
+
+    function Show_orient(fwd)
+        local f = fwd * (1.0 / fwd:getMagnitude())
+        local up = ba.createVector(0, 1, 0)
+        if math.abs(f:getDotProduct(up)) > 0.99 then
+            up = ba.createVector(0, 0, 1)
+        end
+        local r = up:getCrossProduct(f)
+        r = r * (1.0 / r:getMagnitude())
+        local u = f:getCrossProduct(r)
+        return ba.createOrientationFromVectors(f, u, r)
+    end
+
+    -- The ships of the showcase are parse objects of the mission file with a false arrival cue. A segment brings
+    -- them in with makeShipArrive. Ships flagged no-arrival-warp appear at once; the others arrive through the
+    -- Alcubierre warp-in of their ship class.
+    function Show_arrive(name)
+        local po = mn.ParsedShips[name]
+        if po:isValid() then
+            local made = po:makeShipArrive()
+            table.insert(Show.names, name)
+            local ship = mn.Ships[name]
+            if ship:isValid() and name ~= "Hecate Far" then
+                ship:giveOrder(ORDER_STAY_STILL)
+            end
+            Show_log("arrive " .. name .. " made " .. tostring(made) .. " ship valid " .. tostring(ship:isValid()))
+        else
+            Show_log("no parse object " .. name)
+        end
+    end
+
+    function Show_clear_ships()
+        for i = 1, #Show.names do
+            local ship = mn.Ships[Show.names[i]]
+            if ship:isValid() then
+                ship:vanish()
+            end
+        end
+        Show.names = {}
+    end
+
+    function Show_depart(name)
+        local ship = mn.Ships[name]
+        if ship:isValid() then
+            ship:warpOut()
+            Show_log("warpOut " .. name)
+        else
+            Show_log("warpOut skipped, no ship " .. name)
+        end
+    end
+
+    function Seg0_camera(S, e)
+        return Show_vec(-120, 30, -140), Show_vec(0, 0, 60)
+    end
+
+    -- Segment 1: charge and departure of a fighter
+    function Seg1_enter(S)
+        S.B = Show_vec(30000, 0, 12000)
+        Show_arrive("Scout")
+    end
+    function Seg1_depart(S)
+        Show_depart("Scout")
+    end
+    function Seg1_camera(S, e)
+        return S.B + Show_vec(-17, 4, -16), S.B
+    end
+
+    -- Segment 2: a capital ship crosses in front of another one
+    function Seg2_enter(S)
+        S.B = Show_vec(60000, 0, 12000)
+        Show_arrive("Hecate Far")
+        Show_arrive("Orion Near")
+    end
+    function Seg2_depart(S)
+        Show_depart("Orion Near")
+    end
+    function Seg2_camera(S, e)
+        return S.B, S.B + Show_vec(0, 100, 10000)
+    end
+
+    -- Segment 3: hull image and light tail of a departing capital ship, seen from ahead and to one side
+    function Seg3_enter(S)
+        S.B = Show_vec(90000, 0, 12000)
+        Show_arrive("Orion Solo")
+    end
+    function Seg3_depart(S)
+        Show_depart("Orion Solo")
+    end
+    function Seg3_camera(S, e)
+        return S.B + Show_vec(1200, 250, -3300), S.B + Show_vec(-2600, 0, 0)
+    end
+
+    -- Segment 4: a fighter arrives
+    function Seg4_enter(S)
+        S.B = Show_vec(120000, 0, 12000)
+    end
+    function Seg4_arrive(S)
+        Show_arrive("Arrival")
+    end
+    function Seg4_camera(S, e)
+        return S.B + Show_vec(-26, 6, 436), S.B + Show_vec(0, 0, 450)
+    end
+
+    -- Segment 5: arrive, then jump out the moment the arrival ends
+    function Seg5_enter(S)
+        S.B = Show_vec(150000, 0, 12000)
+        S.out = false
+    end
+    function Seg5_arrive(S)
+        Show_arrive("Visitor")
+        Show.arrivalWatch = "Visitor"
+    end
+    function Seg5_failsafe(S)
+        if not S.out then
+            S.out = true
+            Show_depart("Visitor")
+            Show_log("seg5 failsafe warpOut")
+        end
+    end
+    function Seg5_camera(S, e)
+        return S.B + Show_vec(-26, 6, 436), S.B + Show_vec(0, 0, 450)
+    end
+
+    -- Segment 6: two fighters arrive together and leave together
+    function Seg6_enter(S)
+        S.B = Show_vec(180000, 0, 12000)
+    end
+    function Seg6_arrive(S)
+        Show_arrive("Pair A")
+        Show_arrive("Pair B")
+    end
+    function Seg6_depart(S)
+        Show_depart("Pair A")
+        Show_depart("Pair B")
+    end
+    function Seg6_camera(S, e)
+        return S.B + Show_vec(0, 14, 730), S.B + Show_vec(0, 0, 800)
+    end
+
+    -- Segment 8, in the nebula mission only: a ship jumps out beside one that stays, both in the fog
+    function Seg8_enter(S)
+        S.B = Show_vec(210000, 0, 12000)
+        Show_arrive("Neb Mover")
+    end
+    function Seg8_depart(S)
+        Show_depart("Neb Mover")
+    end
+    function Seg8_camera(S, e)
+        return S.B, S.B + Show_vec(0, 60, 3400)
+    end
+
+    -- Segment 7: the player's own jump, with the controls returned
+    function Seg7_enter(S)
+        Show_arrive("Orion Left")
+        Show_arrive("Hecate Right")
+        S.started = false
+        S.cancelled = false
+        S.real = false
+    end
+    function Seg7_start_charge(S)
+        S.started = true
+        Show_log("seg7 charge start")
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_PLAYER_WARPOUT_START"])
+    end
+    function Seg7_cancel(S)
+        S.cancelled = true
+        Show_log("seg7 cancel posted")
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_PLAYER_WARPOUT_STOP"])
+    end
+    function Seg7_real_jump(S)
+        S.real = true
+        Show_log("seg7 real jump posted")
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_PLAYER_WARPOUT_START"])
+    end
+
+    Show.segs = {
+        {
+            title = "ALCUBIERRE WARP DRIVE SHOWCASE", id = 0, dur = 26, fov = 0.75, enter = nil, camera = Seg0_camera,
+            notes = {
+                {t = 0, lines = {
+                    "A ship does not fly through space here: its drive bends space. Space ahead of the bubble is",
+                    "compressed and space behind it is stretched, so the ship sits at rest inside a moving bubble.",
+                    "Everything you will see is computed from that field, nothing is painted on:",
+                    "  - stars are bent where their light crosses the bubble wall, and change colour (Doppler);",
+                    "  - the hull is drawn where its light comes from, so it arrives late and stretched;",
+                    "  - engines are off while the field carries a ship.",
+                    "Light speed in this mission is 2000 u/s. A jump peaks at twice that. Segments 1 to 6 are scripted.",
+                }},
+            },
+            shots = {3.0}, events = {},
+        },
+        {
+            title = "1. CHARGE AND DEPARTURE", id = 1, dur = 20, fov = 0.55, enter = Seg1_enter, camera = Seg1_camera,
+            notes = {
+                {t = 0, lines = {
+                    "A Ulysses sits at rest. In a moment it starts its drive.",
+                    "For the first 1.4 s, the charge, space is still flat: the bubble is invisible.",
+                    "Watch the thrusters wind down and listen for the charge sound.",
+                }},
+                {t = 6.0, lines = {
+                    "CHARGE: nothing is bent yet. The engine plume fades out over the 1.4 s.",
+                }},
+                {t = 7.4, lines = {
+                    "DEPARTURE: the bubble accelerates away. Stars behind it are lensed by the bubble wall",
+                    "and shifted in colour by the Doppler effect. The ship itself feels no thrust.",
+                }},
+                {t = 12.0, lines = {
+                    "The bubble has left and the sky is empty again.",
+                }},
+            },
+            shots = {5.5, 7.0, 7.8, 8.6, 9.6, 12.5},
+            events = { {t = 6.0, fn = "Seg1_depart"} },
+        },
+        {
+            title = "2. A CAPITAL SHIP IN FRONT OF ANOTHER", id = 2, dur = 20, fov = 0.5, enter = Seg2_enter, camera = Seg2_camera,
+            notes = {
+                {t = 0, lines = {
+                    "A Hecate flies away from us, its engine glows facing the camera. An Orion sits nearer.",
+                    "The Orion is about to jump across the Hecate's stern.",
+                }},
+                {t = 8.0, lines = {
+                    "Engine glows on the far ship are hidden where the Orion's hull image is in front of them",
+                    "and bent where their light crosses the bubble. A glow that straddles the wall is split",
+                    "cleanly: the part in front of the wall stays unbent, the part behind it is lensed.",
+                }},
+            },
+            shots = {6.0, 9.0, 11.0, 12.4, 12.9, 13.3, 13.7, 14.1, 14.6, 15.2},
+            events = { {t = 8.0, fn = "Seg2_depart"} },
+        },
+        {
+            title = "3. THE HULL IMAGE AND THE LIGHT TAIL", id = 3, dur = 26, fov = 0.9, enter = Seg3_enter, camera = Seg3_camera,
+            notes = {
+                {t = 0, lines = {
+                    "An Orion at rest. The camera is behind it and to one side, looking along the path it will take.",
+                }},
+                {t = 7.0, lines = {
+                    "The hull is not drawn where the ship is but where its light comes from.",
+                    "Near the bubble path the same hull can show two images, one earlier and one later,",
+                    "stretched by the field and shifted in colour by the Doppler matrix.",
+                }},
+                {t = 12.5, lines = {
+                    "The ship has left on schedule. While its light can still reach the camera the engine draws a",
+                    "render-only copy of the hull on the post-departure path (the light tail); it has no collisions,",
+                    "targeting or radar. Here it shows as a dark, red-shifted smear drifting along the path, against the glow of the sun.",
+                }},
+            },
+            shots = {6.0, 8.5, 9.5, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0, 16.0, 18.0},
+            events = { {t = 7.0, fn = "Seg3_depart"} },
+        },
+        {
+            title = "4. AN ARRIVAL", id = 4, dur = 18, fov = 0.6, enter = Seg4_enter, camera = Seg4_camera,
+            notes = {
+                {t = 0, lines = {
+                    "A Ulysses is about to arrive at the marked point. The camera looks along the approach.",
+                }},
+                {t = 5.0, lines = {
+                    "The bubble arrives at twice light speed, so the hull seen first is a delayed image.",
+                    "It settles onto the true pose as the bubble slows. Listen for the release sound at the bubble.",
+                }},
+                {t = 7.0, lines = {
+                    "The ship has arrived. Its lights stayed on throughout. A faint blue plume returns at the",
+                    "nozzles over the next 1.4 s, as the engines come back.",
+                }},
+            },
+            shots = {4.5, 5.3, 5.8, 6.2, 6.6, 7.0, 7.6, 8.5, 10.0, 12.0},
+            events = { {t = 5.0, fn = "Seg4_arrive"} },
+        },
+        {
+            title = "5. ARRIVE, THEN JUMP OUT AT ONCE", id = 5, dur = 18, fov = 0.6, enter = Seg5_enter, camera = Seg5_camera,
+            notes = {
+                {t = 0, lines = {
+                    "A Ulysses arrives and leaves again the moment its arrival ends.",
+                }},
+                {t = 5.0, lines = {
+                    "Arrival, then departure with no pause between. The ship leaves the moment its arrival",
+                    "ends, so its engine plume never gets to ramp up: it follows the transit the ship is in.",
+                }},
+            },
+            shots = {4.5, 5.8, 6.4, 6.8, 7.6, 8.5, 9.5, 11.0, 13.0},
+            events = { {t = 5.0, fn = "Seg5_arrive"}, {t = 16.0, fn = "Seg5_failsafe"} },
+        },
+        {
+            title = "6. TWO SHIPS TOGETHER", id = 6, dur = 22, fov = 0.7, enter = Seg6_enter, camera = Seg6_camera,
+            notes = {
+                {t = 0, lines = {
+                    "Two Ulysses will arrive side by side, then jump together.",
+                }},
+                {t = 5.0, lines = {
+                    "Each ship has its own bubble. The ships are 60 u apart and each bubble is about 25 u across, so they do not overlap.",
+                }},
+                {t = 14.0, lines = {
+                    "Departing together: both bubbles are charging for 1.4 s, then both leave.",
+                }},
+            },
+            shots = {4.5, 5.8, 6.4, 7.5, 13.5, 15.0, 15.8, 16.6, 18.0},
+            events = { {t = 5.0, fn = "Seg6_arrive"}, {t = 14.0, fn = "Seg6_depart"} },
+        },
+        {
+            title = "7. YOUR OWN JUMP", id = 7, dur = 400, enter = Seg7_enter, camera = nil,
+            notes = {
+                {t = 0, lines = {
+                    "You have the controls. An Orion and a Hecate sit ahead, to either side of your path.",
+                    "In a few seconds your drive starts by itself. The HUD says 'Subspace drive engaged'.",
+                    "For the first 1.4 s you can cancel it with ESC. Press ESC as soon as you see the message.",
+                }},
+                {t = 13.5, lines = {
+                    "If you pressed ESC the drive stopped and the engine stayed on. Otherwise the script",
+                    "has cancelled it for you, the way ESC would.",
+                }},
+                {t = 22.0, lines = {
+                    "Now the real jump. It starts by itself, or press Alt+J. Inside the bubble the ship is in",
+                    "free fall: no thrust. The cockpit view and the external views both work; compare them.",
+                    "The mission ends when the jump does.",
+                }},
+                {t = 27.6, lines = {
+                    "The jump is over. In the unattended runs the script keeps the ship here for a few seconds",
+                    "after the jump, so the view from inside the bubble is not cut off, then ends the mission.",
+                }},
+            },
+            shots = {4.0, 9.0, 10.5, 12.0, 14.0, 21.0, 25.5, 26.5, 27.5, 29.0, 32.0},
+            events = { {t = 10.0, fn = "Seg7_start_charge"}, {t = 10.9, fn = "Seg7_cancel"}, {t = 24.0, fn = "Seg7_real_jump"} },
+        },
+        {
+            title = "N. FOG AND THE HULL IMAGE", id = 8, dur = 26, fov = 0.6, enter = Seg8_enter, camera = Seg8_camera,
+            notes = {
+                {t = 0, lines = {
+                    "This mission is a full nebula. An Orion sits about two kilometres away, at rest.",
+                    "The nebula fogs it by its distance. It is about to jump.",
+                }},
+                {t = 7.0, lines = {
+                    "The jumping hull is drawn where its light comes from, and it is fogged by the distance that light",
+                    "has travelled, the same way the ship was fogged at rest.",
+                }},
+                {t = 14.0, lines = {
+                    "The ship has left. Only the nebula remains.",
+                }},
+            },
+            shots = {5.0, 8.5, 9.5, 10.5, 11.5, 12.5, 14.0, 17.0},
+            events = { {t = 7.0, fn = "Seg8_depart"} },
+        },
+    }
+
+    function Show_note(S, e)
+        local note = S.notes[1]
+        for i = 1, #S.notes do
+            if S.notes[i].t <= e then note = S.notes[i] end
+        end
+        return note
+    end
+
+    function Show_wrap(text, maxw)
+        local out = {}
+        local line = ""
+        for word in string.gmatch(text, "%S+") do
+            local try = word
+            if line ~= "" then try = line .. " " .. word end
+            if line ~= "" and gr.getStringWidth(try) > maxw then
+                table.insert(out, line)
+                line = word
+            else
+                line = try
+            end
+        end
+        if line ~= "" then table.insert(out, line) end
+        return out
+    end
+
+    function Show_pick_font()
+        if Show.font ~= nil then return Show.font end
+        Show.font = false
+        local best = 0
+        for i = 1, #gr.Fonts do
+            local font = gr.Fonts[i]
+            local height = font.Height
+            if height and height > best and height <= 26 then
+                best = height
+                Show.font = font
+            end
+        end
+        Show_log("caption font " .. tostring(Show.font and Show.font.Name or "default") .. " height " .. best)
+        return Show.font
+    end
+
+    function Show_draw_caption()
+        local S = Show.cur
+        if not S then return end
+        local e = mn.getMissionTime() - Show.t0
+        local note = Show_note(S, e)
+        local w = gr.getScreenWidth()
+        local h = gr.getScreenHeight()
+        local previous = gr.CurrentFont
+        local font = Show_pick_font()
+        if font then gr.CurrentFont = font end
+        local maxw = w - 100
+        local lines = Show_wrap(table.concat(note.lines, " "), maxw)
+        local lh = gr.getStringHeight("Ag") + 4
+        local n = #lines
+        local boxh = (n + 1) * lh + 18
+        local top = h - boxh - 24
+        gr.setColor(0, 0, 0, 175)
+        gr.drawRectangle(24, top, w - 24, h - 24, true)
+        gr.setColor(255, 214, 110, 255)
+        gr.drawString(S.title, 38, top + 8)
+        gr.setColor(235, 235, 235, 255)
+        for i = 1, n do
+            gr.drawString(lines[i], 38, top + 8 + i * lh)
+        end
+        if S.id == 7 and e > 5 and e < 10 and not S.started then
+            gr.setColor(255, 120, 120, 255)
+            gr.drawString(string.format("Drive starts in %.0f - press ESC when the message appears", math.ceil(10.0 - e)), 38, top - lh)
+        end
+        gr.CurrentFont = previous
+    end
+
+    function Show_begin(idx)
+        if Show.cur then
+            Show_clear_ships()
+        end
+        Show.idx = idx
+        Show.t0 = mn.getMissionTime()
+        Show.nextEvent = 1
+        local S = Show.segs[idx]
+        Show.cur = S
+        Show_log("segment " .. idx .. " begin")
+        if S.enter then S.enter(S) end
+        if S.camera then
+            local pos, target = S.camera(S, 0)
+            if not Show.cam then
+                Show.cam = gr.createCamera("showcam", pos, Show_orient(target - pos))
+            end
+            Show.cam.Position = pos
+            Show.cam.Orientation = Show_orient(target - pos)
+            Show.cam.FOV = S.fov or 0.75
+            gr.setCamera(Show.cam)
+            hu.HUDDrawn = false
+        else
+            gr.setCamera()
+            hu.HUDDrawn = true
+        end
+    end
+
+    -- The nebula mission runs the introduction and segment 8 only; the main mission runs segments 1 to 7.
+    function Show_select_segments()
+        local name = string.lower(mn.getMissionFilename())
+        local all = Show.segs
+        local chosen = {}
+        local nebula = string.find(name, "nebula", 1, true) ~= nil
+        for i = 1, #all do
+            if i == 1 or (nebula and all[i].id == 8) or (not nebula and all[i].id ~= 8) then
+                table.insert(chosen, all[i])
+            end
+        end
+        if nebula then
+            chosen[1] = {
+                title = "ALCUBIERRE WARP DRIVE SHOWCASE: NEBULA", id = 0, dur = 14, fov = 0.75, camera = Seg0_camera,
+                notes = {
+                    {t = 0, lines = {
+                        "This part of the showcase is flown inside a full nebula, where the fog hides what is far away.",
+                        "It shows that a ship drawn by the warp drive's hull image is fogged like any other ship.",
+                        "The camera is taken from you and the mission ends by itself.",
+                    }},
+                },
+                shots = {3.0}, events = {},
+            }
+        end
+        Show.segs = chosen
+        Show.nebula = nebula
+        Show_log("mission " .. name .. " segments " .. #chosen)
+    end
+
+    function Show_update()
+        local t = mn.getMissionTime()
+        if t < 0.5 then return end
+        if Show.idx == 0 then
+            Show_select_segments()
+            Show_begin(Show.only and (Show.only + 1) or 1)
+        end
+        local S = Show.cur
+        local e = t - Show.t0
+        if S.camera then
+            local pos, target = S.camera(S, e)
+            Show.cam.Position = pos
+            Show.cam.Orientation = Show_orient(target - pos)
+            local p = mn.Ships["Alpha 1"]
+            if p:isValid() then
+                p.Physics.Velocity = ba.createVector(0, 0, 0)
+                p.Physics.VelocityDesired = ba.createVector(0, 0, 0)
+            end
+        end
+        local ev = S.events
+        while ev and Show.nextEvent <= #ev and e >= ev[Show.nextEvent].t do
+            local fn = ev[Show.nextEvent].fn
+            Show.nextEvent = Show.nextEvent + 1
+            Show_log("event " .. fn)
+            _G[fn](S)
+        end
+        if Show.arrivalWatch and S.id == 5 and not S.out then
+            local ship = mn.Ships[Show.arrivalWatch]
+            if ship:isValid() and S.arrivalDone then
+                S.out = true
+                Show.arrivalWatch = nil
+                ship:warpOut()
+                Show_log("seg5 jump out right after arrival end")
+            end
+        end
+        if Show.idx < #Show.segs and e >= S.dur then
+            if Show.only and S.id ~= 7 then
+                Show_log("only-segment finished")
+                Show = nil
+                ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+                return
+            end
+            Show_begin(Show.idx + 1)
+        end
+    end
+
+    function Show_capture()
+        if not Show.capture or Show.video then return end
+        local S = Show.cur
+        if not S then return end
+        local e = mn.getMissionTime() - Show.t0
+        local key = Show.idx
+        Show.shotsTaken[key] = Show.shotsTaken[key] or 0
+        local due = S.shots[Show.shotsTaken[key] + 1]
+        if due and e >= due then
+            Show.shotsTaken[key] = Show.shotsTaken[key] + 1
+            local name = string.format("s%d_%02d", S.id, Show.shotsTaken[key])
+            local f = cf.openFile(name .. ".txt", "w", "data")
+            f:write(gr.screenToBlob())
+            f:close()
+            local where = ""
+            if Show.cam and S.camera then
+                where = " cam " .. tostring(Show.cam.Position)
+            end
+            for i = 1, #Show.names do
+                local a = mn.Ships[Show.names[i]]
+                if a:isValid() then
+                    where = where .. " " .. a.Name .. " " .. tostring(a.Position)
+                end
+            end
+            Show_log(string.format("shot %s e=%.2f%s", name, e, where))
+        end
+    end
+]
+
+$On Gameplay Start:
+[
+    Show_log("gameplay start")
+]
+
+$On Warp Out Complete:
+[
+    if Show and Show.capture and hv.Self.Name == "Alpha 1" then
+        Show.held = mn.getMissionTime()
+        Show_log("player departure held")
+    end
+]
++Override:
+[
+    return Show ~= nil and Show.capture == true and hv.Self.Name == "Alpha 1"
+]
+
+$On Alcubierre Warp Pulse:
+[
+    if not Show then return end
+    local phase = (hv.Arriving and "in" or "out") .. (hv.Forming and "-start" or "-end")
+    Show_log(string.format("pulse %s %s", hv.Self.Name, phase))
+    if hv.Arriving and not hv.Forming and Show.cur.id == 5 and Show.arrivalWatch == hv.Self.Name then
+        Show.cur.arrivalDone = true
+    end
+]
+
+$On Simulation:
+[
+    if not Show then return end
+    local ok, err = pcall(Show_update)
+    if not Show then return end
+    if not ok and Show.errors < 5 then
+        Show.errors = Show.errors + 1
+        Show_log("update error " .. tostring(err))
+    end
+    if Show.capture and Show.idx == #Show.segs and mn.getMissionTime() - Show.t0 > Show.cur.dur + 4 and Show.cur.id ~= 7 then
+        Show_log("capture finished")
+        Show = nil
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+        return
+    end
+    if Show.capture and Show.held and mn.getMissionTime() - Show.held > 9 then
+        Show_log("held jump finished")
+        Show = nil
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+        return
+    end
+    if Show.capture and Show.idx == #Show.segs and mn.getMissionTime() - Show.t0 > 60 then
+        Show_log("capture timeout")
+        Show = nil
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+    end
+]
+
+$On HUD Draw:
+[
+    if not Show or not Show.cur then return end
+    local ok, err = pcall(Show_draw_caption)
+    if not ok and Show.errors < 5 then
+        Show.errors = Show.errors + 1
+        Show_log("caption error " .. tostring(err))
+    end
+    local ok2, err2 = pcall(Show_capture)
+    if not ok2 and Show.errors < 5 then
+        Show.errors = Show.errors + 1
+        Show_log("capture error " .. tostring(err2))
+    end
+]
+
+$On State Start:
+[
+    if Show and Show.capture and hv.NewState.Name == "GS_STATE_DEBRIEF" then
+        Show_log("debrief reached")
+        Show = nil
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+    end
+]
+
+#End

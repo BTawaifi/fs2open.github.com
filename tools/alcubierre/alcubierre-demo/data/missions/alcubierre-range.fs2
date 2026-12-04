@@ -1,0 +1,319 @@
+#Mission Info
+
+$Version: 0.10
+$Name: XSTR("Alcubierre Warp Range", -1)
+$Author: FreeSpace Open mod example
+$Created: 11/29/26 at 00:00:00
+$Modified: 11/29/26 at 00:00:00
+$Notes:
+Hold position and look ahead. Two Ulysses fighters arrive at 3 and 8 seconds.
+An Orion and a Hecate arrive at 23 and 30 seconds. Each then warps out.
+Hold position to sample the edge of the port fighter's field.
+The Orion crosses the view side-on. The Hecate travels away from you.
+Press Alt+J to watch a departure from Alpha 1's cockpit. This ends the mission.
+$End Notes:
+
+$Mission Desc:
+ XSTR("Watch fighter and destroyer arrivals and departures from Alpha 1.", -1)
+$end_multi_text
+
++Game Type Flags: 1
++Flags: 1024
+$AI Profile: FS2 RETAIL
+
+#Command Briefing
+
+#Briefing
+$start_briefing
+$num_stages: 0
+$end_briefing
+
+#Debriefing_info
+$Num stages: 0
+
+#Players
+$Starting Shipname: Alpha 1
+$Ship Choices: (
+    "GTF Hercules" 4
+)
++Weaponry Pool: (
+    "Rockeye" 100
+)
+
+#Objects
+
+$Name: Alpha 1
+$Class: GTF Hercules
+$Team: Friendly
+$Location: 0, 0, 0
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( false )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Warpout native type: Alcubierre
+$Warpout Start Sound: alcubierre_charge
+$Warpout End Sound: alcubierre_release
+$Determination: 10
++Flags: ( "cargo-known" "player-start" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Port Fighter
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: -43, 15, 56
+$Orientation:
+    -1, 0, 0,
+    0, 1, 0,
+    0, 0, -1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 3 )
+$Departure Location: Hyperspace
+$Departure Cue: ( has-time-elapsed 13 )
+$Warpin native type: Alcubierre
+$Warpin radius: 65
+$Warpout native type: Alcubierre
+$Warpout radius: 65
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Starboard Fighter
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: 100, 25, 185
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 8 )
+$Departure Location: Hyperspace
+$Departure Cue: ( has-time-elapsed 17 )
+$Warpin native type: Alcubierre
+$Warpin radius: 65
+$Warpout native type: Alcubierre
+$Warpout radius: 65
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Port Destroyer
+$Class: GTD Orion
+$Team: Friendly
+$Location: -400, 280, 3000
+$Orientation:
+    0, 0, -1,
+    0, 1, 0,
+    1, 0, 0
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 23 )
+$Departure Location: Hyperspace
+$Departure Cue: ( has-time-elapsed 39 )
+$Warpin native type: Alcubierre
+$Warpout native type: Alcubierre
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Starboard Destroyer
+$Class: GTD Hecate
+$Team: Friendly
+$Location: 1550, 740, 5200
+$Orientation:
+    0.997776, -0.001081, 0.066651,
+    -0.001081, 0.999474, 0.032399,
+    -0.066651, -0.032399, 0.997250
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 30 )
+$Departure Location: Hyperspace
+$Departure Cue: ( has-time-elapsed 45 )
+$Warpin native type: Alcubierre
+$Warpout native type: Alcubierre
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Forward station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: -140, 40, 975
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Abeam station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: 125, -85, 610
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Aft station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: -140, 40, 490
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Wall station
+$Class: GTF Hercules
+$Team: Friendly
+$Location: -79, 40, 704
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+#Wings
+
+$Name: Alpha
+$Waves: 1
+$Wave Threshold: 0
+$Special Ship: 0
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Ships: ( "Alpha 1" )
++Hotkey: 0
++Flags: ( )
+
+#Events
+#Goals
+#Waypoints
+#Messages
+#Reinforcements
+
+#Background bitmaps
+$Num stars: 500
+$Ambient light level: 7895160
++Nebula: Nebula01
++Color: Blue
++Pitch: 45
++Bank: 2
++Heading: 271
+
+#Asteroid Fields
+#Music
+$Event Music: None
+$Briefing Music: None
+
+#End
