@@ -6,7 +6,14 @@ precision highp sampler2DArray;
 
 layout(location = 0) out vec4 fragOut0;
 
-#ifdef VULKAN
+#if defined(FSO_D3D12_COPY_WORLD)
+layout(location = 0) in vec4 fragTexCoord;
+#ifdef COPY_ARRAY
+layout(set = 1, binding = 1) uniform sampler2DArray tex;
+#else
+layout(set = 1, binding = 1) uniform sampler2D tex;
+#endif
+#elif defined(VULKAN)
 layout(location = 0) in vec2 fragTexCoord;
 layout(set = 1, binding = 1) uniform sampler2D tex;
 #else
@@ -20,7 +27,7 @@ uniform sampler2D tex;
 
 void main()
 {
-#if defined(COPY_ARRAY) && !defined(VULKAN)
+#if defined(COPY_ARRAY) && (!defined(VULKAN) || defined(FSO_D3D12_COPY_WORLD))
 	fragOut0 = texture(tex, vec3(fragTexCoord.xy, 0));
 #else
 	fragOut0 = texture(tex, fragTexCoord.xy);

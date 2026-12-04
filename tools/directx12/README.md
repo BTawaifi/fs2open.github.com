@@ -78,16 +78,16 @@ visual correctness.
 
 All ten DXIL outputs built and passed Microsoft's DXIL validator on Linux.
 
-Use `--stock` to additionally walk the common engine shader type table and
-compile one vertex/fragment permutation per entry. Of 70 stock stages, 65
-translated and passed DXIL validation. The five failing stages depend on
-OpenGL-only declarations (deferred clear vertex, passthrough vertex/fragment,
-world-copy vertex, and sphere environment-map export fragment). Give these
-explicit D3D shader or command implementations; do not add arbitrary implicit
-locations and hope the bindings match. This audit does not cover every quality
-permutation or geometry/ray-tracing stages.
-Stock OpenGL/Vulkan source files and the active Alcubierre branch were not
-modified for this experiment.
+Use `--stock --require-all` to additionally walk the common shader type
+table, with an extra world-copy array variant. All 72 selected stock stages
+and the ten Alcubierre stages translate and validate offline. This includes
+explicit D3D12 bindings for deferred clear, passthrough, world copy (2D and
+array), and environment-map export. The checker verifies reflected resource
+bindings and user varyings for all 41 selected pairs. The shared GLSL keeps
+its existing OpenGL/Vulkan paths; the declarations for those cases are
+gated on defines injected only by this D3D12 tool. This audit does not cover
+every quality permutation, geometry/ray-tracing stages, PSO creation, resource
+binding at runtime, or visual correctness.
 
 ## Required before claiming in-game support
 

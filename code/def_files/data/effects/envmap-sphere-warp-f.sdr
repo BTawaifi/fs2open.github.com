@@ -4,9 +4,13 @@ precision highp float;
 precision highp samplerCube;
 #endif
 
+#ifdef FSO_D3D12
+layout(set = 1, binding = 1) uniform samplerCube envmap;
+layout(location = 0) in vec2 fragTexCoord;
+#else
 uniform samplerCube envmap;
-
 in vec4 fragTexCoord;
+#endif
 
 layout(location=0) out vec4 fragOut0;
 

@@ -6,13 +6,27 @@ precision highp sampler2D;
 
 #include "gamma.sdr"
 
+#ifdef FSO_D3D12
+layout(location = 0)
+#endif
 in vec4 fragTexCoord;
+#ifdef FSO_D3D12
+layout(location = 1)
+#endif
 in vec4 fragColor;
 layout(location=0) out vec4 fragOut0;
 
+#ifdef FSO_D3D12
+layout(set = 1, binding = 1)
+#endif
 uniform sampler2D baseMap;
 
-layout (std140) uniform genericData {
+#ifdef FSO_D3D12
+layout(set = 2, binding = 0, std140)
+#else
+layout(std140)
+#endif
+uniform genericData {
 	int noTexturing;
 	int srgb;
 };

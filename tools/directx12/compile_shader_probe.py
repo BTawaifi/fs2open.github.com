@@ -36,6 +36,11 @@ def stock_stages(root):
                      "FXAA_QUALITY_EDGE_THRESHOLD_MIN (1.0/24.0)", "FXAA_QUALITY_SUBPIX 0.33")
         elif kind.startswith("POST_PROCESS_SMAA_"):
             flags = ("SMAA_GLSL_4", "SMAA_PRESET_MEDIUM")
+        elif kind in ("DEFERRED_CLEAR", "PASSTHROUGH_RENDER", "ENVMAP_SPHERE_WARP"):
+            flags = ("FSO_D3D12",)
+        elif kind == "COPY_WORLD":
+            flags = ("FSO_D3D12", "FSO_D3D12_COPY_WORLD")
+            yield "stock-copy_world-array", vertex, pixel, flags + ("COPY_ARRAY",)
         elif kind == "MSAA_RESOLVE":
             flags = ("SAMPLES_4",)
         yield "stock-" + kind.lower(), vertex, pixel, flags
