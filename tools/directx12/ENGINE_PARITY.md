@@ -81,3 +81,10 @@ the stock Vulkan path. The Windows fixture checks an alpha-blended overlay
 before gamma and repeats composition after discarding a recording. These are
 prerequisites; the shared game HUD, menus, HDR output, and resolution/fullscreen
 flows still need to be routed and exercised.
+
+The engine-linked viewport fixture also creates BGRA and R8 mask bitmaps
+through the real bitmap manager, then draws them through the shared primitive
+callback. Its pixel assertions cover BGRA channel order, a tinted mask
+blended over an opaque stock primitive, and retrying the initial bitmap
+upload after discarding the command list. The linked fixture is part of the
+opt-in full Windows verification, not the routine standalone WARP smoke.

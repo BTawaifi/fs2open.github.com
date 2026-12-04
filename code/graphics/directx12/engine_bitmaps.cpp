@@ -171,6 +171,11 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 
 void EngineBitmaps::install(screen& target)
 {
+	// The shared bitmap manager invokes these at slot allocation and when
+	// creating CPU-backed bitmaps. Native images here are created only on
+	// first resolve; no per-slot graphics data is required.
+	target.gf_bm_init = [](bitmap_slot*) {};
+	target.gf_bm_create = [](bitmap_slot*) {};
 	target.gf_bm_data = [this](int handle, bitmap* data) { return data && stage(handle, *data); };
 	target.gf_bm_free_data = [this](bitmap_slot* slot, bool) {
 		if (slot) {
