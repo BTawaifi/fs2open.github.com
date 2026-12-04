@@ -2252,10 +2252,11 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		params = *inherit_from;
 	params.direction = direction;
 
-	// Leave headroom for animation offsets and the engine's signed timestamp clock.
-	// Keep the legacy float multiply/truncation for ordinary, in-range table values.
-	constexpr int max_warp_time_ms = std::numeric_limits<int>::max() / 4;
+	// Native warp reserves headroom for its additional timing stages. Preserve
+	// conventional warp's representable range and float multiply/truncation.
 	const auto parse_time_ms = [&](int& value) {
+		const auto max_warp_time_ms = params.warp_type == WT_ALCUBIERRE
+			? std::numeric_limits<int>::max() / 4 : std::numeric_limits<int>::max();
 		float seconds = 0.0f;
 		stuff_float(&seconds);
 		if (std::isfinite(seconds) && seconds > 0.0f) {
@@ -2351,9 +2352,10 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 	{
 		float rad = 0.0f;
 		stuff_float(&rad);
-		// Beyond the engine's normal scene scales: reject giant radii before they reach optical or collision math.
-		constexpr float max_warp_radius = 1.0e7f;
-		if (std::isfinite(rad) && rad > 0.0f && rad <= max_warp_radius)
+		// Limit native optical/collision math without changing conventional portals.
+		constexpr float max_native_warp_radius = 1.0e7f;
+		if (std::isfinite(rad) && rad > 0.0f &&
+			(params.warp_type != WT_ALCUBIERRE || rad <= max_native_warp_radius))
 			params.radius = rad;
 		else
 			error_display(0, "%s is not a positive radius within the supported range on %s '%s'; value ignored",
@@ -19979,7 +19981,7 @@ float ship_get_warpout_speed(object *objp, ship_info *sip, float half_length, fl
 		}
 	}
 
-	WarpParams *params = &Warp_params[Ships[objp->instance].warpout_params_index];
+	const auto* params = &shipfx_runtime_warp_params(Ships[objp->instance].warpout_params_index);
 
 	//WMC - Any speed is good for in place anims (aka BSG FTL effect)
 	//Asteroth - or for the sweeper (aka Homeworld FTL effect)

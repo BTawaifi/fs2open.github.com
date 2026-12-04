@@ -28,7 +28,14 @@ custom warp-in/out to native **Alcubierre** in FRED instead. In ship tables you
 can use `$Warpin native type: Alcubierre` and `$Warpout native type: Alcubierre`.
 
 The full [model notes](MODEL.md) and [live validation checklist][checks] are kept
-separate from this minimal branch. Multiplayer uses the conventional warp path.
+separate from this minimal branch. Multiplayer uses conventional warp with conventional timing and sounds, and
+does not enable metric bracing. Use matching patched executables and the same
+mod data on host and client for converted missions. Older builds may reject
+native table or mission keywords before they can reach a warp fallback.
+
+For FRED, keep the standard FSO format to preserve native per-ship overrides.
+Compatibility exports omit that new type field; the editor's internal Undo
+snapshots retain it.
 
 [checks]: https://github.com/BTawaifi/fs2open.github.com/blob/f08420d4b2706e9d9caca6fcd9a592efa0d6d273/tools/alcubierre/MERGE_CHECKLIST.md
 

@@ -434,7 +434,7 @@ static float shipfx_calculate_effect_radius( object *objp, WarpDirection warp_di
 	else
 	{
 		//WMC - see if a radius was specified
-		float warp_radius = Warp_params[warp_dir == WarpDirection::WARP_IN ? shipp->warpin_params_index : shipp->warpout_params_index].radius;
+		const float warp_radius = shipfx_runtime_warp_params(warp_dir == WarpDirection::WARP_IN ? shipp->warpin_params_index : shipp->warpout_params_index).radius;
 		if (warp_radius > 0.0f)
 			return warp_radius;
 
@@ -473,7 +473,7 @@ static float shipfx_calculate_effect_radius( object *objp, WarpDirection warp_di
 
 float shipfx_calculate_warp_time(object *objp, WarpDirection warp_dir, float half_length, float warping_dist)
 {
-	WarpParams *params = &Warp_params[warp_dir == WarpDirection::WARP_IN ? Ships[objp->instance].warpin_params_index : Ships[objp->instance].warpout_params_index];
+	const auto* params = &shipfx_runtime_warp_params(warp_dir == WarpDirection::WARP_IN ? Ships[objp->instance].warpin_params_index : Ships[objp->instance].warpout_params_index);
 
 	// warpin or warpout time defined
 	if (params->time > 0.0f) {
@@ -3054,16 +3054,12 @@ int Num_warp_types = sizeof(Warp_types) / sizeof(char*);
 
 int warptype_match(const char *p)
 {
-	// Existing effect IDs win for either historical alias. The explicit "native type" field
-	// selects the built-in warp even when a mod has registered a fireball with either name.
-	if (!stricmp(p, "Alcubierre") || !stricmp(p, "FSO::Alcubierre")) {
-		return fireball_info_lookup(p) < 0 ? WT_ALCUBIERRE : -1;
-	}
-	int i;
-	for (i = 0; i < Num_warp_types; i++)
-	{
-		if (!stricmp(Warp_types[i], p))
+	// The FRED list displays the native effect, but the legacy "type:" field
+	// must not reserve its label. Only "native type:" selects the new behavior.
+	for (int i = 0; i < Num_warp_types; ++i) {
+		if (i != WT_ALCUBIERRE && !stricmp(Warp_types[i], p)) {
 			return i;
+		}
 	}
 
 	return -1;
@@ -3111,10 +3107,29 @@ public:
 	void preserveCollisionResponse(const object* impacted);
 };
 
+const WarpParams& shipfx_runtime_warp_params(const WarpParams& authored, bool multiplayer)
+{
+	if (!multiplayer || authored.warp_type != WT_ALCUBIERRE) {
+		return authored;
+	}
+	static const WarpParams conventional_arrival;
+	static const WarpParams conventional_departure = [] {
+		WarpParams params;
+		params.direction = WarpDirection::WARP_OUT;
+		return params;
+	}();
+	return authored.direction == WarpDirection::WARP_IN ? conventional_arrival : conventional_departure;
+}
+
+const WarpParams& shipfx_runtime_warp_params(int params_index)
+{
+	return shipfx_runtime_warp_params(Warp_params[params_index], (Game_mode & GM_MULTIPLAYER) != 0);
+}
+
 static int shipfx_warp_effect_type(int params_index)
 {
-	const int type = Warp_params[params_index].warp_type;
-	if ((type & WT_DEFAULT_WITH_FIREBALL) || ((Game_mode & GM_MULTIPLAYER) && type == WT_ALCUBIERRE)) {
+	const int type = shipfx_runtime_warp_params(params_index).warp_type;
+	if (type & WT_DEFAULT_WITH_FIREBALL) {
 		return WT_DEFAULT;
 	}
 	return type;
@@ -3592,12 +3607,18 @@ struct AlcubierreTransit {
 	bool culled = false;
 	double plume_heat = -1.0;         // remaining nozzle heat, 0 to 1; negative until first read
 	double plume_clock = 0;
-	bool dropout_logged = false;      // the dropout of an arrival that has no Alcubierre warp-in to abort was logged
+	bool buffer_contact_pending = false; // clip the sweep before collisions; settle the outcome afterward
 };
 
 static SCP_vector<std::unique_ptr<AlcubierreTransit>> Alcubierre_transits;
 // An early dropout still has a real swept prefix for this collision pass.
-static SCP_vector<object_h> Alcubierre_released_this_frame;
+struct AlcubierreReleasedMember {
+	object_h handle;
+	int transit_id;
+	vec3d planned_pos;
+	bool impacted = false;
+};
+static SCP_vector<AlcubierreReleasedMember> Alcubierre_released_this_frame;
 static int Alcubierre_next_id = 1;
 
 // Static metric buffer state (MODEL.md section 13).
@@ -6357,44 +6378,24 @@ static void alcubierre_buffer_collect_dropouts(const AlcubierreBufferState& stat
 	}
 }
 
-// The attacker's transit ends through the abort path (the lab velocity becomes the drift) and the ship is handled by the
-// ordinary collision code from then on.
-static void alcubierre_buffer_drop_transits(const SCP_vector<AlcubierreDropout>& dropouts)
+// Make a predicted buffer interruption the end of the proposed hull sweep, but
+// do not play the cue or release the assembly until closer hull hits are known.
+static void alcubierre_buffer_clip_transits(const SCP_vector<AlcubierreDropout>& dropouts)
 {
 	for (const auto& dropout : dropouts) {
 		auto* transit = alcubierre_find(dropout.transit_id);
 		if (!transit || !transit->ship_active || transit->members.empty()) {
 			continue;
 		}
-		auto* attacker = transit->members.front().objp_or_null();
+		const auto* attacker = transit->members.front().objp_or_null();
 		if (!attacker || attacker->type != OBJ_SHIP || attacker->flags[Object::Object_Flags::Should_be_dead]) {
 			continue;
 		}
-		auto& attacker_ship = Ships[attacker->instance];
-		auto* effect = transit->arriving ? attacker_ship.warpin_effect.get() : attacker_ship.warpout_effect.get();
-		const bool abortable = effect && effect->isAlcubierre() &&
-			static_cast<WE_Alcubierre*>(effect)->transitId() == dropout.transit_id;
-		if (abortable) {
+		auto& ship = Ships[attacker->instance];
+		auto* effect = transit->arriving ? ship.warpin_effect.get() : ship.warpout_effect.get();
+		if (effect && effect->isAlcubierre() && static_cast<WE_Alcubierre*>(effect)->transitId() == dropout.transit_id) {
 			static_cast<WE_Alcubierre*>(effect)->setInterceptPose(*transit, dropout.time);
-		}
-		if (abortable || !transit->dropout_logged) {
-			// An arrival whose warp-in is not an Alcubierre transit has nothing to abort, so the dropout is seen on every frame
-			// that the hull centre stays inside: it is logged once.
-			transit->dropout_logged = true;
-			alcubierre_buffer_log("Alcubierre buffer: dropout %s at %.3f s, its hull centre is inside a braced defender\n", attacker_ship.ship_name,
-				alcubierre_now());
-		}
-		if (transit->arriving) {
-			if (abortable) {
-				attacker_ship.warpin_effect->warpAbort();
-				shipfx_actually_warpin(&attacker_ship, attacker);
-				// Early arrival is already complete here; it does not go through departure control recovery.
-				if (attacker == Player_obj && Player && !attacker->flags[Object::Object_Flags::Should_be_dead]) {
-					hud_subspace_notify_intercepted();
-				}
-			}
-		} else if (abortable) {
-			shipfx_interrupt_alcubierre_warpout(attacker, AlcubierreInterruption::MetricBuffer);
+			transit->buffer_contact_pending = true;
 		}
 	}
 }
@@ -7265,30 +7266,116 @@ static WE_Alcubierre* alcubierre_live_effect(const AlcubierreTransit& transit)
 	return static_cast<WE_Alcubierre*>(effect);
 }
 
-void shipfx_alcubierre_prepare_collisions()
+bool shipfx_alcubierre_prepare_collisions()
 {
+	bool has_sweep = !Alcubierre_released_this_frame.empty();
 	for (auto& transit : Alcubierre_transits) {
 		if (transit->ship_active) {
 			if (auto* effect = alcubierre_live_effect(*transit)) {
 				effect->snapshotCollisionPoses();
+				has_sweep = true;
 			}
 		}
 	}
+	return has_sweep;
 }
 
-void shipfx_alcubierre_record_solid_collision(const object* member)
+bool shipfx_alcubierre_solid_contact(const object* member)
+{
+	if (!member->flags[Object::Object_Flags::Alcubierre_transit]) {
+		return false;
+	}
+	for (const auto& transit : Alcubierre_transits) {
+		if (transit->solid_contact.sig >= 0 && std::any_of(transit->members.begin(), transit->members.end(),
+			[member](const auto& handle) { return handle.sig == member->signature; })) {
+			return true;
+		}
+	}
+	for (const auto& released : Alcubierre_released_this_frame) {
+		if (released.handle.sig == member->signature) {
+			return std::any_of(Alcubierre_released_this_frame.begin(), Alcubierre_released_this_frame.end(),
+				[&released](const auto& other) { return other.transit_id == released.transit_id && other.impacted; });
+		}
+	}
+	return false;
+}
+
+bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_time)
+{
+	if (!member->flags[Object::Object_Flags::Alcubierre_transit]) {
+		return false;
+	}
+	for (const auto& transit : Alcubierre_transits) {
+		if (transit->ship_active && transit->buffer_contact_pending &&
+			(hit_time >= 1.0f || transit->clock <= transit->previous_clock) &&
+			std::any_of(transit->members.begin(), transit->members.end(),
+				[member](const auto& handle) { return handle.sig == member->signature; })) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void shipfx_alcubierre_record_solid_collision(const object* member, float hit_time)
 {
 	if (!member->flags[Object::Object_Flags::Alcubierre_transit]) {
 		return;
 	}
 	for (auto& transit : Alcubierre_transits) {
-		if (!transit->ship_active || transit->solid_contact.sig >= 0) {
+		if (transit->solid_contact.sig >= 0) {
 			continue;
 		}
 		for (const auto& handle : transit->members) {
 			if (handle.sig == member->signature) {
 				transit->solid_contact = handle;
+				if (transit->ship_active) {
+					// The narrow phase found contact at this fraction of the sampled segment.
+					// Tide must not integrate the discarded suffix.
+					transit->clock = alc::swept_contact_clock(transit->field.trajectory, alcubierre_to_vec(transit->drift),
+						transit->previous_clock, transit->clock, hit_time);
+				}
 				return;
+			}
+		}
+	}
+	for (auto& released : Alcubierre_released_this_frame) {
+		if (released.handle.sig == member->signature) {
+			released.impacted = true;
+			return;
+		}
+	}
+}
+
+void shipfx_alcubierre_sync_solid_contacts()
+{
+	for (auto& transit : Alcubierre_transits) {
+		if (!transit->ship_active || transit->solid_contact.sig < 0) {
+			continue;
+		}
+		auto* impacted = transit->solid_contact.objp_or_null();
+		auto* effect = alcubierre_live_effect(*transit);
+		if (impacted && effect) {
+			effect->preserveCollisionResponse(impacted);
+		}
+	}
+	for (const auto& released : Alcubierre_released_this_frame) {
+		if (!released.impacted) {
+			continue;
+		}
+		if (const auto* impacted = released.handle.objp_or_null()) {
+			for (const auto& other : Alcubierre_released_this_frame) {
+				if (other.transit_id != released.transit_id || other.impacted) {
+					continue;
+				}
+				if (auto* member = other.handle.objp_or_null(); member &&
+					!member->flags[Object::Object_Flags::Should_be_dead]) {
+					member->pos += impacted->pos - released.planned_pos;
+					member->phys_info.vel = impacted->phys_info.vel;
+					member->phys_info.desired_vel = member->phys_info.vel;
+					member->phys_info.speed = vm_vec_mag(&member->phys_info.vel);
+					member->phys_info.fspeed = vm_vec_dot(&member->phys_info.vel, &member->orient.vec.fvec);
+					vm_vec_rotate(&member->phys_info.prev_ramp_vel, &member->phys_info.vel, &member->orient);
+				}
 			}
 		}
 	}
@@ -7298,7 +7385,7 @@ void shipfx_alcubierre_finish_collisions()
 {
 	SCP_vector<int> ready;
 	for (const auto& transit : Alcubierre_transits) {
-		if (transit->ship_active && (transit->finish_after_mechanics || transit->solid_contact.sig >= 0)) {
+		if (transit->ship_active && (transit->finish_after_mechanics || transit->solid_contact.sig >= 0 || transit->buffer_contact_pending)) {
 			ready.push_back(transit->id);
 		}
 	}
@@ -7314,13 +7401,23 @@ void shipfx_alcubierre_finish_collisions()
 		auto* objp = transit->members.front().objp_or_null();
 		const bool dying = Ships[objp->instance].flags[Ship::Ship_Flags::Dying];
 		if (!dying && transit->solid_contact.sig < 0) {
-			alcubierre_complete_ready_transit(id);
+			if (transit->buffer_contact_pending) {
+				auto* shipp = &Ships[objp->instance];
+				alcubierre_buffer_log("Alcubierre buffer: dropout %s at %.3f s, its hull centre is inside a braced defender\n",
+					shipp->ship_name, alcubierre_now());
+				if (transit->arriving) {
+					effect->warpAbort();
+					shipfx_actually_warpin(shipp, objp);
+					if (objp == Player_obj && Player && !objp->flags[Object::Object_Flags::Should_be_dead]) {
+						hud_subspace_notify_intercepted();
+					}
+				} else {
+					shipfx_interrupt_alcubierre_warpout(objp, AlcubierreInterruption::MetricBuffer);
+				}
+			} else {
+				alcubierre_complete_ready_transit(id);
+			}
 			continue;
-		}
-		if (const auto* impacted = transit->solid_contact.objp_or_null()) {
-			effect->preserveCollisionResponse(impacted);
-		} else {
-			transit->solid_contact = {};
 		}
 		if (transit->arriving) {
 			effect->warpAbort();
@@ -7332,8 +7429,8 @@ void shipfx_alcubierre_finish_collisions()
 			shipfx_interrupt_alcubierre_warpout(objp);
 		}
 	}
-	for (const auto& handle : Alcubierre_released_this_frame) {
-		if (auto* member = handle.objp_or_null(); member && !shipfx_alcubierre_owns_dock_member(member)) {
+	for (const auto& released : Alcubierre_released_this_frame) {
+		if (auto* member = released.handle.objp_or_null(); member && !shipfx_alcubierre_owns_dock_member(member)) {
 			member->flags.remove(Object::Object_Flags::Alcubierre_transit);
 		}
 	}
@@ -7370,8 +7467,6 @@ void shipfx_alcubierre_process(float frametime)
 	}
 	const std::uint64_t timing_start = timer_get_microseconds();
 	const std::uint64_t cycles_start = alcubierre_perf::cycles_now();
-	const unsigned long long steps_start = alc::g_particle_steps;
-
 	SCP_vector<int> finished;
 	bool has_live_transit = false;
 	for (auto& transit : Alcubierre_transits) {
@@ -7406,8 +7501,19 @@ void shipfx_alcubierre_process(float frametime)
 		alcubierre_perf::add_cpu(alcubierre_perf::CPU_BUFFER, static_cast<double>(timer_get_microseconds() - buffer_start),
 			buffer_cycles != 0 ? alcubierre_perf::cycles_now() - buffer_cycles : 0);
 	}
-	alcubierre_buffer_drop_transits(dropouts);
+	alcubierre_buffer_clip_transits(dropouts);
+	alcubierre_perf::add_cpu(alcubierre_perf::CPU_PROCESS, static_cast<double>(timer_get_microseconds() - timing_start),
+		cycles_start != 0 ? alcubierre_perf::cycles_now() - cycles_start : 0);
+}
 
+void shipfx_alcubierre_process_tide()
+{
+	if (Alcubierre_transits.empty()) {
+		return;
+	}
+	const std::uint64_t timing_start = timer_get_microseconds();
+	const std::uint64_t cycles_start = alcubierre_perf::cycles_now();
+	const unsigned long long steps_start = alc::g_particle_steps;
 	SCP_vector<AlcubierreTransit*> tiding;
 	for (auto& transit : Alcubierre_transits) {
 		if (transit->ship_active && transit->clock > transit->previous_clock) {
@@ -7415,8 +7521,12 @@ void shipfx_alcubierre_process(float frametime)
 		}
 	}
 
+	if (tiding.empty()) {
+		return;
+	}
+
 	SCP_vector<object_h> targets;
-	if (!tiding.empty()) {
+	{
 		for (auto* obj = GET_FIRST(&obj_used_list); obj != END_OF_LIST(&obj_used_list); obj = GET_NEXT(obj)) {
 			if (alcubierre_can_affect(obj) && !alcubierre_is_transit_member(obj)) {
 				targets.emplace_back(obj);
@@ -7609,7 +7719,7 @@ void WE_Alcubierre::releaseMembers()
 			auto flags = member->flags;
 			flags.set(Object::Object_Flags::Physics, saved.physics);
 			if (saved.has_sweep) {
-				Alcubierre_released_this_frame.push_back(saved.handle);
+				Alcubierre_released_this_frame.push_back({saved.handle, transit_id, member->pos});
 			} else {
 				flags.remove(Object::Object_Flags::Alcubierre_transit);
 			}
@@ -7641,20 +7751,29 @@ void WE_Alcubierre::applyPose(AlcubierreTransit& transit, double time, bool reco
 	auto& obj = Objects[m_objnum];
 	transit.previous_clock = transit.clock;
 	transit.clock = time;
-	const auto& trajectory = transit.field.trajectory;
 	const vec3d lab_center = alcubierre_lab_center(transit);
 	vm_vec_sub(&obj.pos, &lab_center, &center_offset);
 	obj.orient = transit.heading;
-	const vec3d velocity = alcubierre_to_vec3d(trajectory.heading * alc::speed(trajectory, time) + alcubierre_to_vec(transit.drift));
+	// The field prescribes the swept pose, not local hull momentum.
+	const vec3d velocity = transit.drift;
 	obj.phys_info.vel = velocity;
 	obj.phys_info.speed = vm_vec_mag(&velocity);
 	obj.phys_info.fspeed = vm_vec_dot(&velocity, &transit.heading.vec.fvec);
 	dock_move_docked_objects_to(&obj);
+	for (const auto& saved : members) {
+		if (auto* member = saved.handle.objp_or_null(); member && member != &obj) {
+			member->phys_info.vel = velocity;
+			member->phys_info.speed = obj.phys_info.speed;
+			member->phys_info.fspeed = vm_vec_dot(&velocity, &member->orient.vec.fvec);
+		}
+	}
 }
 
 void WE_Alcubierre::setInterceptPose(AlcubierreTransit& transit, double time)
 {
+	const double sweep_start = transit.previous_clock;
 	applyPose(transit, time);
+	transit.previous_clock = sweep_start;
 }
 
 int WE_Alcubierre::warpStart()
@@ -7972,7 +8091,7 @@ int WE_Default::warpStart()
 
 	auto portal_objp = (m_portal_objnum < 0) ? nullptr : &Objects[m_portal_objnum];
 	auto sip = &Ship_info[m_ship_info_index];
-	const auto params = &Warp_params[m_warp_params_index];
+	const auto params = &shipfx_runtime_warp_params(m_warp_params_index);
 
 	// determine the correct center of the model (which may not be the model's origin)
 	if (object_is_docked(objp))
@@ -8117,7 +8236,7 @@ int WE_Default::warpFrame(float frametime)
 {
 	auto objp = &Objects[m_objnum];
 	auto shipp = &Ships[m_shipnum];
-	const auto params = &Warp_params[m_warp_params_index];
+	const auto params = &shipfx_runtime_warp_params(m_warp_params_index);
 
 	if (m_direction == WarpDirection::WARP_IN)
 	{

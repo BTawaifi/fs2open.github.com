@@ -1217,7 +1217,7 @@ void read_player_controls(object *objp, float frametime)
 				if ( Player->control_mode == PCM_WARPOUT_STAGE1 )
 				{
 					float warpout_delay;
-					int warpout_engage_time = Warp_params[Ships[objp->instance].warpout_params_index].warpout_engage_time;
+					const int warpout_engage_time = shipfx_runtime_warp_params(Ships[objp->instance].warpout_params_index).warpout_engage_time;
 
 					if (warpout_engage_time >= 0)
 						warpout_delay = warpout_engage_time / 1000.0f;

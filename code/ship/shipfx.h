@@ -92,8 +92,12 @@ bool shipfx_alcubierre_warpout_active(const object* objp);
 bool shipfx_alcubierre_charging(const object* objp);
 void shipfx_alcubierre_reset();
 void shipfx_alcubierre_process(float frametime);
-void shipfx_alcubierre_prepare_collisions();
-void shipfx_alcubierre_record_solid_collision(const object* member);
+void shipfx_alcubierre_process_tide();
+bool shipfx_alcubierre_prepare_collisions();
+bool shipfx_alcubierre_solid_contact(const object* member);
+bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_time);
+void shipfx_alcubierre_sync_solid_contacts();
+void shipfx_alcubierre_record_solid_collision(const object* member, float hit_time);
 void shipfx_alcubierre_finish_collisions();
 
 // Static metric buffer (tools/alcubierre/MODEL.md section 13). All of these do nothing in multiplayer.
@@ -154,6 +158,10 @@ public:
 };
 
 extern SCP_vector<WarpParams> Warp_params;
+// Runtime view: native authoring parameters are retained in the tables and in
+// FRED, but multiplayer's conventional fallback uses conventional defaults.
+const WarpParams& shipfx_runtime_warp_params(const WarpParams& authored, bool multiplayer);
+const WarpParams& shipfx_runtime_warp_params(int params_index);
 
 extern int find_or_add_warp_params(const WarpParams &params);
 int parse_warp_params(const WarpParams* inherit_from, WarpDirection direction, const char* info_type_name,

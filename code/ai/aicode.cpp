@@ -14776,7 +14776,7 @@ void ai_warp_out(object *objp)
 	// Goober5000 - make sure the flag is clear (if it was previously set)
 	aip->ai_flags.remove(AI::AI_Flags::Trying_unsuccessfully_to_warp);
 
-	WarpParams* warp_params = &Warp_params[shipp->warpout_params_index];
+	const auto* warp_params = &shipfx_runtime_warp_params(shipp->warpout_params_index);
 
 	switch (aip->submode) {
 	case AIS_WARP_1:

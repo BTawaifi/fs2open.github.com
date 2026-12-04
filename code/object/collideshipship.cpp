@@ -31,6 +31,7 @@
 #include "playerman/player.h"
 #include "prop/prop.h"
 #include "render/3d.h"			// needed for View_position, which is used when playing 3d sound
+#include "ship/alcubierre_metric.h"
 #include "ship/ship.h"
 #include "ship/shipfx.h"
 #include "ship/shiphit.h"
@@ -73,12 +74,14 @@ static bool check_for_docking_collision(object *objp1, object *objp2)
 	}
 
 
-	if (aip1->mode == AIM_DOCK && aip1->goal_objnum >= 0 && aip1->goal_objnum < MAX_OBJECTS) {
+	if (!objp1->flags[Object::Object_Flags::Alcubierre_transit] &&
+		!objp2->flags[Object::Object_Flags::Alcubierre_transit] && aip1->mode == AIM_DOCK && aip1->goal_objnum >= 0 && aip1->goal_objnum < MAX_OBJECTS) {
 		if (dock_check_find_docked_object(&Objects[aip1->goal_objnum], objp2))
 			return true;
 	}
 
-	if (aip2->mode == AIM_DOCK && aip2->goal_objnum >= 0 && aip2->goal_objnum < MAX_OBJECTS) {
+	if (!objp1->flags[Object::Object_Flags::Alcubierre_transit] &&
+		!objp2->flags[Object::Object_Flags::Alcubierre_transit] && aip2->mode == AIM_DOCK && aip2->goal_objnum >= 0 && aip2->goal_objnum < MAX_OBJECTS) {
 		if (dock_check_find_docked_object(&Objects[aip2->goal_objnum], objp1))
 			return true;
 	}
@@ -141,6 +144,9 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 		return 0;
 	}
 
+	const bool warp_pair = heavy_obj->flags[Object::Object_Flags::Alcubierre_transit] ||
+		light_obj->flags[Object::Object_Flags::Alcubierre_transit];
+
 	// Don't do collision detection for docking ships, since they will always collide while trying to dock
 	if (check_for_docking_collision(heavy_obj, light_obj) ) {
 		return 0;
@@ -171,7 +177,7 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 
 	//	Apparently we're doing same team collisions.
 	//	But, if both are offscreen, ignore the collision
-	if (heavy_shipp->team == light_shipp->team) {
+	if (!warp_pair && heavy_shipp->team == light_shipp->team) {
 		if ( (!(heavy_obj->flags[Object::Object_Flags::Was_rendered]) && !(light_obj->flags[Object::Object_Flags::Was_rendered])) ) {
 			return 0;
 		}
@@ -561,6 +567,15 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 	float		coeff_restitution;	// parameter controls amount of bounce
 	float		v_rel_normal_m;		// relative collision velocity in the direction of the collision normal
 	vec3d	v_rel_parallel_m;		// normalized v_rel (Va-Vb) projected onto collision surface
+	// Field displacement is for geometric CCD only. Use the bodies' local
+	// velocities for impulses/damage; docking followers carry the same drift.
+	const vec3d sweep_direction = ship_ship_hit_info->light_rel_vel;
+	const bool warp_pair = heavy->flags[Object::Object_Flags::Alcubierre_transit] ||
+		lighter->flags[Object::Object_Flags::Alcubierre_transit];
+	if (warp_pair) {
+		ship_ship_hit_info->light_rel_vel = lighter->phys_info.vel - heavy->phys_info.vel;
+	}
+
 	vec3d	world_rotvel_heavy_m, world_rotvel_light_m, vel_from_rotvel_heavy_m, vel_from_rotvel_light_m, v_rel_m, vel_heavy_m, vel_light_m;
 
 	coeff_restitution = 0.1f;		// relative velocity wrt normal is zero after the collision ( range 0-1 )
@@ -815,13 +830,22 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 	// heavy's position unchanged by collision
 	// light's position is heavy's position plus relative position from heavy
 	if (should_collide && lighter->flags.none_of(Object::Object_Flags::Dont_change_position, Object::Object_Flags::Immobile)) {
-		vm_vec_add(&lighter->pos, &heavy->pos, &ship_ship_hit_info->light_collision_cm_pos);
+		auto anchor = heavy->pos;
+		if (lighter->flags[Object::Object_Flags::Alcubierre_transit] &&
+			!heavy->flags[Object::Object_Flags::Alcubierre_transit] &&
+			!ship_ship_hit_info->is_landing) {
+			const auto as_vec = [](const vec3d& v) { return alcubierre::Vec3{v.xyz.x, v.xyz.y, v.xyz.z}; };
+			const auto contact = alcubierre::moving_hull_contact_anchor(as_vec(heavy->last_pos), as_vec(heavy->pos),
+				as_vec(ship_ship_hit_info->collision_normal), ship_ship_hit_info->hit_time);
+			anchor = vm_vec_new(static_cast<float>(contact.x), static_cast<float>(contact.y), static_cast<float>(contact.z));
+		}
+		vm_vec_add(&lighter->pos, &anchor, &ship_ship_hit_info->light_collision_cm_pos);
 	}
 
 	// Try to move each body back to its position just before collision occured to prevent interpenetration
 	// Move away in direction of light and away in direction of normal
 	vec3d direction_light;	// direction light is moving relative to heavy
-	vm_vec_sub(&direction_light, &ship_ship_hit_info->light_rel_vel, &local_vel_from_submodel);
+	vm_vec_sub(&direction_light, warp_pair ? &sweep_direction : &ship_ship_hit_info->light_rel_vel, &local_vel_from_submodel);
 	vm_vec_normalize_safe(&direction_light);
 
 	float heavy_light_mass_ratio = heavy->phys_info.mass / (heavy->phys_info.mass + lighter->phys_info.mass);
@@ -857,8 +881,8 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 	}
 
 	if (should_collide) {
-		shipfx_alcubierre_record_solid_collision(heavy);
-		shipfx_alcubierre_record_solid_collision(lighter);
+		shipfx_alcubierre_record_solid_collision(heavy, ship_ship_hit_info->hit_time);
+		shipfx_alcubierre_record_solid_collision(lighter, ship_ship_hit_info->hit_time);
 	}
 
 	// restore mass in case of special cruiser / asteroid collision
@@ -966,6 +990,12 @@ static std::pair<bool, bool> maybe_collide_planet (object *obj1, object *obj2)
 
 	return {false, false};
 }
+
+bool ship_ship_is_planet_damage_pair(object* a, object* b)
+{
+	return maybe_collide_planet(a, b).first;
+}
+
 
 /**
  * Given a global point and an object, get the quadrant number the point belongs to.
@@ -1603,7 +1633,10 @@ int collide_ship_ship( obj_pair * pair ) {
 	const auto& [never_check_again, collision_data, process_fnc] = collide_ship_ship_check(pair);
 
 	if (collision_data.has_value()) {
-		process_fnc(pair, collision_data);
+		const auto* hit = std::any_cast<collision_info_struct>(&collision_data);
+		if (!hit || obj_should_apply_solid_hit(*pair, hit->hit_time)) {
+			process_fnc(pair, collision_data);
+		}
 	}
 
 	return never_check_again ? 1 : 0;
@@ -1675,6 +1708,9 @@ int collide_prop_ship(obj_pair* pair)
 
 		if (hit)
 		{
+			if (!obj_should_apply_solid_hit(*pair, prop_ship_hit_info.hit_time)) {
+				return 0;
+			}
 			bool a_override = false, b_override = false;
 
 			// get submodel handle if scripting needs it

@@ -268,7 +268,9 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 
 	ship_objp = &Objects[ship_p->objnum];
 
-	const bool use_precommit_hook = Enable_alcubierre_interfaces && origin == SubsystemDestructionOrigin::Local;
+	const bool use_precommit_hook = Enable_alcubierre_interfaces &&
+		origin == SubsystemDestructionOrigin::Local &&
+		(!(Game_mode & GM_MULTIPLAYER) || (Net_player && MULTIPLAYER_MASTER));
 	const auto notify_destruction = [&](const auto& hook) {
 		if (!hook->isActive()) {
 			return true;

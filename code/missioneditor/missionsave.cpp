@@ -101,7 +101,11 @@ int Fred_mission_save::autosave_mission_file(char* pathname)
 
 	strcpy(backup_name + len, ".001");
 
+	// Undo/history is an internal snapshot, not an older-build export.
+	const auto export_format = save_config.save_format;
+	save_config.save_format = MissionFormat::STANDARD;
 	save_mission_internal(backup_name);
+	save_config.save_format = export_format;
 
 	return err;
 }
@@ -2451,8 +2455,11 @@ int Fred_mission_save::save_mission_file(const char* pathname)
 			}
 			const auto& sip = Ship_info[shipp.ship_info_index];
 			const auto has_native_override = [](int ship_params, int class_params) {
-				return Warp_params[ship_params].warp_type == WT_ALCUBIERRE &&
-					   Warp_params[class_params].warp_type != WT_ALCUBIERRE;
+				return ship_params >= 0 && class_params >= 0 &&
+						static_cast<size_t>(ship_params) < Warp_params.size() &&
+						static_cast<size_t>(class_params) < Warp_params.size() &&
+						Warp_params[ship_params].warp_type == WT_ALCUBIERRE &&
+						Warp_params[class_params].warp_type != WT_ALCUBIERRE;
 			};
 			if (has_native_override(shipp.warpin_params_index, sip.warpin_params_index) ||
 				has_native_override(shipp.warpout_params_index, sip.warpout_params_index)) {

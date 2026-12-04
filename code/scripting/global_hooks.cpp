@@ -350,7 +350,7 @@ const std::shared_ptr<Hook<SubsystemDeathConditions>> OnSubsystemDestroyed = Hoo
 
 const std::shared_ptr<Hook<SubsystemDeathConditions>> OnSubsystemDestroying = Hook<SubsystemDeathConditions>::Factory("On Subsystem Destroying",
 	"Called before local subsystem destruction commits, when Alcubierre interfaces are enabled. "
-	"Restoring positive hitpoints in this hook prevents destruction. This hook does not run for a replicated host death.",
+	"Restoring positive hitpoints prevents destruction. In multiplayer only the host can run this hook.",
 	{
 		{"Ship", "ship", "The ship that holds the subsystem."},
 		{"Subsystem", "subsystem", "The subsystem about to be destroyed."},

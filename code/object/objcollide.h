@@ -77,7 +77,11 @@ void set_hit_struct_info(collision_info_struct *hit, mc_info *mc, bool submodel_
 void obj_add_collider(int obj_index);
 void obj_remove_collider(int obj_index);
 void obj_reset_colliders();
-void obj_sort_and_collide(SCP_vector<int>* Collision_list = nullptr);
+void obj_sort_and_collide(SCP_vector<int>* Collision_list = nullptr, bool sweep_warp = false);
+
+// Solid model hits found during the warp-only detection pass are committed in TOI order.
+bool obj_should_apply_solid_hit(const obj_pair& pair, float hit_time);
+bool ship_ship_is_planet_damage_pair(object* a, object* b);
 
 // Retime all collision pairs, so that all object collisions will be rechecked immediately
 void obj_collide_obj_cache_stale(object* objp);

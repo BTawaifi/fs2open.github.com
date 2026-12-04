@@ -86,8 +86,8 @@ TEST_F(ShipInfoCloneTest, native_warp_keeps_legacy_fireball_ids_selectable)
 		return type;
 	};
 
-	EXPECT_EQ(parse_type("$Warpout type: FSO::Alcubierre", WarpDirection::WARP_OUT), WT_ALCUBIERRE);
-	EXPECT_EQ(parse_type("$Warpin type: Alcubierre", WarpDirection::WARP_IN), WT_ALCUBIERRE);
+	EXPECT_EQ(parse_type("$Warpout type: FSO::Alcubierre", WarpDirection::WARP_OUT), WT_DEFAULT);
+	EXPECT_EQ(parse_type("$Warpin type: Alcubierre", WarpDirection::WARP_IN), WT_DEFAULT);
 	Fireball_info.resize(2);
 	strcpy_s(Fireball_info[0].unique_id, "FSO::Alcubierre");
 	strcpy_s(Fireball_info[1].unique_id, "Alcubierre");
@@ -98,4 +98,37 @@ TEST_F(ShipInfoCloneTest, native_warp_keeps_legacy_fireball_ids_selectable)
 
 	Warp_params.resize(old_warp_count);
 	saved_fireballs.swap(Fireball_info);
+}
+
+TEST_F(ShipInfoCloneTest, conventional_warp_keeps_large_representable_table_values)
+{
+	const auto old_warp_count = Warp_params.size();
+	SCP_string text = "$Warpout type: Default\n$Warpout time: 540000\n$Warpout radius: 20000000\n#End\n";
+	reset_parse(text.data());
+	const auto params = Warp_params[parse_warp_params(nullptr, WarpDirection::WARP_OUT, "test ship", "Warp Test")];
+	reset_parse(nullptr);
+	Warp_params.resize(old_warp_count);
+	EXPECT_EQ(params.time, 540000000);
+	EXPECT_FLOAT_EQ(params.radius, 20000000.0f);
+}
+
+TEST_F(ShipInfoCloneTest, multiplayer_alcubierre_uses_conventional_runtime_defaults)
+{
+	WarpParams authored;
+	authored.warp_type = WT_ALCUBIERRE;
+	authored.direction = WarpDirection::WARP_OUT;
+	authored.speed = 0.000001f;
+	authored.warpout_engage_time = 500000000;
+	authored.radius = 5000.0f;
+	EXPECT_EQ(&shipfx_runtime_warp_params(authored, false), &authored);
+
+	const auto& fallback = shipfx_runtime_warp_params(authored, true);
+	EXPECT_EQ(fallback.warp_type, WT_DEFAULT);
+	EXPECT_EQ(fallback.direction, WarpDirection::WARP_OUT);
+	EXPECT_FLOAT_EQ(fallback.speed, 0.0f);
+	EXPECT_FLOAT_EQ(fallback.radius, 0.0f);
+	EXPECT_EQ(fallback.warpout_engage_time, -1);
+
+	authored.warp_type = WT_DEFAULT;
+	EXPECT_EQ(&shipfx_runtime_warp_params(authored, true), &authored);
 }
