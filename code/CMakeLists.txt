@@ -14,6 +14,8 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/device.h
 		graphics/directx12/frame_upload.cpp
 		graphics/directx12/frame_upload.h
+		graphics/directx12/frame_descriptors.cpp
+		graphics/directx12/frame_descriptors.h
 		graphics/directx12/viewport.cpp
 		graphics/directx12/viewport.h
 		graphics/directx12/solid_draw.cpp
@@ -22,7 +24,7 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/texture_upload.h
 	)
 	target_link_libraries(code PRIVATE d3d12 dxgi d3dcompiler user32)
-	set_source_files_properties(graphics/directx12/device.cpp graphics/directx12/viewport.cpp graphics/directx12/frame_upload.cpp graphics/directx12/solid_draw.cpp graphics/directx12/texture_upload.cpp
+	set_source_files_properties(graphics/directx12/device.cpp graphics/directx12/viewport.cpp graphics/directx12/frame_upload.cpp graphics/directx12/solid_draw.cpp graphics/directx12/texture_upload.cpp graphics/directx12/frame_descriptors.cpp
 		PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
 endif()
 

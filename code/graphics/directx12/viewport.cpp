@@ -22,7 +22,8 @@ HWND nativeWindow(SDL_Window* window)
 } // namespace
 
 ViewportRenderer::ViewportRenderer(SDL_Window* window, bool warp, bool debug)
-	: _window(window), _hwnd(nativeWindow(window)), _device(Device::create(warp, debug)), _uploads(_device.gpu.Get())
+	: _window(window), _hwnd(nativeWindow(window)), _device(Device::create(warp, debug)), _uploads(_device.gpu.Get()),
+	  _descriptors(_device.gpu.Get())
 {
 }
 
@@ -52,6 +53,7 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 		return false;
 	}
 	_uploads.begin(recording.slot);
+	_descriptors.begin(recording.slot);
 	_active = recording;
 	return true;
 }
@@ -65,6 +67,7 @@ bool ViewportRenderer::present(bool vsync)
 	// are negotiated. Interval zero alone is legal on a flip-model swap chain.
 	_active.reset();
 	_uploads.seal();
+	_descriptors.seal();
 	return _swapChain->submitFrame(vsync ? 1 : 0);
 }
 
@@ -72,6 +75,7 @@ void ViewportRenderer::discardFrame()
 {
 	_active.reset();
 	_uploads.seal();
+	_descriptors.seal();
 	if (_swapChain) {
 		_swapChain->discardFrame();
 	}
@@ -86,6 +90,18 @@ void ViewportRenderer::drawSolid(const SolidDraw::Vertex* vertices, UINT count, 
 		_solid = std::make_unique<SolidDraw>(_device.gpu.Get());
 	}
 	_solid->triangles(*_active, _uploads, vertices, count, clip);
+}
+
+void ViewportRenderer::drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count,
+	SolidDraw::Clip clip)
+{
+	if (!_active) {
+		throw std::logic_error("Cannot draw a bitmap outside an acquired D3D12 frame");
+	}
+	if (!_bitmap) {
+		_bitmap = std::make_unique<BitmapDraw>(_device.gpu.Get());
+	}
+	_bitmap->triangles(*_active, _uploads, _descriptors, texture, layer, vertices, count, clip);
 }
 
 } // namespace graphics::directx12

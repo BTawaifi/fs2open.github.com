@@ -27,8 +27,9 @@ The Windows build can compile the in-progress backend into the engine with
 until the draw dispatch is implemented. The SDL adapter resolves the existing
 native window handle, manages drawable resize and acquires/presents an
 explicit command list. Native implementations also exist for frame-fenced
-vertex/constant upload pages, basic solid triangles with clipping, and
-staged bitmap uploads with mip and array subresources. Draw and staged-upload
+vertex/constant upload pages, solid and textured triangles with clipping, and
+staged bitmap uploads with mip and array subresources. Shader-visible
+descriptors are fenced per frame, as are temporary vertices/constants. Draw and staged-upload
 checks are wired into the standalone Windows probe. The standard main menu
 and stock renderer have not been wired to those paths yet.
 

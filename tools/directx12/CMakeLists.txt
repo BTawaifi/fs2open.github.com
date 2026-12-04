@@ -11,6 +11,7 @@ add_executable(fso_dx12_probe
 	texture_probe.cpp
 	../../code/graphics/directx12/device.cpp
 	../../code/graphics/directx12/frame_upload.cpp
+	../../code/graphics/directx12/frame_descriptors.cpp
 	../../code/graphics/directx12/solid_draw.cpp
 	../../code/graphics/directx12/texture_upload.cpp
 )

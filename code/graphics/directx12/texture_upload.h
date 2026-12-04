@@ -29,6 +29,7 @@ public:
 
 	ID3D12Resource* resource() const noexcept { return _texture.Get(); }
 	bool hasRecordedUpload() const noexcept { return _recordedUpload; }
+	UINT layerCount() const noexcept { return _desc.DepthOrArraySize; }
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;

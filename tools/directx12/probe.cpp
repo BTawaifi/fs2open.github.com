@@ -108,6 +108,9 @@ int main(int argc, char* argv[])
 		{
 			dx::FrameUpload uploads(device.gpu.Get());
 			dx::SolidDraw solid(device.gpu.Get());
+			dx::FrameDescriptors descriptors(device.gpu.Get());
+			dx::BitmapDraw bitmap(device.gpu.Get());
+			dx::TextureUpload image(device.gpu.Get(), 2, 2, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
 			dx::SwapChain chain(device, window.handle, 480, 320);
 			const std::array<float, 4> green{0, 1, 0, 1};
 			const std::array<float, 4> red{1, 0, 0, 1};
@@ -127,6 +130,30 @@ int main(int argc, char* argv[])
 			std::array<std::uint8_t, 4> drawn{};
 			if (!chain.submitFrame(1, &drawn) || drawn != blue) {
 				throw std::runtime_error("D3D12 solid triangle did not reach the acquired back buffer");
+			}
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("No acquired D3D12 frame for the textured draw test");
+			}
+			uploads.begin(frame.slot);
+			descriptors.begin(frame.slot);
+			const std::array<std::uint8_t, 4> white{255, 255, 255, 255};
+			const std::array<std::uint8_t, 4> greenPx{0, 255, 0, 255};
+			const std::array firstLayer{blue, blue, blue, blue};
+			const std::array secondLayer{greenPx, greenPx, greenPx, greenPx};
+			const std::array<dx::TextureUpload::Source, 2> layers{{
+				{firstLayer.data(), 8, 16}, {secondLayer.data(), 8, 16},
+			}};
+			image.recordUpload(frame.commands, uploads, layers.data(), static_cast<UINT>(layers.size()));
+			const std::array<dx::BitmapDraw::Vertex, 3> textured{{
+				{0.0f, 0.0f, 0.0f, 0.0f, white}, {48.0f, 0.0f, 1.0f, 0.0f, white}, {0.0f, 48.0f, 0.0f, 1.0f, white},
+			}};
+			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
+			bitmap.triangles(frame, uploads, descriptors, image, 1, textured.data(),
+				static_cast<UINT>(textured.size()), {0, 0, 48, 48});
+			uploads.seal();
+			descriptors.seal();
+			if (!chain.submitFrame(1, &drawn) || drawn != greenPx) {
+				throw std::runtime_error("D3D12 textured triangle did not sample the expected array layer");
 			}
 			if (!chain.beginFrame(frame)) {
 				throw std::runtime_error("No acquired D3D12 frame for the discard test");

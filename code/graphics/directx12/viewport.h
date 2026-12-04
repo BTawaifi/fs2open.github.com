@@ -2,6 +2,7 @@
 
 #include "device.h"
 #include "frame_upload.h"
+#include "frame_descriptors.h"
 #include "solid_draw.h"
 
 #include <memory>
@@ -23,8 +24,10 @@ public:
 	bool present(bool vsync);
 	void discardFrame();
 	void drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
+	void drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
 	const Device& device() const noexcept { return _device; }
 	FrameUpload& transientUpload() noexcept { return _uploads; }
+	FrameDescriptors& transientDescriptors() noexcept { return _descriptors; }
 
 private:
 	SDL_Window* _window;
@@ -32,7 +35,9 @@ private:
 	Device _device;
 	// Swap chain drains before upload pages are destroyed (reverse member order).
 	FrameUpload _uploads;
+	FrameDescriptors _descriptors;
 	std::unique_ptr<SolidDraw> _solid;
+	std::unique_ptr<BitmapDraw> _bitmap;
 	std::unique_ptr<SwapChain> _swapChain;
 	std::optional<SwapChain::Recording> _active;
 };

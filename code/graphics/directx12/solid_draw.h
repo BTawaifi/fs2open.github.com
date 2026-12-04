@@ -1,6 +1,8 @@
 #pragma once
 
 #include "frame_upload.h"
+#include "frame_descriptors.h"
+#include "texture_upload.h"
 
 #include <array>
 
@@ -21,6 +23,23 @@ public:
 	explicit SolidDraw(ID3D12Device* device);
 	void triangles(const SwapChain::Recording& frame, FrameUpload& upload, const Vertex* vertices,
 		UINT count, Clip clip) const;
+
+private:
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> _signature;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> _pipeline;
+};
+
+// Native textured path for bitmap and glyph vertices. The texture and actual
+// descriptor slot must remain alive through the acquired frame's retirement.
+class BitmapDraw {
+public:
+	struct Vertex {
+		float x, y, u, v;
+		std::array<std::uint8_t, 4> rgba;
+	};
+	explicit BitmapDraw(ID3D12Device* device);
+	void triangles(const SwapChain::Recording& frame, FrameUpload& upload, FrameDescriptors& descriptors,
+		const TextureUpload& texture, UINT layer, const Vertex* vertices, UINT count, SolidDraw::Clip clip) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> _signature;
