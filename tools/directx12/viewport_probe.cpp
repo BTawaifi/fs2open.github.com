@@ -1,4 +1,7 @@
+#include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
+#include "graphics/material.h"
+#include "graphics/matrix.h"
 #include "graphics/directx12/viewport.h"
 
 #include <SDL3/SDL.h>
@@ -57,7 +60,52 @@ void drawOverlay(dx::ViewportRenderer& viewport, const Pixel& color)
 	viewport.drawSolid(vertices, 3, {0, 0, 32, 32});
 }
 
-void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone)
+std::optional<dx::EnginePrimitives::DrawFrame> activeMenuPrimitiveTarget(dx::ViewportRenderer& viewport)
+{
+	const auto target = viewport.activeComposition();
+	if (!target) {
+		return std::nullopt;
+	}
+	const auto* frame = viewport.activeFrame();
+	// Use the composition descriptor, not the swap-chain RTV. The underlying
+	// recording reference lives in ViewportRenderer through the callback.
+	return dx::EnginePrimitives::DrawFrame{
+		*frame, viewport.transientUpload(), viewport.transientDescriptors(),
+		{target->rtv, {}, dx::CompositionTarget::Format, DXGI_FORMAT_UNKNOWN,
+			{0, 0, static_cast<float>(target->width), static_cast<float>(target->height), 0, 1},
+			{0, 0, static_cast<LONG>(target->width), static_cast<LONG>(target->height)},
+			false, true},
+		0.0f,
+	};
+}
+
+void drawStockOverlay(screen& dispatch, const Pixel& color, bool blend)
+{
+	// Exercise the same POSITION2/COLOR4 layout used by game primitives.
+	struct Vertex {
+		float x, y;
+		Pixel color;
+	};
+	const Vertex triangle[] = {{-1, 1, color}, {0, 1, color}, {-1, 0, color}};
+	vertex_layout layout;
+	layout.add_vertex_component(vertex_format_data::POSITION2, sizeof(Vertex), offsetof(Vertex, x));
+	layout.add_vertex_component(vertex_format_data::COLOR4, sizeof(Vertex), offsetof(Vertex, color));
+	material state;
+	state.set_cull_mode(false);
+	state.set_depth_mode(ZBUFFER_TYPE_NONE);
+	state.set_blend_mode(blend ? ALPHA_BLEND_ALPHA_BLEND_ALPHA : ALPHA_BLEND_NONE);
+	const auto buffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+	try {
+		dispatch.gf_update_buffer_data(buffer, sizeof(triangle), triangle);
+		dispatch.gf_render_primitives(&state, PRIM_TYPE_TRIS, &layout, 0, 3, buffer, 0);
+	} catch (...) {
+		dispatch.gf_delete_buffer(buffer);
+		throw;
+	}
+	dispatch.gf_delete_buffer(buffer);
+}
+
+void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone, screen& dispatch)
 {
 	viewport.beginScene(true);
 	const auto geometry = viewport.activeSceneGeometry();
@@ -68,7 +116,7 @@ void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone)
 	viewport.beginComposition();
 	const ToneMapping settings{2.0f, 0};
 	viewport.compositeScene(tone, &settings);
-	drawOverlay(viewport, {0, 255, 0, 128});
+	drawStockOverlay(dispatch, {0, 255, 0, 128}, true);
 	viewport.endComposition(2.0f);
 }
 
@@ -82,19 +130,27 @@ void run()
 	}
 	SDL_PumpEvents();
 	const auto shader = dx::embeddedStockShader(dx::StockShader::ToneMap);
-	require(static_cast<bool>(shader), "Engine library did not embed the stock tone map");
+	const auto primitiveShader = dx::embeddedStockShader(dx::StockShader::DefaultMaterial);
+	require(shader && primitiveShader, "Engine library did not embed the stock tone map and material shaders");
 	// Keep the pass alive until viewport destruction even when submission throws.
 	std::unique_ptr<dx::FullscreenPass> tone;
+	std::unique_ptr<dx::EnginePrimitives> primitives;
 	dx::ViewportRenderer viewport(window.get(), true);
 	tone = std::make_unique<dx::FullscreenPass>(viewport.device().gpu.Get(), dx::CompositionTarget::Format,
 		sizeof(ToneMapping), shader.vertex, shader.pixel);
+	primitives = std::make_unique<dx::EnginePrimitives>(viewport.device().gpu.Get(),
+		primitiveShader.vertex, primitiveShader.pixel, [&viewport] { return activeMenuPrimitiveTarget(viewport); });
+	screen dispatch{};
+	primitives->install(dispatch);
+	vm_matrix4_set_identity(&gr_model_view_matrix);
+	vm_matrix4_set_identity(&gr_projection_matrix);
 
 	dx::SwapChain::Recording frame{};
 	require(viewport.beginFrame(frame), "Could not acquire initial SDL frame");
 	const auto initialWidth = frame.width;
 	const auto initialHeight = frame.height;
 	viewport.beginComposition();
-	drawOverlay(viewport, {255, 0, 0, 255});
+	drawStockOverlay(dispatch, {255, 0, 0, 255}, false);
 	viewport.endComposition(1.0f);
 	present(viewport, {255, 0, 0, 255});
 
@@ -107,7 +163,7 @@ void run()
 	viewport.discardFrame();
 
 	require(viewport.beginFrame(frame), "Could not acquire scene frame after discard");
-	drawScene(viewport, *tone);
+	drawScene(viewport, *tone, dispatch);
 	present(viewport, {154, 181, 0, 255});
 
 	require(SDL_SetWindowSize(window.get(), 480, 300) && SDL_SyncWindow(window.get()),
@@ -120,7 +176,7 @@ void run()
 	require(SDL_GetWindowSizeInPixels(window.get(), &width, &height) &&
 		frame.width == static_cast<UINT>(width) && frame.height == static_cast<UINT>(height),
 		"DXGI buffers do not match the SDL drawable");
-	drawScene(viewport, *tone);
+	drawScene(viewport, *tone, dispatch);
 	present(viewport, {154, 181, 0, 255});
 }
 
@@ -130,7 +186,7 @@ int main()
 {
 	try {
 		run();
-		std::puts("PASS: SDL HWND, native WARP viewport, stock scene and SDR gamma, discard, resize");
+		std::puts("PASS: SDL HWND, native WARP viewport, stock primitive dispatch and SDR gamma, discard, resize");
 		return 0;
 	} catch (const std::exception& error) {
 		std::fprintf(stderr, "D3D12 SDL viewport fixture: %s\n", error.what());
