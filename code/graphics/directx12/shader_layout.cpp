@@ -86,8 +86,8 @@ ShaderLayout::ShaderLayout(ID3D12Device* device, const Register* ranges, std::si
 
 ShaderLayout::Tables ShaderLayout::reserve(FrameDescriptors& frame) const
 {
-	return {_srvCount ? frame.allocate(_srvCount) : FrameDescriptors::Slot{},
-		_samplerCount ? frame.allocateSamplers(_samplerCount) : FrameDescriptors::Slot{}};
+	const auto reservation = frame.reserve(_srvCount, _samplerCount);
+	return {reservation.resources, reservation.samplers};
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE ShaderLayout::cpuSlot(const Tables& tables, D3D12_DESCRIPTOR_RANGE_TYPE type,
@@ -97,10 +97,11 @@ D3D12_CPU_DESCRIPTOR_HANDLE ShaderLayout::cpuSlot(const Tables& tables, D3D12_DE
 		if (range.shader.type == type && range.shader.space == space && reg >= range.shader.first &&
 			reg - range.shader.first < range.shader.count) {
 			const bool sampler = isSampler(type);
-			auto result = sampler ? tables.samplers.cpu : tables.resources.cpu;
-			if (!result.ptr) {
+			const auto& slot = sampler ? tables.samplers : tables.resources;
+			if (!slot.owner || !slot.owner->owns(slot)) {
 				throw std::logic_error("D3D12 descriptor table not reserved for this layout");
 			}
+			auto result = slot.cpu;
 			result.ptr += SIZE_T(range.offset + reg - range.shader.first) * (sampler ? _samplerStride : _resourceStride);
 			return result;
 		}
@@ -110,16 +111,17 @@ D3D12_CPU_DESCRIPTOR_HANDLE ShaderLayout::cpuSlot(const Tables& tables, D3D12_DE
 
 void ShaderLayout::apply(ID3D12GraphicsCommandList* list, FrameDescriptors& frame, const Tables& tables) const
 {
-	if (!list || (_srvCount && !tables.resources.gpu.ptr) || (_samplerCount && !tables.samplers.gpu.ptr)) {
+	if (!list || (_srvCount && !frame.owns(tables.resources)) || (_samplerCount && !frame.owns(tables.samplers)) ||
+		(_srvCount && _samplerCount && tables.resources.pageIndex != tables.samplers.pageIndex)) {
 		throw std::invalid_argument("Unreserved D3D12 shader layout");
 	}
 	std::array<ID3D12DescriptorHeap*, 2> heaps{};
 	UINT count = 0;
 	if (_srvCount) {
-		heaps[count++] = frame.heap();
+		heaps[count++] = tables.resources.heap;
 	}
 	if (_samplerCount) {
-		heaps[count++] = frame.samplerHeap();
+		heaps[count++] = tables.samplers.heap;
 	}
 	if (count) {
 		list->SetDescriptorHeaps(count, heaps.data());

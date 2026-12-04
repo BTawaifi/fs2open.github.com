@@ -1,6 +1,7 @@
 #include "graphics/directx12/device.h"
 #include "graphics/directx12/solid_draw.h"
 #include "graphics/directx12/scene_targets.h"
+#include "graphics/directx12/shader_layout.h"
 #include <d3d12sdklayers.h>
 
 #include <filesystem>
@@ -162,6 +163,37 @@ int main(int argc, char* argv[])
 			const std::array<dx::BitmapDraw::Vertex, 3> textured{{
 				{0.0f, 0.0f, 0.0f, 0.0f, white}, {48.0f, 0.0f, 1.0f, 0.0f, white}, {0.0f, 48.0f, 0.0f, 1.0f, white},
 			}};
+			const dx::ShaderLayout::Register pageRegisters[] = {
+				{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32, 2},
+				{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 2},
+			};
+			const dx::ShaderLayout pageLayout(device.gpu.Get(), pageRegisters, std::size(pageRegisters));
+			const auto previous = pageLayout.reserve(descriptors);
+			// Fill the first sampler page while leaving room for SRVs. A draw
+			// needing two samplers must move BOTH heaps to the next page.
+			const auto fill = descriptors.reserve(0, dx::FrameDescriptors::SamplerCapacity - 2);
+			const auto next = pageLayout.reserve(descriptors);
+			if (fill.samplers.heap != previous.samplers.heap || next.samplers.heap == previous.samplers.heap ||
+				next.resources.heap == previous.resources.heap ||
+				next.resources.pageIndex != next.samplers.pageIndex ||
+				!descriptors.owns(previous.resources) || !descriptors.owns(previous.samplers)) {
+				throw std::runtime_error("D3D12 descriptor rollover broke a paired table reservation");
+			}
+			for (const auto* table : {&previous, &next}) {
+				for (UINT reg = 32; reg <= 33; ++reg) {
+					image.createArrayView(pageLayout.cpuSlot(*table, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, reg));
+					D3D12_SAMPLER_DESC sample{};
+					sample.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+					sample.AddressU = sample.AddressV = sample.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+					sample.MaxAnisotropy = 1;
+					sample.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+					sample.MaxLOD = D3D12_FLOAT32_MAX;
+					device.gpu->CreateSampler(&sample,
+						pageLayout.cpuSlot(*table, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, reg));
+				}
+			}
+			pageLayout.apply(frame.commands, descriptors, next);
+			pageLayout.apply(frame.commands, descriptors, previous);
 			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
 			bitmap.triangles(frame, uploads, descriptors, image, 1, textured.data(),
 				static_cast<UINT>(textured.size()), {0, 0, 48, 48});
@@ -169,6 +201,10 @@ int main(int argc, char* argv[])
 			if (!chain.submitFrame(1, &drawn, [](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &uploads) || drawn != greenPx) {
 				throw std::runtime_error("D3D12 textured triangle did not sample the expected array layer");
 			}
+			if (descriptors.owns(previous.resources)) {
+				throw std::runtime_error("D3D12 descriptor reservation survived sealing");
+			}
+			std::puts("PASS: paired descriptor page rollover and earlier table rebinding");
 			if (!chain.beginFrame(frame)) {
 				throw std::runtime_error("No acquired D3D12 frame for the discard test");
 			}

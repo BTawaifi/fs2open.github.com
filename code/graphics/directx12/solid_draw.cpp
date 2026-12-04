@@ -233,7 +233,7 @@ void BitmapDraw::triangles(const SwapChain::Recording& frame, FrameUpload& uploa
 	const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(frame.width), static_cast<float>(frame.height), 0, 1};
 	const std::array<float, 3> constants{1.0f / viewport.Width, 1.0f / viewport.Height, static_cast<float>(layer)};
 	auto* list = frame.commands;
-	ID3D12DescriptorHeap* heaps[] = {descriptors.heap()};
+	ID3D12DescriptorHeap* heaps[] = {descriptor.heap};
 	list->SetDescriptorHeaps(1, heaps);
 	list->OMSetRenderTargets(1, &frame.rtv, FALSE, nullptr);
 	list->RSSetViewports(1, &viewport);

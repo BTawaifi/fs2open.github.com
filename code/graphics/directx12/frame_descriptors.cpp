@@ -2,28 +2,30 @@
 
 namespace graphics::directx12 {
 namespace {
-constexpr auto HeapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+constexpr auto ResourceType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+constexpr auto SamplerType = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+
+Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> makeHeap(ID3D12Device* device,
+	D3D12_DESCRIPTOR_HEAP_TYPE type, UINT capacity)
+{
+	D3D12_DESCRIPTOR_HEAP_DESC desc{};
+	desc.Type = type;
+	desc.NumDescriptors = capacity;
+	desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf())),
+		"Create retained D3D12 frame descriptor heap page");
+	return heap;
+}
 } // namespace
 
-FrameDescriptors::FrameDescriptors(ID3D12Device* device)
+FrameDescriptors::FrameDescriptors(ID3D12Device* device) : _device(device)
 {
 	if (!device) {
 		throw std::invalid_argument("D3D12 shader descriptors require a device");
 	}
-	_stride = device->GetDescriptorHandleIncrementSize(HeapType);
-	D3D12_DESCRIPTOR_HEAP_DESC desc{};
-	desc.Type = HeapType;
-	desc.NumDescriptors = Capacity;
-	desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-	for (auto& heap : _heaps) {
-		check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create per-frame D3D12 descriptor heap");
-	}
-	desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-	desc.NumDescriptors = SamplerCapacity;
-	_samplerStride = device->GetDescriptorHandleIncrementSize(desc.Type);
-	for (auto& heap : _samplers) {
-		check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create per-frame D3D12 sampler heap");
-	}
+	_stride = device->GetDescriptorHandleIncrementSize(ResourceType);
+	_samplerStride = device->GetDescriptorHandleIncrementSize(SamplerType);
 }
 
 void FrameDescriptors::begin(UINT slot)
@@ -32,8 +34,11 @@ void FrameDescriptors::begin(UINT slot)
 		throw std::logic_error("Invalid D3D12 descriptor frame slot");
 	}
 	_slot = slot;
-	_used = 0;
-	_usedSamplers = 0;
+	++_epoch;
+	_activePage = 0;
+	for (auto& page : _pages[_slot]) {
+		page.used = page.usedSamplers = 0;
+	}
 }
 
 void FrameDescriptors::seal() noexcept
@@ -41,48 +46,63 @@ void FrameDescriptors::seal() noexcept
 	_slot = SwapChain::BufferCount;
 }
 
-ID3D12DescriptorHeap* FrameDescriptors::heap() const
+FrameDescriptors::Page& FrameDescriptors::page(std::size_t index)
 {
-	if (_slot >= SwapChain::BufferCount) {
-		throw std::logic_error("D3D12 descriptor heap requested outside a frame");
+	auto& pages = _pages[_slot];
+	if (index == pages.size()) {
+		Page next;
+		next.resources = makeHeap(_device.Get(), ResourceType, Capacity);
+		next.samplers = makeHeap(_device.Get(), SamplerType, SamplerCapacity);
+		pages.push_back(std::move(next));
 	}
-	return _heaps[_slot].Get();
+	return pages.at(index);
+}
+
+FrameDescriptors::Slot FrameDescriptors::take(ID3D12DescriptorHeap* heap, UINT stride, UINT& used, UINT count) const
+{
+	if (!count) {
+		return {};
+	}
+	Slot result{heap->GetCPUDescriptorHandleForHeapStart(), heap->GetGPUDescriptorHandleForHeapStart(),
+		heap, this, _epoch, _activePage};
+	const auto position = static_cast<UINT64>(stride) * used;
+	result.cpu.ptr += static_cast<SIZE_T>(position);
+	result.gpu.ptr += position;
+	used += count;
+	return result;
 }
 
 FrameDescriptors::Slot FrameDescriptors::allocate(UINT count)
 {
-	auto* current = heap();
-	if (!count || count > Capacity - _used) {
-		throw std::length_error("D3D12 per-frame descriptor heap exhausted");
+	if (!count) {
+		throw std::invalid_argument("Cannot reserve an empty D3D12 descriptor range");
 	}
-	Slot result{current->GetCPUDescriptorHandleForHeapStart(), current->GetGPUDescriptorHandleForHeapStart()};
-	const auto position = static_cast<UINT64>(_stride) * _used;
-	result.cpu.ptr += static_cast<SIZE_T>(position);
-	result.gpu.ptr += position;
-	_used += count;
-	return result;
+	return reserve(count, 0).resources;
 }
 
-ID3D12DescriptorHeap* FrameDescriptors::samplerHeap() const
+FrameDescriptors::Reservation FrameDescriptors::reserve(UINT resources, UINT samplers)
 {
 	if (_slot >= SwapChain::BufferCount) {
-		throw std::logic_error("D3D12 sampler heap requested outside a frame");
+		throw std::logic_error("D3D12 descriptor heap requested outside a frame");
 	}
-	return _samplers[_slot].Get();
+	if (resources > Capacity || samplers > SamplerCapacity) {
+		throw std::length_error("A single D3D12 draw exceeds a descriptor page");
+	}
+	if (!resources && !samplers) {
+		return {};
+	}
+	auto* current = &page(_activePage);
+	if (resources > Capacity - current->used || samplers > SamplerCapacity - current->usedSamplers) {
+		current = &page(_activePage + 1);
+		++_activePage;
+	}
+	return {take(current->resources.Get(), _stride, current->used, resources),
+		take(current->samplers.Get(), _samplerStride, current->usedSamplers, samplers)};
 }
 
-FrameDescriptors::Slot FrameDescriptors::allocateSamplers(UINT count)
+bool FrameDescriptors::owns(const Slot& slot) const noexcept
 {
-	auto* current = samplerHeap();
-	if (!count || count > SamplerCapacity - _usedSamplers) {
-		throw std::length_error("D3D12 per-frame sampler heap exhausted");
-	}
-	Slot result{current->GetCPUDescriptorHandleForHeapStart(), current->GetGPUDescriptorHandleForHeapStart()};
-	const auto position = static_cast<UINT64>(_samplerStride) * _usedSamplers;
-	result.cpu.ptr += static_cast<SIZE_T>(position);
-	result.gpu.ptr += position;
-	_usedSamplers += count;
-	return result;
+	return _slot < SwapChain::BufferCount && slot.heap && slot.owner == this && slot.epoch == _epoch;
 }
 
 } // namespace graphics::directx12
