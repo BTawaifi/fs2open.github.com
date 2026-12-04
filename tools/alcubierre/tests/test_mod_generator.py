@@ -84,6 +84,50 @@ class TablePriorityTest(unittest.TestCase):
 
 
 class ConverterCliTest(unittest.TestCase):
+    def test_malformed_vp_fails_before_writing(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            archive = root / "broken.vp"
+            output = root / "Overlay"
+            command = [sys.executable, generator.__file__, "--out", str(output), str(archive)]
+            truncated = struct.pack("<4siii", b"VPVP", 2, 16, 1)
+            for data, message in (
+                (truncated, b"truncated directory"),
+                (truncated + struct.pack("<ii32si", 16, 1, b"ships.tbl", 1), b"invalid data range"),
+            ):
+                with self.subTest(message=message):
+                    archive.write_bytes(data)
+                    result = subprocess.run(command, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"malformed VP", result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn(b"Traceback", result.stderr)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(archive.read_bytes(), data)
+
+    def test_separate_output_allows_child_of_root_but_never_overwrites_input(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            tables = root / "data/tables"
+            tables.mkdir(parents=True)
+            source = tables / "ships.tbl"
+            contents = b"#Ship Classes\n$Name: Player\n#End\n"
+            source.write_bytes(contents)
+            command = [sys.executable, generator.__file__, "--force", "--out"]
+            result = subprocess.run(command + [".", str(root)], cwd=root, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"--out must be separate", result.stderr)
+            self.assertEqual(list(tables.iterdir()), [source])
+
+            subprocess.run(command + ["WarpOverlay", "."], cwd=root, capture_output=True, check=True)
+            generated = root / "WarpOverlay/data/tables/!alcubierre-mod-shp.tbm"
+            before = generated.read_bytes()
+            result = subprocess.run(command + ["WarpOverlay", str(generated)], cwd=root, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"output file would overwrite an input", result.stderr)
+            self.assertEqual(generated.read_bytes(), before)
+            self.assertEqual(source.read_bytes(), contents)
+
     def test_overlay_writes_only_the_output_and_copies_support_assets(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

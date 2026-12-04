@@ -80,10 +80,17 @@ def read_vp_tables(path):
             print(f"warning: {path} is not a VP file, skipped", file=sys.stderr)
             return
         _, dir_offset, count = struct.unpack("<iii", header[4:16])
-        f.seek(dir_offset)
-        entries = [struct.unpack("<ii32si", f.read(44)) for _ in range(count)]
+        archive_size = os.fstat(f.fileno()).st_size
+        entry = struct.Struct("<ii32si")
+        if not 16 <= dir_offset <= archive_size or not 0 <= count <= (archive_size - dir_offset) // entry.size:
+            sys.exit(f"error: malformed VP {path}: invalid or truncated directory")
         folders = []
-        for offset, size, raw_name, timestamp in entries:
+        for index in range(count):
+            f.seek(dir_offset + index * entry.size)
+            index_bytes = f.read(entry.size)
+            if len(index_bytes) != entry.size:
+                sys.exit(f"error: malformed VP {path}: truncated directory entry {index + 1}")
+            offset, size, raw_name, timestamp = entry.unpack(index_bytes)
             name = raw_name.split(b"\0")[0].decode("latin-1")
             if name == "..":
                 if folders:
@@ -92,9 +99,14 @@ def read_vp_tables(path):
             if size == 0 and timestamp == 0:
                 folders.append(name.lower())
                 continue
+            if size < 0 or (size > 0 and not 16 <= offset <= dir_offset - size):
+                sys.exit(f"error: malformed VP {path}: invalid data range for {name!r}")
             if folders == ["data", "tables"] and is_ship_table(name):
                 f.seek(offset)
-                yield name, f.read(size).decode("latin-1")
+                data = f.read(size)
+                if len(data) != size:
+                    sys.exit(f"error: malformed VP {path}: truncated data for {name!r}")
+                yield name, data.decode("latin-1")
 
 
 def read_loose_tables(tables_dir):
@@ -325,6 +337,23 @@ def print_summary(capacities, rule, scanned):
         print(f"  {len(by_name)} classes have no {flags} flag; capacity from the class prefix or {DEFAULT_CAPACITY}")
 
 
+def canonical_path(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def check_output_paths(out_dir, files, input_files):
+    output = canonical_path(out_dir)
+    inputs = {canonical_path(path) for path in input_files}
+    for destination, _ in files:
+        target = canonical_path(destination)
+        if not target.startswith(os.path.join(output, "")):
+            sys.exit(f"error: output file resolves outside the overlay: {destination}")
+        if target in inputs or (os.path.isfile(destination) and any(
+            os.path.isfile(path) and os.path.samefile(destination, path) for path in input_files
+        )):
+            sys.exit(f"error: output file would overwrite an input: {destination}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("sources", nargs="+", help="mod folders, .vp files or table files, highest priority first")
@@ -341,6 +370,9 @@ def main():
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.name):
         sys.exit("error: --name may only use letters, digits, '_', '-' and '.'")
+    output = canonical_path(args.out)
+    if any(os.path.isdir(source) and canonical_path(source) == output for source in args.sources):
+        sys.exit("error: --out must be separate from the source mod folders")
     exclude = [re.compile(pattern) for pattern in args.exclude]
     capacities, rule, scanned = collect_classes(args.sources, exclude)
     if not capacities:
@@ -352,6 +384,7 @@ def main():
 
     table_bytes = ship_table_text(capacities, not args.no_buffer, kept).encode("latin-1")
     files = planned_files(args.out, args.name, table_bytes, not args.no_buffer)
+    check_output_paths(args.out, files, args.sources + ([args.keep] if args.keep else []))
     if args.dry_run:
         print("dry run: nothing written")
         return
