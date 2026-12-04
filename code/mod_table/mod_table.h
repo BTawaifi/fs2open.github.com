@@ -73,6 +73,8 @@ extern int Default_fs2_effect_grid_density;
 extern overhead_style Default_overhead_ship_style;
 extern int Default_fiction_viewer_ui;
 extern bool Enable_external_shaders;
+// Exposes the Alcubierre controls, native SEXP, default gauge and advanced options.
+extern bool Enable_alcubierre_interfaces;
 extern bool Enable_external_default_scripts;
 extern DefaultDetailPreset Default_detail_preset;
 extern bool Full_color_head_anis;
