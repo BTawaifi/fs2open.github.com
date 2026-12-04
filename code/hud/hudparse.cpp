@@ -6,6 +6,7 @@
 
  
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 
@@ -30,6 +31,7 @@
 #include "localization/localize.h"
 #include "mission/missionmessage.h"
 #include "mission/missiontraining.h"
+#include "mod_table/mod_table.h"
 #include "options/Option.h"
 #include "options/OptionsManager.h"
 #include "parse/parselo.h"
@@ -157,7 +159,7 @@ static auto RearmTimerOption __UNUSED = options::OptionBuilder<bool>("HUD.RearmT
 	.finish();
 
 //WARNING: If you add gauges to this array, make sure to bump Num_builtin_gauges!
-const int Num_builtin_gauges = 43;
+const int Num_builtin_gauges = 42;
 static int Builtin_gauges[Num_builtin_gauges] = {
 	HUD_OBJECT_MESSAGES,
 	HUD_OBJECT_TRAINING_MESSAGES,
@@ -200,8 +202,7 @@ static int Builtin_gauges[Num_builtin_gauges] = {
 	HUD_OBJECT_MISSILE_TRI,
 	HUD_OBJECT_KILLS,
 	HUD_OBJECT_FIXED_MESSAGES,
-	HUD_OBJECT_ETS_RETAIL,
-	HUD_OBJECT_ALCUBIERRE_BUFFER
+	HUD_OBJECT_ETS_RETAIL
 };
 
 Legacy_HUD_gauge_pair Legacy_HUD_gauges[NUM_HUD_GAUGES] =
@@ -997,6 +998,33 @@ void load_missing_retail_gauges()
 					settings.ship_idx = &sindex;
 					load_gauge(HUD_OBJECT_WEAPON_LINKING, &settings);
 				}
+			}
+		}
+	}
+
+	// Append the mod-only gauge after the legacy supplementary gauges (including radar).
+	if (Enable_alcubierre_interfaces) {
+		const auto contains_buffer_gauge = [](const auto& gauges) {
+			return std::any_of(gauges.begin(), gauges.end(), [](const auto& gauge) {
+				return gauge->getObjectType() == HUD_OBJECT_ALCUBIERRE_BUFFER;
+			});
+		};
+		const auto has_buffer = [](const ship_info& info) {
+			return info.alcubierre_buffer && info.alcubierre_buffer_capacity > 0.0f;
+		};
+		if (Hud_retail && std::any_of(Ship_info.cbegin(), Ship_info.cend(), has_buffer) &&
+			!contains_buffer_gauge(default_hud_gauges)) {
+			gauge_settings settings;
+			load_gauge(HUD_OBJECT_ALCUBIERRE_BUFFER, &settings);
+		}
+		for (size_t i = 0; i < Ship_info.size(); ++i) {
+			const auto& info = Ship_info[i];
+			if (info.hud_enabled && info.hud_retail && has_buffer(info) &&
+				!contains_buffer_gauge(info.hud_gauges)) {
+				SCP_vector<int> ship_indices{ static_cast<int>(i) };
+				gauge_settings settings;
+				settings.ship_idx = &ship_indices;
+				load_gauge(HUD_OBJECT_ALCUBIERRE_BUFFER, &settings);
 			}
 		}
 	}

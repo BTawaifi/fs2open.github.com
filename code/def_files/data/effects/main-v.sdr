@@ -114,7 +114,9 @@ uniform modelData {
 	float alphaMult;
 
 	int flags;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	int warpActive;
+#endif
 
 #ifdef VULKAN
 	mat4 prevModelMatrix;
@@ -162,7 +164,9 @@ layout(location = 0) out VertexOutput {
 	float fogDist;
 	vec4 velocityCurClip;
 	vec4 velocityPrevClip;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	vec2 warpData;
+#endif
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -188,7 +192,9 @@ out VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	vec2 warpData;
+#endif
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -294,19 +300,22 @@ void main()
 	// Transform the normal into eye space and normalize the result.
 	normal = normalize(mat3(modelViewMatrix) * mat3(orient) * vertNormal);
 	position = modelViewMatrix * orient * vertex;
-	// Alcubierre hull image: the rigid hull is drawn where its light comes from, found by
-	// interpolating the CPU-solved lattice in the transit's body frame.
-	vec3 apparentPosition = position.xyz;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	vec2 hullImage = vec2(0.0, 1.0);
+#endif
 #ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	// Alcubierre hull image: interpolate the CPU-solved lattice in the transit's body frame.
+	vec3 apparentPosition = position.xyz;
 	vec4 apparentWorld = vec4(0.0);
 	if (warpActive != 0) {
 		vec4 hullWorld = modelMatrix * orient * vertex;
 		hullImage = warpHullImage(hullWorld.xyz, apparentWorld);
 		apparentPosition = (viewMatrix * vec4(apparentWorld.xyz, 1.0)).xyz;
 	}
-#endif
 	gl_Position = projMatrix * vec4(apparentPosition, position.w);
+#else
+	gl_Position = projMatrix * position;
+#endif
 #ifdef VULKAN
 	vertOut.velocityCurClip = velocityViewProj * modelMatrix * orient * vertex;
 	vertOut.velocityPrevClip = velocityPrevViewProj * prevModelMatrix * prevOrient * vertex;
@@ -367,5 +376,7 @@ void main()
 	vertOut.position = position;
 	vertOut.normal = normal;
 	vertOut.texCoord = texCoord;
+#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
 	vertOut.warpData = hullImage;
+#endif
 }

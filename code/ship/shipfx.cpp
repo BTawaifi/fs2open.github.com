@@ -789,6 +789,15 @@ void shipfx_warpout_start( object *objp )
 	}
 }
 
+// Physics cleanup alone is not enough for a player whose controls have already been taken over.
+static void shipfx_interrupt_alcubierre_warpout(object* objp)
+{
+	shipfx_abort_warpout(objp);
+	if (objp == Player_obj && Player && Player->control_mode != PCM_NORMAL) {
+		gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+	}
+}
+
 void shipfx_warpout_frame( object *objp, float frametime )
 {
 	ship *shipp;
@@ -802,7 +811,11 @@ void shipfx_warpout_frame( object *objp, float frametime )
 	//disabled ships should stay on the battlefield if they were disabled during warpout
 	//phreak 5/22/03
 	if (shipp->flags[Ship::Ship_Flags::Disabled]){
-		shipp->warpout_effect->warpAbort();
+		if (shipp->warpout_effect->isAlcubierre()) {
+			shipfx_interrupt_alcubierre_warpout(objp);
+		} else {
+			shipp->warpout_effect->warpAbort();
+		}
         shipp->flags.remove(Ship::Ship_Flags::Depart_dockbay);
         shipp->flags.remove(Ship::Ship_Flags::Depart_warp);
 		return;
@@ -1705,16 +1718,9 @@ void shipfx_queue_render_ship_halves_and_debris(model_draw_list *scene, clip_shi
 	model_render_queue(&render_info, scene, pm->id, &half_ship->orient, &orig_ship_world_center);
 }
 
-void material_prewarm_alcubierre_shaders();
-
 void shipfx_large_blowup_level_init()
 {
 	Split_ships.clear();
-
-	obj_render_prewarm_reset();
-	if (shipfx_alcubierre_possible()) {
-		material_prewarm_alcubierre_shaders();
-	}
 
 	if(Ship_cannon_bitmap != -1){
 		bm_release(Ship_cannon_bitmap);
@@ -2983,13 +2989,17 @@ const char *Warp_types[] = {
 	"Galactica",
 	"Homeworld",
 	"Hyperspace",
-	"Alcubierre",
+	"FSO::Alcubierre",
 };
 
 int Num_warp_types = sizeof(Warp_types) / sizeof(char*);
 
 int warptype_match(const char *p)
 {
+	// Preserve the previously legal custom fireball ID; allow old opt-in tables when no such ID exists.
+	if (!stricmp(p, "Alcubierre")) {
+		return fireball_info_lookup(p) < 0 ? WT_ALCUBIERRE : -1;
+	}
 	int i;
 	for (i = 0; i < Num_warp_types; i++)
 	{
@@ -3017,7 +3027,7 @@ class WE_Alcubierre final : public WarpEffect
 	bool active = false;
 	bool moving = false;
 
-	void captureMembers(object* objp);
+	bool captureMembers(object* objp);
 	void releaseMembers();
 	void applyPose(AlcubierreTransit& transit, double time);
 	vec3d center() const;
@@ -3459,6 +3469,8 @@ struct AlcubierreLightJob {
 	alc::TraceOptions options;
 	int source_count = 0;
 	AlcubierreLightSource sources[ALCUBIERRE_LIGHT_SOURCES_MAX];
+	int held_source_count = 0;
+	AlcubierreLightSource held_sources[ALCUBIERRE_LIGHT_SOURCES_MAX];
 	bool search[ALCUBIERRE_LIGHT_SOURCES_MAX] = {};
 	int ambient_first = 0;
 	int ambient_count = 0;
@@ -4768,7 +4780,9 @@ static void alcubierre_harvest_lights(AlcubierreTransit& transit)
 {
 	AlcubierreLightJob& job = *transit.light_job;
 	job.in_flight = false;
+	job.held_source_count = job.source_count;
 	for (int slot = 0; slot < ALCUBIERRE_LIGHT_SOURCES_MAX; ++slot) {
+		job.held_sources[slot] = job.sources[slot];
 		job.held_count[slot] = job.root_count[slot];
 		for (int k = 0; k < 2; ++k) {
 			job.held_roots[slot][k] = job.roots[slot][k];
@@ -4791,11 +4805,17 @@ static void alcubierre_fill_light_job(AlcubierreTransit& transit, AlcubierreLigh
 	job.centre = alc::center(transit.field.trajectory, transit.clock);
 	job.options.wall_step = ALCUBIERRE_LIGHT_WALL_STEP;
 	job.options.max_steps = ALCUBIERRE_LIGHT_MAX_STEPS;
-	job.source_count = source_count;
 	for (int slot = 0; slot < ALCUBIERRE_LIGHT_SOURCES_MAX; ++slot) {
+		// The engine has no stable identity for all point emitters. Only reuse a seed when the
+		// previous direction at this slot is close; a newly ranked light otherwise starts fresh.
+		if (slot >= job.source_count || slot >= source_count ||
+		    alc::dot(job.sources[slot].direction, sources[slot].direction) < 0.98) {
+			job.tracks[slot] = AlcubierreLightTrack();
+		}
 		job.sources[slot] = sources[slot];
 		job.search[slot] = (frame + slot) % ALCUBIERRE_LIGHT_SEARCH_PERIOD == 0;
 	}
+	job.source_count = source_count;
 	job.ambient_count = job.ambient_seeded ? ALCUBIERRE_AMBIENT_PER_FRAME : ALCUBIERRE_AMBIENT_DIRECTIONS;
 	job.ambient_first = job.ambient_cursor;
 	job.ambient_cursor = (job.ambient_cursor + job.ambient_count) % ALCUBIERRE_AMBIENT_DIRECTIONS;
@@ -4878,15 +4898,15 @@ static void alcubierre_solve_interior_lighting(AlcubierreTransit& transit, int f
 
 	AlcubierreInteriorLight lights[ALCUBIERRE_INTERIOR_LIGHTS_MAX];
 	int light_count = 0;
-	for (int slot = 0; slot < source_count; ++slot) {
+	for (int slot = 0; slot < job.held_source_count; ++slot) {
 		for (int k = 0; k < job.held_count[slot] && light_count < ALCUBIERRE_INTERIOR_LIGHTS_MAX; ++k) {
 			const AlcubierreLightRoot& root = job.held_roots[slot][k];
 			lights[light_count].direction = alcubierre_to_vec3d(root.direction);
-			lights[light_count].color = alcubierre_light_color(sources[slot].color, root.g, root.magnification);
+			lights[light_count].color = alcubierre_light_color(job.held_sources[slot].color, root.g, root.magnification);
 			++light_count;
 		}
 	}
-	Alcubierre_light_sources_seen += source_count;
+	Alcubierre_light_sources_seen += job.held_source_count;
 	Alcubierre_light_roots_found += light_count;
 	++Alcubierre_light_transit_frames;
 
@@ -5198,37 +5218,39 @@ int shipfx_alcubierre_visible_sprite_points(const vec3d& centre, float radius, v
 	return count;
 }
 
-bool shipfx_alcubierre_charging(const object* objp)
+static const AlcubierreTransit* alcubierre_departing_transit(const object* objp)
 {
 	if (!objp || objp->type != OBJ_SHIP) {
-		return false;
+		return nullptr;
 	}
-	const auto& effect = Ships[objp->instance].warpout_effect;
-	if (!effect || !effect->isAlcubierre() || !Ships[objp->instance].flags[Ship::Ship_Flags::Depart_warp]) {
-		return false;
+	const auto& ship = Ships[objp->instance];
+	const auto* effect = ship.warpout_effect.get();
+	if (!effect || !effect->isAlcubierre() || !ship.flags[Ship::Ship_Flags::Depart_warp]) {
+		return nullptr;
 	}
-	const auto* transit = alcubierre_find(static_cast<const WE_Alcubierre*>(effect.get())->transitId());
-	return transit && transit->ship_active && !transit->arriving && transit->clock < transit->field.trajectory.lead_time;
+	const auto* transit = alcubierre_find(static_cast<const WE_Alcubierre*>(effect)->transitId());
+	return transit && transit->ship_active && !transit->arriving ? transit : nullptr;
 }
 
-static bool Alcubierre_used = false;
+bool shipfx_alcubierre_warpout_active(const object* objp)
+{
+	return alcubierre_departing_transit(objp) != nullptr;
+}
+
+bool shipfx_alcubierre_charging(const object* objp)
+{
+	const auto* transit = alcubierre_departing_transit(objp);
+	return transit && transit->clock < transit->field.trajectory.lead_time;
+}
 
 void shipfx_alcubierre_trace_event(const char* text)
 {
 	alcubierre_trace("%s\n", text);
 }
 
-bool shipfx_alcubierre_possible()
+bool shipfx_alcubierre_has_transits()
 {
-	if (Alcubierre_used) {
-		return true;
-	}
-	for (const auto& params : Warp_params) {
-		if (params.warp_type == WT_ALCUBIERRE) {
-			return true;
-		}
-	}
-	return false;
+	return !Alcubierre_transits.empty();
 }
 
 bool shipfx_alcubierre_has_fields()
@@ -5547,6 +5569,7 @@ static auto PlayerAutoBraceOption __UNUSED = options::OptionBuilder<bool>("Game.
 	.default_val(true)
 	.bind_to(&Alcubierre_player_auto_brace)
 	.importance(40)
+	.flags({options::OptionFlags::AlcubierreInterface})
 	.finish();
 
 // Buffer events go to the engine log and, for the test missions, to the file named by ALCUBIERRE_TRACE_FILE.
@@ -5737,7 +5760,7 @@ static double alcubierre_buffer_ramp_elapsed(double factor)
 
 bool shipfx_alcubierre_buffer_blocks_warp(const ship* shipp)
 {
-	if (Alcubierre_buffers.empty()) {
+	if (Alcubierre_buffers.empty() || !shipp || shipp->objnum < 0) {
 		return false;
 	}
 	const double now = alcubierre_now();
@@ -6140,7 +6163,9 @@ static void alcubierre_buffer_fill_view(const AlcubierreTransit& transit, Alcubi
 // the log entry, the explosion and the script hook of any other destroyed subsystem.
 static void alcubierre_buffer_damage_engines(object* objp, double fraction)
 {
+	const object_h handle(objp);
 	auto* shipp = &Ships[objp->instance];
+	const int ship_class = shipp->ship_info_index;
 	for (auto* ss = GET_FIRST(&shipp->subsys_list); ss != END_OF_LIST(&shipp->subsys_list); ss = GET_NEXT(ss)) {
 		if (ss->system_info->type != SUBSYSTEM_ENGINE || ss->max_hits <= 0.0f) {
 			continue;
@@ -6149,6 +6174,11 @@ static void alcubierre_buffer_damage_engines(object* objp, double fraction)
 		ss->current_hits = std::max(0.0f, ss->current_hits - static_cast<float>(fraction) * ss->max_hits);
 		if (was_alive && ss->current_hits <= 0.0f) {
 			do_subobj_destroyed_stuff(shipp, ss, nullptr);
+			const auto* live = handle.objp_or_null();
+			if (!live || live->type != OBJ_SHIP || live->flags[Object::Object_Flags::Should_be_dead] ||
+			    shipp->ship_info_index != ship_class) {
+				return;
+			}
 		}
 	}
 	ship_recalc_subsys_strength(shipp);
@@ -6203,7 +6233,7 @@ static void alcubierre_buffer_drop_transits(const SCP_vector<int>& dropouts)
 				shipfx_actually_warpin(&attacker_ship, attacker);
 			}
 		} else {
-			shipfx_abort_warpout(attacker);
+			shipfx_interrupt_alcubierre_warpout(attacker);
 		}
 	}
 }
@@ -6215,6 +6245,8 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<int>& dropouts
 		return;
 	}
 	const double now = alcubierre_now();
+	struct PendingOverloadDamage { object_h target; double fraction; };
+	SCP_vector<PendingOverloadDamage> pending_damage;
 	for (auto& state : Alcubierre_buffers) {
 		auto* objp = state.object.objp_or_null();
 		if (!objp || alcubierre_buffer_factor(state, now) <= 0.0 || alcubierre_is_transit_member(objp)) {
@@ -6268,9 +6300,16 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<int>& dropouts
 			state.overloaded = true;
 			const double target = std::min(1.0, total / capacity - 1.0);
 			if (target > state.overload_paid) {
-				alcubierre_buffer_damage_engines(objp, target - state.overload_paid);
+				pending_damage.push_back({state.object, target - state.overload_paid});
 				state.overload_paid = target;
 			}
+		}
+	}
+	// Subsystem destruction runs Lua synchronously. It may add or remove buffer states.
+	for (const auto& damage : pending_damage) {
+		if (auto* objp = damage.target.objp_or_null(); objp && objp->type == OBJ_SHIP &&
+		    !objp->flags[Object::Object_Flags::Should_be_dead]) {
+			alcubierre_buffer_damage_engines(objp, damage.fraction);
 		}
 	}
 }
@@ -7109,7 +7148,7 @@ void shipfx_alcubierre_process(float frametime)
 
 // ---- Warp effect -------------------------------------------------------------------------------
 
-void WE_Alcubierre::captureMembers(object* objp)
+bool WE_Alcubierre::captureMembers(object* objp)
 {
 	members.push_back({object_h(objp), objp->flags[Object::Object_Flags::Physics],
 		objp->flags[Object::Object_Flags::Collides]});
@@ -7126,11 +7165,28 @@ void WE_Alcubierre::captureMembers(object* objp)
 					dockee->flags[Object::Object_Flags::Collides]});
 			}
 		}
+	}
+	// Claim atomically on the main thread: don't modify any member if another transit already owns one.
+	for (const auto& transit : Alcubierre_transits) {
+		if (!transit->ship_active) {
+			continue;
+		}
+		for (const auto& existing : transit->members) {
+			if (std::any_of(members.begin(), members.end(),
+					[&existing](const TransitMember& saved) { return existing.sig == saved.handle.sig; })) {
+				members.clear();
+				return false;
+			}
+		}
+	}
+	for (const auto& saved : members) {
+		auto* member = saved.handle.objp();
 		auto flags = member->flags;
 		flags.remove(Object::Object_Flags::Physics);
 		flags.remove(Object::Object_Flags::Collides);
 		obj_set_flags(member, flags);
 	}
+	return true;
 }
 
 void WE_Alcubierre::releaseMembers()
@@ -7203,10 +7259,12 @@ int WE_Alcubierre::warpStart()
 	vm_vec_unrotate(&center_offset, &local_center, &obj->orient);
 
 	// Everything captureMembers moves has to sit inside r_in, so the radius comes from the whole assembly.
+	if (!captureMembers(obj)) {
+		return 0;
+	}
 	active = true;
 	elapsed = 0.0f;
 	moving = false;
-	captureMembers(obj);
 	float hull_radius = obj->radius;
 	if (docked) {
 		const vec3d assembly_center = obj->pos + center_offset;
@@ -7309,7 +7367,6 @@ int WE_Alcubierre::warpStart()
 		transit->field.trajectory.leg_length(), anchor.x, anchor.y, anchor.z, heading.x, heading.y, heading.z);
 	transit_id = transit->id;
 	auto* registered = transit.get();
-	Alcubierre_used = true;
 	Alcubierre_transits.push_back(std::move(transit));
 	applyPose(*registered, 0.0);
 
@@ -7337,7 +7394,12 @@ int WE_Alcubierre::warpFrame(float frametime)
 	}
 	auto* transit = alcubierre_find(transit_id);
 	if (!transit) {
-		warpAbort();
+		if (m_direction == WarpDirection::WARP_OUT) {
+			shipfx_interrupt_alcubierre_warpout(&Objects[m_objnum]);
+		} else {
+			warpAbort();
+			shipfx_actually_warpin(&Ships[m_shipnum], &Objects[m_objnum]);
+		}
 		return 0;
 	}
 	const bool arriving = m_direction == WarpDirection::WARP_IN;
@@ -7382,7 +7444,8 @@ int WE_Alcubierre::warpEnd()
 	auto* obj = &Objects[m_objnum];
 	const object_h source(obj);
 	const bool arriving = m_direction == WarpDirection::WARP_IN;
-	if (auto* transit = alcubierre_find(transit_id)) {
+	const int completed_transit_id = transit_id;
+	if (auto* transit = alcubierre_find(completed_transit_id)) {
 		applyPose(*transit, transit->leg_end);
 		transit->ship_active = false;
 		transit->final_tide = true;
@@ -7397,14 +7460,17 @@ int WE_Alcubierre::warpEnd()
 	active = false;
 	releaseMembers();
 	const int result = WarpEffect::warpEnd();
-	if (source.isValid()) {
-		// A script that overrides the departure leaves the ship where it is, and then no proxy takes its place.
-		if (!arriving && !source.objp()->flags[Object::Object_Flags::Should_be_dead]) {
-			if (auto* finished = alcubierre_find(transit_id)) {
+	// The completion hook may replace this effect. Do not access members beyond that call.
+	if (auto* live = source.objp_or_null(); live && live->type == OBJ_SHIP) {
+		if (!arriving && !live->flags[Object::Object_Flags::Should_be_dead]) {
+			if (auto* finished = alcubierre_find(completed_transit_id)) {
 				alcubierre_clear_proxies(*finished);
 			}
+			if (live == Player_obj && Player && Player->control_mode != PCM_NORMAL) {
+				gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+			}
 		}
-		alcubierre_notify_transition(obj, arriving, false);
+		alcubierre_notify_transition(live, arriving, false);
 	}
 	return result;
 }

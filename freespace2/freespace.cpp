@@ -1533,40 +1533,6 @@ void freespace_mission_load_stuff()
  *
  * Because player isn't created until after mission loads, some things must get initted after the level loads
  */
-// The pipelines an Alcubierre transit needs (its hull, the lens passes and the layered emitters) are built here, in a
-// scene frame of their own that draws nothing visible, so that the cost falls in the level load and not in the first
-// frames of the mission.
-static void game_prewarm_alcubierre()
-{
-	if (!shipfx_alcubierre_possible() || !gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
-		return;
-	}
-	GR_DEBUG_SCOPE("Prewarm Alcubierre");
-	g3_start_frame(game_zbuffer);
-	g3_set_view_matrix(&vmd_zero_vector, &vmd_identity_matrix, VIEWER_ZOOM_DEFAULT);
-	gr_zbuffer_clear(TRUE);
-	gr_scene_texture_begin();
-	gr_set_proj_matrix(Proj_fov, gr_screen.clip_aspect, Min_draw_distance, Max_draw_distance);
-	gr_set_view_matrix(&Eye_position, &Eye_matrix);
-	gr_capture_scene_camera();
-
-	// The transit passes draw after deferred lighting has finished, in the scene pass that follows it; going through the
-	// same sequence here builds their pipelines for that pass rather than for the G-buffer pass.
-	gr_deferred_lighting_begin(false);
-	gr_deferred_lighting_msaa();
-	gr_deferred_lighting_end();
-	gr_deferred_lighting_finish();
-
-	obj_prewarm_alcubierre_hulls();
-	gr_copy_effect_texture();
-	batching_prewarm_alcubierre();
-
-	gr_end_proj_matrix();
-	gr_end_view_matrix();
-	gr_scene_texture_end();
-	g3_end_frame();
-}
-
 void game_post_level_init()
 {
 	TRACE_SCOPE(tracing::LoadPostMissionLoad);
@@ -1621,7 +1587,6 @@ void game_post_level_init()
 		Game_mode &= ~GM_IN_MISSION;
 	}
 
-	game_prewarm_alcubierre();
 }
 
 /**
@@ -5371,10 +5336,13 @@ void game_process_event( int current_state, int event )
 			}
 			break;
 
+		case GS_EVENT_PLAYER_WARPOUT_FAILED:
 		case GS_EVENT_PLAYER_WARPOUT_STOP:
 			if ( Player->control_mode != PCM_NORMAL )	{
-				if ( !Warpout_forced )	{		// cannot cancel forced warpout
+				// An intact forced jump cannot be cancelled. A failed one must never strand controls.
+				if (!Warpout_forced || event == GS_EVENT_PLAYER_WARPOUT_FAILED) {
 					shipfx_abort_warpout(Player_obj);
+					Warpout_forced = 0;
 					Player->control_mode = PCM_NORMAL;
 					Viewer_mode = Player->saved_viewer_mode;
 					hud_subspace_notify_abort();
@@ -5393,14 +5361,23 @@ void game_process_event( int current_state, int event )
 				mprintf(( "Player put back to normal mode, because of invalid sequence in stage1.\n" ));
 			} else {
 				mprintf(( "Hit target speed.  Starting warp effect and moving to stage 2!\n" ));
-				shipfx_warpout_start( Player_obj );
-				Player->control_mode = PCM_WARPOUT_STAGE2;
+					const bool alcubierre = Player_ship->warpout_effect && Player_ship->warpout_effect->isAlcubierre();
+					shipfx_warpout_start(Player_obj);
+					const bool effectless_departure = Player_ship &&
+					    Player_ship->flags[Ship::Ship_Flags::No_departure_warp] &&
+					    Player_ship->flags[Ship::Ship_Flags::Depart_warp];
+					if (!Player_obj || !Player_ship ||
+					    (alcubierre && !effectless_departure && !shipfx_alcubierre_warpout_active(Player_obj))) {
+						gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+						break;
+					}
+					Player->control_mode = PCM_WARPOUT_STAGE2;
 
-				Player->saved_viewer_mode = Viewer_mode;
-				const auto& effect = Player_ship->warpout_effect;
-				if ((!effect || !effect->isAlcubierre()) &&
-				    !The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera]) {
-					Viewer_mode |= VM_WARP_CHASE;
+					const auto& effect = Player_ship->warpout_effect;
+					if ((!effect || !effect->isAlcubierre()) &&
+					    !The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera]) {
+						Player->saved_viewer_mode = Viewer_mode;
+						Viewer_mode |= VM_WARP_CHASE;
 					Warp_camera = warp_camera(Player_obj);
 				}
 			}

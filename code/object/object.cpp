@@ -712,12 +712,12 @@ void obj_delete(int objnum)
 		return;
 	};	
 
-	if (objp->type == OBJ_SHIP) {
+	if (objp->type == OBJ_SHIP && shipfx_alcubierre_has_transits()) {
 		auto& ship = Ships[objp->instance];
-		if (ship.warpin_effect) {
+		if (ship.warpin_effect && ship.warpin_effect->isAlcubierre()) {
 			ship.warpin_effect->warpAbort();
 		}
-		if (ship.warpout_effect) {
+		if (ship.warpout_effect && ship.warpout_effect->isAlcubierre()) {
 			ship.warpout_effect->warpAbort();
 		}
 	}

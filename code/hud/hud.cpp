@@ -2966,6 +2966,7 @@ static auto AlcubierreBufferGaugeOption __UNUSED = options::OptionBuilder<bool>(
 	.default_val(true)
 	.bind_to(&Alcubierre_buffer_gauge_shown)
 	.importance(39)
+	.flags({options::OptionFlags::AlcubierreInterface})
 	.finish();
 
 // coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
@@ -2978,6 +2979,7 @@ static auto AlcubierreBufferGaugeXOption __UNUSED = options::OptionBuilder<float
 	.default_val(0.0f)
 	.bind_to(&Alcubierre_buffer_gauge_shift_x)
 	.importance(38)
+	.flags({options::OptionFlags::AlcubierreInterface})
 	.finish();
 
 // coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
@@ -2990,6 +2992,7 @@ static auto AlcubierreBufferGaugeYOption __UNUSED = options::OptionBuilder<float
 	.default_val(0.0f)
 	.bind_to(&Alcubierre_buffer_gauge_shift_y)
 	.importance(37)
+	.flags({options::OptionFlags::AlcubierreInterface})
 	.finish();
 
 HudGaugeAlcubierreBuffer::HudGaugeAlcubierreBuffer():

@@ -58,6 +58,13 @@ class Pool {
 		if (batch.count <= 0) {
 			return;
 		}
+		if (m_threads.empty()) {
+			const int count = batch.count;
+			for (int item = 0; item < count; ++item) {
+				execute(batch, item);
+			}
+			return;
+		}
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
 			batch.next = 0;
@@ -107,8 +114,10 @@ class Pool {
 
 	void execute(Batch& batch, int item)
 	{
+		const int count = batch.count;
 		batch.run(batch.context, item);
-		if (batch.finished.fetch_add(1, std::memory_order_acq_rel) + 1 >= batch.count) {
+		// Publishing the last completion permits immediate reuse or destruction by the caller.
+		if (batch.finished.fetch_add(1, std::memory_order_acq_rel) + 1 == count) {
 			std::lock_guard<std::mutex> lock(m_mutex);
 			m_idle.notify_all();
 		}

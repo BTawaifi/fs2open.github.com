@@ -100,6 +100,9 @@ inline State& state()
 
 inline bool enabled()
 {
+	if (Game_mode & GM_MULTIPLAYER) {
+		return false;
+	}
 	State& s = state();
 	if (!s.initialised) {
 		s.initialised = true;
@@ -253,6 +256,9 @@ inline void gpu_end(GpuSection section, int begin_query);
 // Opens the GPU_UI span at the end of the 3D scene; frame_end closes it.
 inline void ui_begin()
 {
+	if (Game_mode & GM_MULTIPLAYER) {
+		return;
+	}
 	State& s = state();
 	if (s.file) {
 		s.ui_query = gpu_begin();
@@ -262,6 +268,9 @@ inline void ui_begin()
 // Called just before the page flip: closes the GPU_FRAME span opened by frame_begin.
 inline void frame_end()
 {
+	if (Game_mode & GM_MULTIPLAYER) {
+		return;
+	}
 	State& s = state();
 	if (!s.file || s.frame_query < 0) {
 		return;
@@ -284,6 +293,9 @@ inline void frame_end()
 
 inline void add_cpu(CpuSection section, double us, std::uint64_t cycles = 0)
 {
+	if (Game_mode & GM_MULTIPLAYER) {
+		return;
+	}
 	if (state().file) {
 		state().current.cpu_us[section] += us;
 		state().current.cpu_cycles[section] += cycles;
@@ -299,7 +311,7 @@ inline std::uint64_t cycles_now()
 // The counters of the frame being recorded, or null when they are off.
 inline Counters* counters()
 {
-	return alcubierre_counters_enabled() && state().file ? &state().current.counters : nullptr;
+	return !(Game_mode & GM_MULTIPLAYER) && alcubierre_counters_enabled() && state().file ? &state().current.counters : nullptr;
 }
 
 inline void note_lens(bool half, double cover)
@@ -312,6 +324,9 @@ inline void note_lens(bool half, double cover)
 
 inline int gpu_begin()
 {
+	if (Game_mode & GM_MULTIPLAYER) {
+		return -1;
+	}
 	if (!state().file) {
 		return -1;
 	}

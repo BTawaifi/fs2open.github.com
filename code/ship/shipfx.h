@@ -83,6 +83,7 @@ void shipfx_abort_warpout(object* objp);
 
 // True while the ship's own Alcubierre departure is still charging: the field has not started to carry it, so the
 // departure can be cancelled.
+bool shipfx_alcubierre_warpout_active(const object* objp);
 bool shipfx_alcubierre_charging(const object* objp);
 void shipfx_alcubierre_reset();
 void shipfx_alcubierre_process(float frametime);
@@ -272,10 +273,10 @@ bool shipfx_alcubierre_light_crosses_field(const vec3d& world, int own_transit);
 // camera (nullptr for any other ship).
 const AlcubierreHullOptics* shipfx_alcubierre_arrived_hull_optics(const object* objp);
 
+bool shipfx_alcubierre_has_transits();
 bool shipfx_alcubierre_has_fields();
 
 // True when some warp parameter set uses the Alcubierre drive or a transit has started: the lens shaders are worth compiling.
-bool shipfx_alcubierre_possible();
 
 // Appends a line to the Alcubierre trace file (ALCUBIERRE_TRACE_FILE), if there is one.
 void shipfx_alcubierre_trace_event(const char* text);

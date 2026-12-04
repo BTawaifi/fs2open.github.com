@@ -747,20 +747,6 @@ void model_material::reset_alpha_mult() {
 	Alpha_mult = 1.0f;
 }
 
-// Compiles the programs the first Alcubierre transit would otherwise compile on its first frame: the model program
-// with the hull optics, and the bubble lens. Declared where it is called (shipfx.cpp).
-void material_prewarm_alcubierre_shaders()
-{
-	if (!gr_is_capable(gr_capability::CAPABILITY_LARGE_SHADER)) {
-		return;
-	}
-	gr_maybe_create_shader(SDR_TYPE_MODEL, MODEL_SDR_FLAG_HULL_OPTICS);
-	if (shadows_use_raytracing()) {
-		gr_maybe_create_shader(SDR_TYPE_MODEL, MODEL_SDR_FLAG_HULL_OPTICS | MODEL_SDR_FLAG_RT_SHADOWS);
-	}
-	gr_maybe_create_shader(SDR_TYPE_EFFECT_DISTORTION, SDR_FLAG_DISTORT_ALCUBIERRE);
-}
-
 uint model_material::get_shader_flags() const
 {
 	uint Shader_flags = 0;
@@ -860,6 +846,9 @@ uint particle_material::get_shader_flags() const
 	if ( Point_sprite ) {
 		flags |= SDR_FLAG_PARTICLE_POINT_GEN;
 	}
+	if (get_layer_filter() != 0) {
+		flags |= SDR_FLAG_EFFECT_LAYERING;
+	}
 
 	return flags;
 }
@@ -952,6 +941,11 @@ void movie_material::setVtex(int _Vtex) {
 
 batched_bitmap_material::batched_bitmap_material() {
 	set_shader_type(SDR_TYPE_BATCHED_BITMAP);
+}
+
+uint batched_bitmap_material::get_shader_flags() const
+{
+	return get_layer_filter() != 0 ? SDR_FLAG_EFFECT_LAYERING : 0;
 }
 
 nanovg_material::nanovg_material() {

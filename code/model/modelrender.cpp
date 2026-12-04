@@ -7,6 +7,8 @@
  *
 */
 
+#include <optional>
+
 #include "model/modelrender.h"
 
 #include "asteroid/asteroid.h"
@@ -511,6 +513,12 @@ model_draw_list::model_draw_list()
 	reset();
 }
 
+void model_draw_list::reset()
+{
+	render_queue<model_draw_list, queued_buffer_draw>::reset();
+	_warpDrawCount = 0;
+}
+
 void model_draw_list::add_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> *persistent_arc_points, const color *primary, const color *secondary, float arc_width, ubyte segment_depth, const AlcubierreHullOptics* hull_optics)
 {
 	arc_effect new_arc;
@@ -584,6 +592,9 @@ void model_draw_list::add_buffer_draw(const model_material *render_material, con
 	draw_data.flags = tmap_flags;
 	draw_data.lights = Current_lights_set;
 
+	if (draw_data.render_material.get_hull_optics() != nullptr) {
+		++_warpDrawCount;
+	}
 	push_element(std::move(draw_data));
 }
 
@@ -820,23 +831,12 @@ bool model_draw_list::sort_draw_pair(int a, int b) const
 
 	return draw_call_a->lights.index_start < draw_call_b->lights.index_start;
 }
-static size_t count_hull_optics_draws(const SCP_vector<queued_buffer_draw>& elements, const SCP_vector<int>& keys)
-{
-	size_t count = 0;
-	for (const int render_index : keys) {
-		if (elements[render_index].render_material.get_hull_optics() != nullptr) {
-			++count;
-		}
-	}
-	return count;
-}
-
 void model_draw_list::build_uniform_buffer() {
 	GR_DEBUG_SCOPE("Build model uniform buffer");
 
 	TRACE_SCOPE(tracing::BuildModelUniforms);
 
-	const size_t warp_draws = count_hull_optics_draws(_elements, _keys);
+	const size_t warp_draws = _warpDrawCount;
 
 	// The second request can make the manager switch to a larger buffer, which leaves the first range in the retired
 	// one; asking for the first again lets both ranges come from the same buffer.
@@ -1797,13 +1797,16 @@ void model_render_glowpoint_bitmap(int point_num, const vec3d *pos, const matrix
 			if (pulse == 0.0f)
 				return;
 
-			float hull_image_brightness = 1.0f;
-			float hull_image_tint[3];
-			if (!model_alcubierre_follow_glow(Glowpoint_hull_optics, world_pnt, hull_image_brightness, hull_image_tint)) {
-				return;
+			std::optional<batching_tint_scope> hull_tint;
+			if (Glowpoint_hull_optics) {
+				float hull_image_brightness = 1.0f;
+				float tint[3];
+				if (!model_alcubierre_follow_glow(Glowpoint_hull_optics, world_pnt, hull_image_brightness, tint)) {
+					return;
+				}
+				pulse *= hull_image_brightness;
+				hull_tint.emplace(tint[0], tint[1], tint[2]);
 			}
-			pulse *= hull_image_brightness;
-			batching_tint_scope hull_tint(hull_image_tint[0], hull_image_tint[1], hull_image_tint[2]);
 
 			if ( IS_VEC_NULL(&world_norm) ) {
 				d = 1.0f;	//if given a nul vector then always show it
@@ -2391,11 +2394,14 @@ void model_queue_render_thrusters(const model_render_params *interp, const polym
 			}
 
 			float hull_image_brightness = 1.0f;
-			float hull_image_tint[3];
-			if (!model_alcubierre_follow_glow(interp->get_hull_optics(), world_pnt, hull_image_brightness, hull_image_tint)) {
-				continue;
+			std::optional<batching_tint_scope> hull_tint;
+			if (const auto* optics = interp->get_hull_optics()) {
+				float tint[3];
+				if (!model_alcubierre_follow_glow(optics, world_pnt, hull_image_brightness, tint)) {
+					continue;
+				}
+				hull_tint.emplace(tint[0], tint[1], tint[2]);
 			}
-			batching_tint_scope hull_tint(hull_image_tint[0], hull_image_tint[1], hull_image_tint[2]);
 
 			vm_vec_sub(&tempv, &View_position, &world_pnt);
 			vm_vec_normalize(&tempv);

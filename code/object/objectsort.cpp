@@ -381,55 +381,6 @@ void obj_render_alcubierre_hulls()
 	gr_clear_states();
 }
 
-// The first transit of a mission would otherwise build the forward model pipelines of a transiting hull (the model
-// program with the hull optics) on its first frame. Once per mission, on its first rendered frame, one draw of each
-// loaded ship class with an empty hull image (no lattice point has an image, so no fragment is kept) makes the
-// renderer build them. The models sit behind the camera, so nothing reaches the screen.
-static bool Alcubierre_hulls_prewarmed = false;
-
-void obj_render_prewarm_reset()
-{
-	Alcubierre_hulls_prewarmed = false;
-}
-
-void obj_prewarm_alcubierre_hulls()
-{
-	if (Alcubierre_hulls_prewarmed || !shipfx_alcubierre_possible()) {
-		return;
-	}
-	Alcubierre_hulls_prewarmed = true;
-
-	static AlcubierreHullOptics empty_optics;
-	SCP_vector<int> models;
-	for (const ship_info& sip : Ship_info) {
-		if (sip.model_num >= 0 && std::find(models.begin(), models.end(), sip.model_num) == models.end()) {
-			models.push_back(sip.model_num);
-		}
-	}
-	if (models.empty()) {
-		return;
-	}
-	GR_DEBUG_SCOPE("Prewarm Alcubierre hulls");
-	model_draw_list scene;
-	scene.init();
-	for (int model_num : models) {
-		vec3d position;
-		vm_vec_scale_add(&position, &Eye_position, &Eye_matrix.vec.fvec, -(model_get_radius(model_num) + 100.0f));
-		model_render_params render_info;
-		render_info.set_hull_optics(&empty_optics);
-		render_info.set_flags(MR_FULL_DETAIL);
-		model_render_queue(&render_info, &scene, model_num, &vmd_identity_matrix, &position);
-	}
-	scene.init_render();
-	gr_reset_lighting();
-	scene.render_all();
-	gr_zbuffer_set(ZBUFFER_TYPE_READ);
-	gr_zbias(0);
-	gr_set_cull(0);
-	gr_set_fill_mode(GR_FILL_MODE_SOLID);
-	gr_clear_states();
-}
-
 void obj_render_queue_all()
 {
 	GR_DEBUG_SCOPE("Render all objects");
@@ -450,7 +401,8 @@ void obj_render_queue_all()
 
 	scene.init();
 
-	// Alcubierre transits solve their hull image for this camera before anything is queued.
+	// Keep a per-frame gate so stock objects never query the warp registry.
+	const bool has_transits = shipfx_alcubierre_has_transits();
 	shipfx_alcubierre_prepare_frame();
 
 	bool full_neb = is_full_nebula();
@@ -460,7 +412,9 @@ void obj_render_queue_all()
             objp->flags.remove(Object::Object_Flags::Was_rendered);
 
 			// An Alcubierre hull or bubble is drawn away from its true position.
-			if ( !obj_in_view_cone(objp) && !fireball_is_alcubierre(objp) && !shipfx_alcubierre_optics_active(objp) ) {
+			const bool forward_hull = has_transits && shipfx_alcubierre_optics_active(objp);
+			if (!obj_in_view_cone(objp) && !forward_hull &&
+			    !(has_transits && fireball_is_alcubierre(objp))) {
 				continue;
 			}
 
@@ -475,7 +429,7 @@ void obj_render_queue_all()
 			}
 
 
-			if ( shipfx_alcubierre_optics_active(objp) ) {
+			if (forward_hull) {
 				objp->flags.set(Object::Object_Flags::Was_rendered);
 				Alcubierre_hull_objects.push_back(objp);
 				continue;
@@ -515,7 +469,6 @@ void obj_render_queue_all()
 
 	gr_reset_lighting();
 
-	obj_prewarm_alcubierre_hulls();
 
 	// Transiting hulls are drawn into the scene here, so that the transparent meshes, particles, beams and glows
 	// drawn after this point lie over them, and the scene copy that the bubble lensing reads carries their mark.

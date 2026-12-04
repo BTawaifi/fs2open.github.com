@@ -53,6 +53,7 @@ color Default_fs2_effect_wireframe_color;
 int Default_fs2_effect_grid_density;
 int Default_fiction_viewer_ui;
 bool Enable_external_shaders;
+bool Enable_alcubierre_interfaces;
 bool Enable_external_default_scripts;
 DefaultDetailPreset Default_detail_preset;
 bool Full_color_head_anis;
@@ -243,6 +244,10 @@ void parse_mod_table(const char *filename)
 		{
 			// start parsing
 			optional_string("#GAME SETTINGS");
+
+			if (optional_string("$Enable Alcubierre Interfaces:")) {
+				stuff_boolean(&Enable_alcubierre_interfaces);
+			}
 
 			if (optional_string("$Minimum version:") || optional_string("$Target Version:")) {
 				Targeted_version = gameversion::parse_version();
@@ -1897,6 +1902,7 @@ void mod_table_reset()
 	Default_overhead_ship_style = OH_TOP_VIEW;
 	Default_fiction_viewer_ui = -1;
 	Enable_external_shaders = false;
+	Enable_alcubierre_interfaces = false;
 	Enable_external_default_scripts = false;
 	Default_detail_preset = DefaultDetailPreset::VeryHigh; // "very high" seems a reasonable default in 2012 -zookeeper
 	Full_color_head_anis = false;

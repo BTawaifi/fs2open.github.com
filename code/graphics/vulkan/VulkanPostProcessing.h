@@ -41,7 +41,6 @@ struct PostProcessContext {
 	// Shared samplers for post-processing texture reads
 	vk::Sampler linearSampler;   // maxLod=0
 	vk::Sampler mipmapSampler;   // mipmap support (bloom)
-	vk::Sampler lensSampler;     // every mip level (the warp bubble lens source)
 
 	// Per-draw scratch UBO ring shared by all fullscreen effect passes.
 	// Per-frame-in-flight regions (see PerFrameUboRing) so the CPU never
@@ -1382,6 +1381,8 @@ private:
 	RenderTarget m_sceneDepthCopy;  // Samplable copy of scene depth (for soft particles)
 	RenderTarget m_sceneDepthBackup; // Scene depth parked across the cockpit render (transfer only)
 	RenderTarget m_sceneEffect;     // RGBA16F effect/composite (snapshot of scene color)
+	mutable vk::Sampler m_lensSampler;       // created only for a visible warp bubble
+	mutable bool m_lensSamplerAttempted = false;
 	mutable RenderTarget m_lensSource;       // m_sceneEffect with a full mip chain, made when a warp bubble needs it
 	mutable uint32_t m_lensSourceLevels = 0;
 	mutable int m_lensSourceFrame = -1;

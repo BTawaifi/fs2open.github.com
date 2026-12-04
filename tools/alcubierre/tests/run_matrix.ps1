@@ -29,7 +29,10 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $repo = (Resolve-Path (Join-Path $here '..\..\..')).Path
 $OutRoot = [IO.Path]::GetFullPath($OutRoot, (Get-Location).Path)
-New-Item -ItemType Directory -Force $OutRoot | Out-Null
+New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
+if (Get-ChildItem -LiteralPath $OutRoot -Force | Select-Object -First 1) {
+    throw "Matrix output is not empty: $OutRoot. Choose a fresh OutRoot."
+}
 $runCase = Join-Path $here 'run_case.ps1'
 $modData = Join-Path $repo 'build\alcubierre-run\alcubierre-tests\data'
 $started = Get-Date
@@ -39,7 +42,7 @@ function Test-RunValid([string]$dir, [string]$exeKind, [string[]]$wantedEnv, [bo
     $run = Join-Path $dir 'run.txt'
     if (-not (Test-Path -LiteralPath $run)) { return 'INVALID: no run.txt' }
     $text = Get-Content -LiteralPath $run -Raw
-    if ($text -notmatch 'exit=0 killed=False') { $why += 'exit status or killed' }
+    if ($text -notmatch '\bexit=0 killed=False\b' -or $text -match '\btimed_out=True\b') { $why += 'exit status, killed or timeout' }
     $perf = Join-Path $dir 'perf.csv'
     if (-not (Test-Path -LiteralPath $perf) -or (Get-Content -LiteralPath $perf | Measure-Object).Count -lt 100) { $why += 'perf.csv missing or short' }
     if ($exeKind -eq 'new') {
@@ -77,16 +80,28 @@ foreach ($rep in 1..$Repeats) {
                     if ($EnvPairs.Count) { $p.EnvPairs = $EnvPairs }
                     if ($OverlayDir) { $p.OverlayDir = $OverlayDir }
                     if ($k[0] -eq 'old') { $p.OldTables = $true }
-                    try { $null = & $runCase @p } catch { Set-Content -LiteralPath (Join-Path $OutRoot "$tag.error.txt") -Value $_.Exception.Message }
                     $dir = Join-Path $OutRoot $tag
+                    $runnerError = $null
+                    try {
+                        $null = & $runCase @p
+                    } catch {
+                        $runnerError = $_
+                        Set-Content -LiteralPath (Join-Path $OutRoot "$tag.error.txt") -Value $_.Exception.Message
+                    }
                     $wanted = @("ALCUBIERRE_LENS_RES=$mode") + @($EnvPairs)
                     $v = 'INVALID: no run directory'
-                    if (Test-Path -LiteralPath $dir) {
+                    if ($runnerError) {
+                        $v = 'INVALID: runner error (see error.txt)'
+                    } elseif (Test-Path -LiteralPath $dir) {
                         $v = Test-RunValid $dir $k[0] $wanted ([bool]$OverlayDir)
-                        Set-Content -LiteralPath (Join-Path $dir 'valid.txt') -Value $v
                     }
+                    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+                    Set-Content -LiteralPath (Join-Path $dir 'valid.txt') -Value $v
                     Write-Host "$tag $v"
                     $rows++
+                    if ($runnerError -and $runnerError.Exception.Data['AlcOwnedProcessStillRunning']) {
+                        throw $runnerError
+                    }
                 }
             }
         }
@@ -95,3 +110,4 @@ foreach ($rep in 1..$Repeats) {
 $elapsed = [int]((Get-Date) - $started).TotalSeconds
 Set-Content -LiteralPath (Join-Path $OutRoot 'matrix-elapsed.txt') -Value "runs=$rows elapsed_s=$elapsed"
 & python (Join-Path $here 'matrix_summary.py') $OutRoot --target 16.7
+if ($LASTEXITCODE -ne 0) { throw "matrix_summary.py failed: $LASTEXITCODE" }

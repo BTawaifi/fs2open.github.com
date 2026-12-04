@@ -15,8 +15,10 @@ layout(location = 0) out vec4 fragOut0;
 layout(location = 0) in vec4 fragTexCoord;
 layout(location = 1) in vec4 fragColor;
 layout(location = 2) in float fragOffset;
+#ifdef FLAG_ALCUBIERRE
 layout(location = 3) in vec3 warpViewRay;
 layout(location = 4) in vec2 warpProj;
+#endif
 
 layout(set = 1, binding = 1) uniform sampler2DArray baseMap;
 layout(set = 1, binding = 4) uniform sampler2D depthMap;
@@ -29,8 +31,10 @@ layout(set = 0, binding = 3) uniform samplerCube alcEnvmap;
 in vec4 fragTexCoord;
 in vec4 fragColor;
 in float fragOffset;
+#ifdef FLAG_ALCUBIERRE
 in vec3 warpViewRay;
 in vec2 warpProj;
+#endif
 
 uniform sampler2DArray baseMap;
 uniform sampler2D depthMap;
@@ -50,6 +54,8 @@ uniform genericData {
 	float window_width;
 	float window_height;
 	float use_offset;
+
+#ifdef FLAG_ALCUBIERRE
 	float warp_bubble;
 
 	vec4 warp_anchor;
@@ -66,6 +72,7 @@ uniform genericData {
 	vec4 warp_buf_b;   // x bubble clock of the turn-on, y of the turn-off
 	vec4 warp_buf_c[32]; // defender centre at bubble clock - age[k], relative to the field-frame origin; w matched flow
 	vec4 warp_buf_t;     // x age in seconds of the last of the fine samples (the first 20 are equally spaced from age 0 to it, the other 12 up to warp_buf_a.w)
+#endif
 };
 
 

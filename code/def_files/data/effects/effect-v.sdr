@@ -25,7 +25,9 @@ layout(std140, set = 2, binding = 0) uniform genericData {
 	int linear_depth;
 	int srgb;
 	int blend_alpha;
+#ifdef FLAG_ALCUBIERRE_LAYER
 	int layer_filter;
+#endif
 	mat4 velocityViewProj;
 	mat4 velocityPrevViewProj;
 	vec2 velocityUvScale;

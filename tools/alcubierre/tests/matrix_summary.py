@@ -78,7 +78,9 @@ def main():
         if not m or not os.path.isdir(d):
             continue
         vfile = os.path.join(d, 'valid.txt')
-        v = open(vfile).read().strip() if os.path.exists(vfile) else 'valid'
+        v = open(vfile).read().strip() if os.path.exists(vfile) else 'INVALID: no validity marker'
+        if os.path.exists(os.path.join(a.root, run + '.error.txt')):
+            v = 'INVALID: runner error (see error.txt)'
         if v != 'valid':
             invalid.append('%s %s' % (run, v))
             continue

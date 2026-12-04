@@ -488,7 +488,9 @@ void vulkan_render_primitives_particle(particle_material* material_info,
 			{nearestSampler, pp->getSceneDepthCopyView(), vk::ImageLayout::eShaderReadOnlyOptimal});
 	}
 
-	drawManager->setDistMapOverride(vulkan_entry_map_info(material_info));
+	if (material_info->get_layer_filter() != 0) {
+		drawManager->setDistMapOverride(vulkan_entry_map_info(material_info));
+	}
 	drawManager->renderPrimitivesParticle(material_info, prim_type, layout, offset, n_verts, buffer_handle);
 
 	// Clear the override
@@ -523,25 +525,29 @@ void vulkan_render_primitives_distortion(distortion_material* material_info,
 		}
 	}
 
-	// Set effect_distort_data GenericData UBO
-	{
-		auto buffer = gr_get_uniform_buffer(uniform_block_type::GenericData, 1,
-		                                     sizeof(graphics::generic_data::effect_distort_data));
-		auto* data = buffer.aligner().addTypedElement<graphics::generic_data::effect_distort_data>();
-
-		data->window_width  = static_cast<float>(getStateTracker()->getRenderArea().width);
+	const auto set_distortion_base = [&](auto* data) {
+		data->window_width = static_cast<float>(getStateTracker()->getRenderArea().width);
 		data->window_height = static_cast<float>(getStateTracker()->getRenderArea().height);
-		data->use_offset    = material_info->get_thruster_rendering() ? 1.0f : 0.0f;
-		data->warp_bubble   = 0.0f;
-		if (const auto* bubble = material_info->get_warp_bubble()) {
-			data->warp_bubble = 1.0f;
-			graphics::uniforms::convert_warp_bubble(data, *bubble, *material_info);
-			data->warp_misc.xyzw.z = (environment.imageView && graphics::uniforms::warp_environment_usable()) ? 1.0f : 0.0f;
-		}
-
+		data->use_offset = material_info->get_thruster_rendering() ? 1.0f : 0.0f;
+	};
+	if (const auto* bubble = material_info->get_warp_bubble()) {
+		using Data = graphics::generic_data::effect_distort_data;
+		auto buffer = gr_get_uniform_buffer(uniform_block_type::GenericData, 1, sizeof(Data));
+		auto* data = buffer.aligner().addTypedElement<Data>();
+		set_distortion_base(data);
+		data->warp_bubble = 1.0f;
+		graphics::uniforms::convert_warp_bubble(data, *bubble, *material_info);
+		data->warp_misc.xyzw.z = (environment.imageView && graphics::uniforms::warp_environment_usable()) ? 1.0f : 0.0f;
 		buffer.submitData();
-		gr_bind_uniform_buffer(uniform_block_type::GenericData, buffer.getBufferOffset(0),
-		                       sizeof(graphics::generic_data::effect_distort_data), buffer.bufferHandle());
+		gr_bind_uniform_buffer(uniform_block_type::GenericData, buffer.getBufferOffset(0), sizeof(Data), buffer.bufferHandle());
+	} else {
+		using Data = graphics::generic_data::effect_distort_stock_data;
+		auto buffer = gr_get_uniform_buffer(uniform_block_type::GenericData, 1, sizeof(Data));
+		auto* data = buffer.aligner().addTypedElement<Data>();
+		set_distortion_base(data);
+		data->pad = 0.0f;
+		buffer.submitData();
+		gr_bind_uniform_buffer(uniform_block_type::GenericData, buffer.getBufferOffset(0), sizeof(Data), buffer.bufferHandle());
 	}
 
 	// Set scene color override (binding 5) — snapshot of scene color for distortion sampling
@@ -636,7 +642,9 @@ void vulkan_render_primitives_batched(batched_bitmap_material* material_info,
 	                       sizeof(graphics::generic_data::batched_data), buffer.bufferHandle());
 
 	auto* drawManager = getDrawManager();
-	drawManager->setDistMapOverride(vulkan_entry_map_info(material_info));
+	if (material_info->get_layer_filter() != 0) {
+		drawManager->setDistMapOverride(vulkan_entry_map_info(material_info));
+	}
 	drawManager->renderPrimitivesBatched(material_info, prim_type, layout, offset, n_verts, buffer_handle);
 	drawManager->clearDistortionOverrides();
 }

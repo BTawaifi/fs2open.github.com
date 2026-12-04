@@ -1084,8 +1084,11 @@ static constexpr int ENTRY_MAP_TEXTURE_UNIT = 12;
 
 static void opengl_tnl_bind_entry_map(const material* material_info)
 {
+	if (material_info->get_layer_filter() == 0) {
+		return;
+	}
 	Current_shader->program->Uniforms.setTextureUniform("alcEntryMap", ENTRY_MAP_TEXTURE_UNIT);
-	if (material_info->get_layer_filter() == 0 || material_info->get_layer_map() < 0) {
+	if (material_info->get_layer_map() < 0) {
 		return;
 	}
 	float u_scale = 1.0f;
@@ -1161,31 +1164,36 @@ void opengl_tnl_set_material_distortion(distortion_material* material_info)
 	Current_shader->program->Uniforms.setTextureUniform("depthMap", 1);
 
 	// A bubble reads the environment cubemap for light that comes from outside the render target.
-	Current_shader->program->Uniforms.setTextureUniform("alcEnvmap", 4);
 	bool environment_bound = false;
-	if (material_info->get_warp_bubble() != nullptr && ENVMAP > 0) {
-		float u_scale, v_scale;
-		uint32_t array_index;
-		environment_bound = gr_opengl_tcache_set(ENVMAP, TCACHE_TYPE_CUBEMAP, &u_scale, &v_scale, &array_index, 4) != 0;
+	if (material_info->get_warp_bubble() != nullptr) {
+		Current_shader->program->Uniforms.setTextureUniform("alcEnvmap", 4);
+		if (ENVMAP > 0) {
+			float u_scale, v_scale;
+			uint32_t array_index;
+			environment_bound = gr_opengl_tcache_set(ENVMAP, TCACHE_TYPE_CUBEMAP, &u_scale, &v_scale, &array_index, 4) != 0;
+		}
 	}
 
-	opengl_set_generic_uniform_data<graphics::generic_data::effect_distort_data>(
-		[&](graphics::generic_data::effect_distort_data* data) {
-			data->window_width  = (float)gr_screen.max_w;
-			data->window_height = (float)gr_screen.max_h;
-
-			data->warp_bubble = 0.0f;
-			if (const auto* bubble = material_info->get_warp_bubble()) {
+	const auto set_distortion_base = [&](auto* data) {
+		data->window_width = static_cast<float>(gr_screen.max_w);
+		data->window_height = static_cast<float>(gr_screen.max_h);
+		data->use_offset = material_info->get_thruster_rendering() ? 1.0f : 0.0f;
+	};
+	if (const auto* bubble = material_info->get_warp_bubble()) {
+		opengl_set_generic_uniform_data<graphics::generic_data::effect_distort_data>(
+			[&](graphics::generic_data::effect_distort_data* data) {
+				set_distortion_base(data);
 				data->warp_bubble = 1.0f;
 				graphics::uniforms::convert_warp_bubble(data, *bubble, *material_info);
 				data->warp_misc.xyzw.z = (environment_bound && graphics::uniforms::warp_environment_usable()) ? 1.0f : 0.0f;
-			}
-			if (material_info->get_thruster_rendering()) {
-				data->use_offset = 1.0f;
-			} else {
-				data->use_offset = 0.0f;
-			}
-		});
+			});
+	} else {
+		opengl_set_generic_uniform_data<graphics::generic_data::effect_distort_stock_data>(
+			[&](graphics::generic_data::effect_distort_stock_data* data) {
+				set_distortion_base(data);
+				data->pad = 0.0f;
+			});
+	}
 
 	Current_shader->program->Uniforms.setTextureUniform("frameBuffer", 2);
 	const GLuint lens_source = material_info->get_warp_bubble() != nullptr ? gr_opengl_get_lens_source_texture() : 0;

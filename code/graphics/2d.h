@@ -274,6 +274,7 @@ enum shader_type {
 
 // Shader flags
 #define SDR_FLAG_PARTICLE_POINT_GEN			(1<<0)
+#define SDR_FLAG_EFFECT_LAYERING			(1<<1)
 
 #define SDR_FLAG_DISTORT_ALCUBIERRE		(1<<0)
 

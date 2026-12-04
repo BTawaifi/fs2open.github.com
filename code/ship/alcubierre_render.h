@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "globalincs/pstypes.h"
+#include "globalincs/systemvars.h"
 #include "math/vecmat.h"
 #include "ship/alcubierre_metric.h"
 
@@ -190,7 +191,16 @@ inline bool alcubierre_read_counters_flag()
 inline bool alcubierre_counters_enabled()
 {
 	static const bool enabled = alcubierre_read_counters_flag();
-	return enabled;
+	return enabled && !(Game_mode & GM_MULTIPLAYER);
+}
+
+inline bool alcubierre_collect_creation_counts()
+{
+	static const bool perf_file = [] {
+		const char* path = std::getenv("ALCUBIERRE_PERF_FILE");
+		return path && *path;
+	}();
+	return !(Game_mode & GM_MULTIPLAYER) && (perf_file || alcubierre_counters_enabled());
 }
 
 inline double alcubierre_read_fixed_step()
@@ -221,14 +231,18 @@ inline std::atomic<unsigned>& alcubierre_creation_counter()
 class AlcubierreCreationNote {
   public:
 	AlcubierreCreationNote(const char* kind, const char* what)
-		: m_kind(kind), m_what(what), m_start(std::chrono::steady_clock::now())
+		: m_kind(kind), m_what(what), m_count(alcubierre_collect_creation_counts()), m_log(alcubierre_counters_enabled()),
+		  m_start(m_log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{})
 	{
 	}
 
 	~AlcubierreCreationNote()
 	{
+		if (!m_count) {
+			return;
+		}
 		const unsigned number = ++alcubierre_creation_counter();
-		if (alcubierre_counters_enabled()) {
+		if (m_log && !(Game_mode & GM_MULTIPLAYER)) {
 			const auto now = std::chrono::steady_clock::now();
 			char text[256];
 			snprintf(text, sizeof(text), "Alcubierre creation %u: %s %s, %lld us", number, m_kind, m_what,
@@ -244,17 +258,21 @@ class AlcubierreCreationNote {
   private:
 	const char* m_kind;
 	const char* m_what;
+	bool m_count;
+	bool m_log;
 	std::chrono::steady_clock::time_point m_start;
 };
 
 // With the counters on, logs a step of the lens draw that took more than 20 ms (which of them a frame hitch is spent in).
 class AlcubierreSlowStep {
   public:
-	explicit AlcubierreSlowStep(const char* what) : m_what(what), m_start(std::chrono::steady_clock::now()) {}
+	explicit AlcubierreSlowStep(const char* what)
+		: m_what(what), m_enabled(alcubierre_counters_enabled()),
+		  m_start(m_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
 
 	~AlcubierreSlowStep()
 	{
-		if (!alcubierre_counters_enabled()) {
+		if (!m_enabled || (Game_mode & GM_MULTIPLAYER)) {
 			return;
 		}
 		const long long us = static_cast<long long>(
@@ -272,6 +290,7 @@ class AlcubierreSlowStep {
 
   private:
 	const char* m_what;
+	bool m_enabled;
 	std::chrono::steady_clock::time_point m_start;
 };
 

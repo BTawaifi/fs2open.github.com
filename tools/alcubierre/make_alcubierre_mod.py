@@ -6,6 +6,7 @@ Needs an FSO build with the Alcubierre warp. Sources are mod folders, .vp files 
 ships.tbl and *-shp.tbm (#Ship Classes only). The output mod holds:
 
   data/tables/!alcubierre-<name>-shp.tbm   one +nocreate block per class (the '!' makes it parse last)
+  data/tables/!alcubierre-<name>-mod.tbm   interface opt-in for the metric buffer
   data/tables/alcubierre-fbl.tbm           the bubble fireball
   data/tables/alcubierre-snd.tbm           the charge and release sounds
   data/sounds/alcubierre_*.wav
@@ -31,10 +32,10 @@ SUPPORT_FILES = (
 )
 
 WARP_LINES = (
-    "$Warpin type: Alcubierre",
+    "$Warpin type: FSO::Alcubierre",
     "$Warpin Start Sound: alcubierre_charge",
     "$Warpin End Sound: alcubierre_release",
-    "$Warpout type: Alcubierre",
+    "$Warpout type: FSO::Alcubierre",
     "$Warpout Start Sound: alcubierre_charge",
     "$Warpout End Sound: alcubierre_release",
 )
@@ -52,14 +53,16 @@ DEFAULT_CAPACITY = 400
 
 # Fallback when no source gives the class a type flag: the FreeSpace class prefix (GTF, SB, GVCv, ...).
 NAME_CAPACITY = (
-    (re.compile(r"^(GT|GV|PV|NT|S)F$"), 40),
-    (re.compile(r"^(GT|GV|PV|S)B$"), 60),
-    (re.compile(r"^(GT|GV|PV|S)D$"), 2600),
-    (re.compile(r"^(GT|GV|PV|S)(C|Cv)$"), 800),
+    (re.compile(r"^(GT|GV|PV|NT|S)F$", re.I | re.ASCII), 40),
+    (re.compile(r"^(GT|GV|PV|S)B$", re.I | re.ASCII), 60),
+    (re.compile(r"^(GT|GV|PV|S)D$", re.I | re.ASCII), 2600),
+    (re.compile(r"^(GT|GV|PV|S)(C|Cv)$", re.I | re.ASCII), 800),
 )
 
 BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
-FLAGS_FIELD = re.compile(r"^\$Flags:\s*\((.*?)\)", re.S | re.M)
+NAME_FIELD = re.compile(r"\$Name:\s*(.+)$", re.I | re.ASCII)
+FLAGS_FIELD = re.compile(r"^\$Flags:\s*\((.*?)\)", re.S | re.M | re.I | re.ASCII)
+BUFFER_FIELDS = re.compile(r"^\+(Capacity|Duration|Energy Drain|Lockout|Cooldown):", re.I | re.ASCII)
 QUOTED = re.compile(r'"([^"]*)"')
 
 
@@ -142,7 +145,7 @@ def class_blocks(text):
             continue
         if not in_classes:
             continue
-        match = re.match(r"\$Name:\s*(.+)$", stripped)
+        match = NAME_FIELD.match(stripped)
         if match:
             if name is not None:
                 yield name, "\n".join(block)
@@ -176,18 +179,28 @@ def capacity_from_name(name):
     return DEFAULT_CAPACITY
 
 
+def class_key(name):
+    # The engine drops one legacy demo marker and looks the name up case-insensitively.
+    return (name[1:] if name.startswith("@") else name).lower()
+
+
 def kept_buffer_lines(path):
-    """Returns {name: buffer lines} from an existing Alcubierre ship table, so hand-tuned buffers survive regeneration."""
+    """Returns {class key: buffer lines} so hand-tuned buffers survive regeneration."""
     with open(path, "rb") as f:
         text = f.read().decode("latin-1")
     kept = {}
     for name, block in class_blocks(text):
         lines = block.splitlines()
-        starts = [i for i, line in enumerate(lines) if line.startswith("$Alcubierre Buffer:")]
+        starts = [i for i, line in enumerate(lines) if line.lower().startswith("$alcubierre buffer:")]
         if starts:
             buffer = [lines[starts[0]]]
-            buffer.extend(line for line in lines[starts[0] + 1:] if line.startswith("+"))
-            kept[name] = buffer
+            for line in lines[starts[0] + 1:]:
+                if not line:
+                    continue
+                if not BUFFER_FIELDS.match(line):
+                    break
+                buffer.append(line)
+            kept[class_key(name)] = buffer
     return kept
 
 
@@ -195,7 +208,7 @@ def collect_classes(sources, exclude):
     """Returns ({name: capacity}, {name: 'flags', 'base' or 'name'}, [(label, count)]).
 
     The first source that gives a class a type flag wins; a 'Base#variant' class without one takes the base class's."""
-    order = []
+    names = {}
     typed = {}
     scanned = []
     for source in sources:
@@ -205,20 +218,19 @@ def collect_classes(sources, exclude):
                 if any(pattern.search(name) for pattern in exclude):
                     continue
                 count += 1
-                if name not in typed:
-                    order.append(name)
-                    typed[name] = None
-                if typed[name] is None:
-                    typed[name] = capacity_from_flags(type_flags(block))
+                key = class_key(name)
+                names.setdefault(key, name)
+                if typed.get(key) is None:
+                    typed[key] = capacity_from_flags(type_flags(block))
             scanned.append((label, count))
     capacities = {}
     rule = {}
-    for name in order:
-        base = name.split("#", 1)[0].rstrip()
-        if typed[name] is not None:
-            capacities[name] = typed[name]
+    for key, name in names.items():
+        base = key.split("#", 1)[0].rstrip()
+        if typed[key] is not None:
+            capacities[name] = typed[key]
             rule[name] = "flags"
-        elif base != name and typed.get(base) is not None:
+        elif base != key and typed.get(base) is not None:
             capacities[name] = typed[base]
             rule[name] = "base"
         else:
@@ -239,8 +251,8 @@ def ship_table_text(capacities, buffer, kept):
         lines.append(f"$Name: {name}")
         lines.append("+nocreate")
         lines.extend(WARP_LINES)
-        if buffer and name in kept:
-            lines.extend(kept[name])
+        if buffer and class_key(name) in kept:
+            lines.extend(kept[class_key(name)])
         elif buffer:
             lines.extend(("$Alcubierre Buffer: YES", f"+Capacity: {capacity}", "+Duration: 4",
                           "+Energy Drain: 20", "+Lockout: 25"))
@@ -249,9 +261,16 @@ def ship_table_text(capacities, buffer, kept):
     return "\n".join(lines) + "\n"
 
 
-def planned_files(out_dir, table_name, table_bytes):
+def planned_files(out_dir, name, table_bytes, buffer):
     """Returns [(destination, bytes)] for every file the mod needs."""
-    files = [(os.path.join(out_dir, "data", "tables", table_name), table_bytes)]
+    tables = os.path.join(out_dir, "data", "tables")
+    # A warp-only overlay must not turn off interfaces enabled by another mod.
+    interface_setting = "$Enable Alcubierre Interfaces: YES\n" if buffer else ""
+    mod_table = f"#GAME SETTINGS\n{interface_setting}#END\n".encode("ascii")
+    files = [
+        (os.path.join(tables, f"!alcubierre-{name}-shp.tbm"), table_bytes),
+        (os.path.join(tables, f"!alcubierre-{name}-mod.tbm"), mod_table),
+    ]
     for relative in SUPPORT_FILES:
         source = os.path.join(SUPPORT_DIR, relative)
         if not os.path.isfile(source):
@@ -320,11 +339,10 @@ def main():
     print_summary(capacities, rule, scanned)
     kept = kept_buffer_lines(args.keep) if args.keep else {}
     if kept:
-        print(f"  {sum(1 for name in capacities if name in kept)} buffer blocks kept from {args.keep}")
+        print(f"  {sum(1 for name in capacities if class_key(name) in kept)} buffer blocks kept from {args.keep}")
 
-    table_name = f"!alcubierre-{args.name}-shp.tbm"
     table_bytes = ship_table_text(capacities, not args.no_buffer, kept).encode("latin-1")
-    files = planned_files(args.out, table_name, table_bytes)
+    files = planned_files(args.out, args.name, table_bytes, not args.no_buffer)
     if args.dry_run:
         print("dry run: nothing written")
         return

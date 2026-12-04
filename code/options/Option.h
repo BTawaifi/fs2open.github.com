@@ -44,6 +44,8 @@ FLAG_LIST(OptionFlags) {
 	 * This can be useful if an option cannot accept float values.
 	 */
 	RangeTypeInteger = 2,
+	// Only expose this option when the active mod opts into the Alcubierre interfaces.
+	AlcubierreInterface = 3,
 
 	NUM_VALUES
 };
