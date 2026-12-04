@@ -58,11 +58,12 @@ restore phasing, add an exit snap, or change warp damage tuning.
   with CMake's backend definitions. Compiled and linked 14 representative
   stock/warp GLSL programs on Mesa OpenGL. Compiled 28 Vulkan shader
   stage/flag combinations to SPIR-V. These are not a GPU frame capture.
-- [ ] Full graphics-enabled build plus stock frame comparison and Vulkan
-  synchronization validation, including overlapping lenses, fallback
-  targets, and recovery after resize. The cloud image lacked X11 development
-  headers for the full combined build. Developer steps: [runtime smoke
-  checklist](tests/AUDIT_SMOKE.md).
+- [x] Full Linux Debug game build linked with both OpenGL and Vulkan enabled.
+  The linked executable returned valid launcher JSON. This only exercises the
+  launcher entry point; it does not initialize either renderer in a mission.
+- [ ] Stock frame comparison and Vulkan synchronization validation, including
+  overlapping lenses, fallback targets, and recovery after resize. Developer
+  steps: [runtime smoke checklist](tests/AUDIT_SMOKE.md).
 
 ## Reviewer order
 
@@ -74,4 +75,7 @@ and documentation are separate. Treat these as an ordered series, not as
 independent gameplay patches. See the narrowly scoped upstream
 [turret operator PR](https://github.com/scp-fs2open/fs2open.github.com/pull/8173)
 and the [slot reorder PR](https://github.com/scp-fs2open/fs2open.github.com/pull/7715)
-for the specific integration boundaries used here.
+for the specific integration boundaries used here. The author's earlier
+[damage-hook PR](https://github.com/scp-fs2open/fs2open.github.com/pull/7894)
+and [tools-only batch-runner PR](https://github.com/scp-fs2open/fs2open.github.com/pull/7898)
+also illustrate keeping the engine API and tooling separate.
