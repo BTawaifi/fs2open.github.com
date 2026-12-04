@@ -92,6 +92,7 @@ enum GS_EVENT {
 	GS_EVENT_SCRIPTING_MISSION,
 	GS_EVENT_INGAME_OPTIONS,
 	GS_EVENT_PLAYER_WARPOUT_FAILED, // interrupted effect; also releases forced warp control
+	GS_EVENT_PLAYER_WARPOUT_INTERCEPTED, // metric buffer ended this departure
 
 	GS_NUM_EVENTS    // Last one++
 };

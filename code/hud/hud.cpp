@@ -174,6 +174,7 @@ static objective_display_info Objective_display;
 static int Subspace_notify_active;
 static int Objective_notify_active;
 static int HUD_abort_subspace_timer = 1;
+static bool HUD_subspace_intercepted = false;
 
 static hud_subsys_info	Pl_hud_subsys_info[SUBSYSTEM_MAX];
 static int					Pl_hud_next_flash_timestamp;
@@ -1551,6 +1552,7 @@ void HUD_init()
 
 	throttle_sound_check_id = timestamp(THROTTLE_SOUND_CHECK_INTERVAL);
 	HUD_abort_subspace_timer = 1;
+	HUD_subspace_intercepted = false;
 	Hud_last_can_target = 1;
 	Hud_can_target_timer = 1;
 	last_percent_throttle = 0.0f;
@@ -4039,11 +4041,15 @@ void HudGaugeObjectiveNotify::renderSubspace(bool config)
 		return;
 	}
 
+	const bool intercepted = warp_aborted && HUD_subspace_intercepted;
+
 	// Blit the background	
 	setGaugeColor(HUD_C_NONE, config);
 	renderBitmap(Objective_display_gauge.first_frame, x, y, scale, config);
 
-	if (!config) {
+	if (intercepted) {
+		setGaugeColor(HUD_C_BRIGHT);
+	} else if (!config) {
 		startFlashNotify();
 		maybeFlashNotify() ? setGaugeColor(HUD_C_BRIGHT) : setGaugeColor();
 	} else {
@@ -4053,9 +4059,11 @@ void HudGaugeObjectiveNotify::renderSubspace(bool config)
 	int w, h;
 	bm_get_info(Objective_display_gauge.first_frame, &w, &h);
 
-	renderStringAlignCenter(x, y + fl2i(Subspace_text_offset_y * scale), fl2i(w * scale), XSTR( "subspace drive", 233), scale, config);
+	renderStringAlignCenter(x, y + fl2i(Subspace_text_offset_y * scale), fl2i(w * scale),
+		intercepted ? XSTR("warp", -1) : XSTR("subspace drive", 233), scale, config);
 	if ( warp_aborted ) {
-		renderStringAlignCenter(x, y + fl2i(Subspace_text_val_offset_y * scale), fl2i(w * scale), XSTR("aborted", 225), scale, config);
+		renderStringAlignCenter(x, y + fl2i(Subspace_text_val_offset_y * scale), fl2i(w * scale),
+			intercepted ? XSTR("intercepted", -1) : XSTR("aborted", 225), scale, config);
 	} else {
 		renderStringAlignCenter(x, y + fl2i(Subspace_text_val_offset_y * scale), fl2i(w * scale), XSTR("engaged", 234), scale, config);
 	}
@@ -4209,7 +4217,22 @@ void HudGaugeObjectiveNotify::renderObjective(bool config)
 
 void hud_subspace_notify_abort()
 {
+	HUD_subspace_intercepted = false;
 	HUD_abort_subspace_timer = timestamp(1500);
+}
+
+void hud_subspace_notify_intercepted()
+{
+	HUD_subspace_intercepted = true;
+	HUD_abort_subspace_timer = timestamp(1500);
+	hud_start_subspace_notify();
+	const auto sound = gamesnd_get_by_name("alcubierre_intercept");
+	if (sound.isValid()) {
+		snd_play(gamesnd_get_game_sound(sound));
+	} else {
+		// Existing mods may not include the quieter custom sound yet.
+		snd_play(gamesnd_get_game_sound(GameSounds::PLAYER_WARP_FAIL), 0.0f, 0.4f);
+	}
 }
 
 void hud_stop_subspace_notify()

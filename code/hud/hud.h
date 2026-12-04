@@ -192,6 +192,7 @@ void	hud_show_target_model();
 void	hud_show_voice_status();
 
 void	hud_subspace_notify_abort();
+void hud_subspace_notify_intercepted();
 
 // render multiplayer text message currently being entered if any
 void hud_maybe_render_multi_text();

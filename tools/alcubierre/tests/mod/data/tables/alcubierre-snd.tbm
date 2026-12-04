@@ -8,4 +8,9 @@ $Name: alcubierre_release
 +Filename: alcubierre_release.wav
 +Preload: Yes
 +Volume: 0.65
+
+$Name: alcubierre_intercept
++Filename: alcubierre_intercept.wav
++Preload: Yes
++Volume: 0.65
 #Game Sounds End

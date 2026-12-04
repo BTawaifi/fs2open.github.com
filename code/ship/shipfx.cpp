@@ -22,6 +22,7 @@
 #include "gamesnd/gamesnd.h"
 #include "graphics/matrix.h"
 #include "graphics/shadows.h"
+#include "hud/hud.h"
 #include "hud/hudmessage.h"
 #include "io/timer.h"
 #include "lighting/lighting.h"
@@ -828,11 +829,14 @@ WarpoutStartResult shipfx_warpout_start(object* objp)
 	return result;
 }
 
+enum class AlcubierreInterruption { Failed, MetricBuffer };
+
 // Recovery must leave neither player controls nor the NPC waiting for a vanished effect.
-static void shipfx_recover_interrupted_alcubierre_departure(object* objp)
+static void shipfx_recover_interrupted_alcubierre_departure(object* objp, AlcubierreInterruption reason)
 {
 	if (objp == Player_obj && Player && Player->control_mode != PCM_NORMAL) {
-		gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+		gameseq_post_event(reason == AlcubierreInterruption::MetricBuffer ?
+			GS_EVENT_PLAYER_WARPOUT_INTERCEPTED : GS_EVENT_PLAYER_WARPOUT_FAILED);
 	} else if (objp != Player_obj) {
 		const auto ai_index = Ships[objp->instance].ai_index;
 		if (ai_index >= 0) {
@@ -844,10 +848,11 @@ static void shipfx_recover_interrupted_alcubierre_departure(object* objp)
 		}
 	}
 }
-static void shipfx_interrupt_alcubierre_warpout(object* objp)
+static void shipfx_interrupt_alcubierre_warpout(object* objp,
+	AlcubierreInterruption reason = AlcubierreInterruption::Failed)
 {
 	shipfx_abort_warpout(objp);
-	shipfx_recover_interrupted_alcubierre_departure(objp);
+	shipfx_recover_interrupted_alcubierre_departure(objp, reason);
 }
 
 void shipfx_warpout_frame( object *objp, float frametime )
@@ -6302,9 +6307,13 @@ static void alcubierre_buffer_drop_transits(const SCP_vector<int>& dropouts)
 			if (abortable) {
 				attacker_ship.warpin_effect->warpAbort();
 				shipfx_actually_warpin(&attacker_ship, attacker);
+				// Early arrival is already complete here; it does not go through departure control recovery.
+				if (attacker == Player_obj && Player && !attacker->flags[Object::Object_Flags::Should_be_dead]) {
+					hud_subspace_notify_intercepted();
+				}
 			}
 		} else {
-			shipfx_interrupt_alcubierre_warpout(attacker);
+			shipfx_interrupt_alcubierre_warpout(attacker, AlcubierreInterruption::MetricBuffer);
 		}
 	}
 }
@@ -7568,7 +7577,7 @@ int WE_Alcubierre::warpEnd()
 			if (auto* finished = alcubierre_find(completed_transit_id)) {
 				alcubierre_clear_proxies(*finished);
 			}
-			shipfx_recover_interrupted_alcubierre_departure(live);
+			shipfx_recover_interrupted_alcubierre_departure(live, AlcubierreInterruption::Failed);
 		}
 		alcubierre_notify_transition(live, arriving, false);
 	}

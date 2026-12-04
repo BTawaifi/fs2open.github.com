@@ -43,6 +43,10 @@ The buffer is the countermeasure to the warp. When the wall of someone's warp bu
 hull and can tear it apart. A braced buffer cancels the warp field locally for about 4 seconds, so the wall passes with
 little or no damage. A warp still forming on top of a braced ship is cut off.
 
+An intercepted player warp gets a short cockpit cue and a steady **Warp intercepted** notification. The cue doesn’t apply
+damage or add a control lockout; an actual hull collision can still damage or destroy the ship. A graze or overload alone
+does not play the cue.
+
 - **Cost.** While braced and under a wall, the ship loses weapon energy and afterburner fuel. If the wall needs more than
   the buffer's capacity, the buffer weakens, damages the engines, and buffer **and warp** lock out for 25 s.
 - **While braced or locked out you cannot warp.** The warp key then says
@@ -110,7 +114,9 @@ python D:\Games\FreespaceOpen\src\fs2open\tools\alcubierre\make_alcubierre_mod.p
 - **Sources** are mod folders, `.vp` files or table files, in the same order as the `-mod` list (highest priority first).
   Add `.` (the FreeSpace 2 folder) for the retail ships. A folder contributes its own `.vp` files and `data/tables`.
 - **Output** (`--out` folder): `data/tables/!alcubierre-<name>-shp.tbm` (one `+nocreate` block per class),
-  `alcubierre-fbl.tbm` (the bubble), `alcubierre-snd.tbm` and the two warp sounds.
+  `alcubierre-fbl.tbm` (the bubble), `alcubierre-snd.tbm` and the three warp sounds.
+- **Updating an existing overlay:** copy the updated `alcubierre-snd.tbm` and `alcubierre_intercept.wav` from the demo,
+  or regenerate it. Without those assets, the engine uses the existing warp-failure sound at reduced volume.
 - **Load it first:** `-mod alcubierre-mymod,MyMod-1.0,MVPS-5.0.3`. In Knossos, make it a mod that depends on the target mod.
 
 | Option | Effect |

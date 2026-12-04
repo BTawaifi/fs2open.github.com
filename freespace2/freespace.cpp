@@ -5361,6 +5361,7 @@ void game_process_event( int current_state, int event )
 			}
 			break;
 
+		case GS_EVENT_PLAYER_WARPOUT_INTERCEPTED:
 		case GS_EVENT_PLAYER_WARPOUT_FAILED:
 			// Failure is queued. Lua can replace the interrupted departure before the queue drains.
 			// A live replacement keeps control; a stale Alcubierre flag without a transit does not.
@@ -5374,17 +5375,21 @@ void game_process_event( int current_state, int event )
 		case GS_EVENT_PLAYER_WARPOUT_STOP:
 			if ( Player->control_mode != PCM_NORMAL )	{
 				// An intact forced jump cannot be cancelled. A failed one must never strand controls.
-				if (!Warpout_forced || event == GS_EVENT_PLAYER_WARPOUT_FAILED) {
+				if (!Warpout_forced || event != GS_EVENT_PLAYER_WARPOUT_STOP) {
 					shipfx_abort_warpout(Player_obj);
 					Warpout_forced = 0;
 					Player->control_mode = PCM_NORMAL;
 					Viewer_mode = Player->saved_viewer_mode;
-					hud_subspace_notify_abort();
+					if (Warpout_sound.isValid()) {
+						snd_stop(Warpout_sound);
+						Warpout_sound = sound_handle::invalid();
+					}
+					if (event == GS_EVENT_PLAYER_WARPOUT_INTERCEPTED) {
+						hud_subspace_notify_intercepted();
+					} else {
+						hud_subspace_notify_abort();
+					}
 					mprintf(( "Player put back to normal mode.\n" ));
-				    if (Warpout_sound.isValid()) {
-					    snd_stop( Warpout_sound );
-					    Warpout_sound = sound_handle::invalid();
-				    }
 				}
 			}
 			break;

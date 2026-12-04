@@ -29,6 +29,7 @@ SUPPORT_FILES = (
     os.path.join("tables", "alcubierre-snd.tbm"),
     os.path.join("sounds", "alcubierre_charge.wav"),
     os.path.join("sounds", "alcubierre_release.wav"),
+    os.path.join("sounds", "alcubierre_intercept.wav"),
 )
 
 WARP_LINES = (
