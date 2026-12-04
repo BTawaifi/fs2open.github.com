@@ -1,5 +1,6 @@
 #pragma once
 #include "globalincs/globals.h"
+#include "globalincs/pstypes.h"
 
 struct FredShipSlotConfig
 {
