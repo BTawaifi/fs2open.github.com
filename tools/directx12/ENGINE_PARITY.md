@@ -1,0 +1,45 @@
+# Whole-engine Direct3D 12 acceptance
+
+**Status: in development, not a selectable game renderer.** The isolated
+native Win32 and shader probes exercise prerequisites only. The goal is a
+complete renderer for the existing Windows game, not a separate warp renderer.
+Physics, missions, multiplayer simulation, and scripting remain common code.
+
+Run `python3 tools/directx12/backend_contract.py` to derive the current surface
+from `code/graphics/2d.h`. This base has 107 renderer hooks. The optional
+`--backend` argument takes implementation paths and fails for missing or
+obvious stub assignments. It is a guard against incomplete wiring, not proof
+that an assigned implementation is correct. For perspective, the current
+Vulkan inventory is complete at the assignment level but the checker still
+flags its existing envmap dump and secondary viewport stubs. Do not silently
+copy those as working DX12 features.
+
+## Ordered implementation and release gates
+
+| Gate | Must implement | Must exercise in native Windows runtime |
+| --- | --- | --- |
+| Backend bring-up | SDL HWND integration, descriptor heaps, back-buffer and allocator fences, resize/focus, device removal and unambiguous selection. Keep D3D12 out of defaults/config until the launch gate. | Graphics Tools debug layer with WARP and hardware; readbacks before/after resize; minimize/restore; repeated fullscreen/windowed transitions. |
+| Resource model | Typed image views and depth/stencil, compressed formats, mip/cube/array textures, upload/readback staging, descriptor IDs and deferred retirement, dynamic and static buffers and constants. Use per-subresource states and ensure no writes through a descriptor still visible to the GPU. | Compare known uploads/readbacks, subresource copy/mip behavior, stencil, descriptors under forced reuse, and restart with debug queue clean. |
+| Standard game drawing | Vertex layouts and indexed/instanced draws; shader keys, root signatures and PSO cache; model/texture variants; scene targets and snapshots; environment maps; shadows, deferred lighting, post-processing, AA, particles, beams, decals, fog and nebula. Match clip-space/depth conventions explicitly; do not fix mismatches by changing game materials. | Multiple stock FS2/FS1-compatible missions and a heavy mod; ship/texture/depth reference images; stock missions must not require Alcubierre data. |
+| Whole user-facing pipeline | Launcher selection, menus, ship selection, tech room, briefing/debrief, movies, HUD/cockpit, scripting and SCPUI/Rocket, NanoVG, ImGui, screenshots and render-to-texture. | Start the game at its normal entry point and exercise all screens plus gameplay; verify resolution/aspect, alt-tab/fullscreen, and common mod UI flows. |
+| Native warp | Reuse shared GLSL logic, including separate map, entry, resolve and warp hull passes; preserve unbent layers, transparent sorting, marker alpha, depth and mip/cubemap sampling. No reduced-quality default. | Cockpit/chase/near-capital, overlapping lenses, foreground occlusion, fade/exit, braces and particles; compare images, depth and frame timing to reference OpenGL/Vulkan. |
+| Optional renderer features | Audit OpenXR, HDR, FSR/upscaling, ray queries and optional advanced shadows, plus secondary editor/viewports. Capability reporting must be honest while developing. An unsupported option is a documented parity gap, not a checkbox silently accepted. | Positive tests on capable hardware plus explicit fallback behavior; no unrelated changes to Vulkan, OpenGL, non-Windows or editor defaults. |
+| Release | Native debug/optimized Windows builds, stable activation/config, repeatable screenshots and frame traces. | Full matrix above; hardware and WARP differentiated; complete stock and Alcubierre runs; switch among APIs; instrument real CPU/GPU pass timings before optimizing. |
+
+## Backend seams
+
+- Window and renderer selection: `freespace2/SDLGraphicsOperations.cpp`,
+  `code/osapi/osapi.h`, `code/graphics/2d.cpp`, and `code/cmdline/cmdline.cpp`.
+  Append the enum and keep all serialized values and default behavior stable.
+  Derive HWND from SDL only on Windows. Never ask SDL for an OpenGL/Vulkan window
+  to display the D3D12 swap chain.
+- Draw and resource API: use `code/graphics/vulkan/gr_vulkan.cpp` to audit
+  the shared call contracts; do not copy Vulkan-specific state assumptions.
+  Check the bitmap manager, global GPU heaps, shader warmup, profiling and
+  readback callers as well as the dispatch table.
+- Warp render graph: the shared ordering is in
+  `freespace2/freespace.cpp`, `code/model/modelrender.cpp` and
+  `code/render/batching.cpp`. Follow the current Vulkan pass contracts around
+  `VulkanDrawAPI.cpp` and `VulkanPostProcessingDistortion.cpp`,
+  then verify output parity against the game. State transitions, resource
+  ownership and in-flight lifetime have to be designed for D3D12, not removed.
