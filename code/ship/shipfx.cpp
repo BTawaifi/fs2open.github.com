@@ -3637,7 +3637,6 @@ struct AlcubierreBufferSample {
 struct AlcubierreBufferState {
 	object_h object;
 	std::uint64_t subsystem_generation = 0;
-	std::uint64_t brace_epoch = 0;
 	bool braced = false;
 	bool auto_brace = true;
 	bool auto_explicit = false;                // set through the sexp: the ship's own choice overrides the player option
@@ -3653,7 +3652,6 @@ struct AlcubierreBufferState {
 	double demand_peak = 0.0;
 	double flow_peak = 0.0;                    // largest matched flow |u| / c over the brace
 	bool overloaded = false;
-	double overload_paid = 0.0;                // fraction of the engine subsystem already damaged
 	SCP_vector<AlcubierreBufferSample> history;
 };
 
@@ -5732,7 +5730,7 @@ static double alcubierre_buffer_factor(const AlcubierreBufferState& state, doubl
 	return alc::buffer_ramp(now - state.t_on) * (1.0 - alc::buffer_ramp(now - state.t_off));
 }
 
-// The overload damages the engine subsystems, so a ship without one cannot carry a buffer.
+// Bracing is tied to the drive: a ship must have a working engine subsystem.
 static bool alcubierre_buffer_has_engine(ship* shipp)
 {
 	for (auto* ss = GET_FIRST(&shipp->subsys_list); ss != END_OF_LIST(&shipp->subsys_list); ss = GET_NEXT(ss)) {
@@ -5872,7 +5870,6 @@ bool shipfx_alcubierre_buffer_brace(object* objp)
 	// A brace that starts while the turn-off of the last one is still running continues from the present factor.
 	const double carried = alcubierre_buffer_factor(state, now);
 	state.braced = true;
-	++state.brace_epoch;
 	state.t_on = carried > 0.0 ? now - alcubierre_buffer_ramp_elapsed(carried) : now;
 	state.t_off = ALCUBIERRE_BUFFER_NEVER;
 	state.strength = 1.0;
@@ -5880,7 +5877,6 @@ bool shipfx_alcubierre_buffer_brace(object* objp)
 	state.demand_peak = 0.0;
 	state.flow_peak = 0.0;
 	state.overloaded = false;
-	state.overload_paid = 0.0;
 	state.history.clear();
 	const auto& sip = Ship_info[Ships[objp->instance].ship_info_index];
 	alcubierre_buffer_log("Alcubierre buffer: brace %s at %.3f s, capacity %.2f, duration %.2f s\n", Ships[objp->instance].ship_name, now,
@@ -5897,7 +5893,6 @@ static void alcubierre_buffer_end(AlcubierreBufferState& state, const char* reas
 	}
 	const double now = alcubierre_now();
 	state.braced = false;
-	++state.brace_epoch;
 	state.t_off = now;
 	state.blocked_transits.clear();
 	if (objp && objp->type == OBJ_SHIP) {
@@ -6250,33 +6245,6 @@ static void alcubierre_buffer_fill_view(const AlcubierreTransit& transit, Alcubi
 	}
 }
 
-// The overload takes a fraction of the engines' hits through the subsystem path: an engine that reaches 0 is destroyed with
-// the log entry, the explosion and the script hook of any other destroyed subsystem.
-static void alcubierre_buffer_damage_engines(object* objp, double fraction)
-{
-	const object_h handle(objp);
-	auto* shipp = &Ships[objp->instance];
-	const int ship_class = shipp->ship_info_index;
-	for (auto* ss = GET_FIRST(&shipp->subsys_list); ss != END_OF_LIST(&shipp->subsys_list); ss = GET_NEXT(ss)) {
-		if (ss->system_info->type != SUBSYSTEM_ENGINE || ss->max_hits <= 0.0f) {
-			continue;
-		}
-		const bool was_alive = ss->current_hits > 0.0f;
-		ss->current_hits = std::max(0.0f, ss->current_hits - static_cast<float>(fraction) * ss->max_hits);
-		if (was_alive && ss->current_hits <= 0.0f) {
-			if (!do_subobj_destroyed_stuff(shipp, ss, nullptr)) {
-				return;
-			}
-			const auto* live = handle.objp_or_null();
-			if (!live || live->type != OBJ_SHIP || live->flags[Object::Object_Flags::Should_be_dead] ||
-			    shipp->ship_info_index != ship_class) {
-				return;
-			}
-		}
-	}
-	ship_recalc_subsys_strength(shipp);
-}
-
 struct AlcubierreDropout {
 	int transit_id;
 	double time;
@@ -6385,8 +6353,6 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<AlcubierreDrop
 		return;
 	}
 	const double now = alcubierre_now();
-	struct PendingOverloadDamage { object_h target; std::uint64_t generation; std::uint64_t brace_epoch; double paid; };
-	SCP_vector<PendingOverloadDamage> pending_damage;
 	for (auto& state : Alcubierre_buffers) {
 		auto* objp = state.object.objp_or_null();
 		if (!alcubierre_buffer_state_current(state, objp) || objp->flags[Object::Object_Flags::Should_be_dead] ||
@@ -6442,28 +6408,10 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<AlcubierreDrop
 				alcubierre_buffer_log("Alcubierre buffer: OVERLOAD %s at %.3f s, demand %.2f against capacity %.2f, s %.3f\n", shipp->ship_name,
 					now, total, capacity, state.strength);
 			}
+			// Overload weakens the buffer and drives its existing release/lockout
+			// path. A passing warp must not destroy the defender's engines.
 			state.overloaded = true;
-			const double target = std::min(1.0, total / capacity - 1.0);
-			if (target > state.overload_paid) {
-				pending_damage.push_back({state.object, state.subsystem_generation, state.brace_epoch, target});
-			}
 		}
-	}
-	// Subsystem destruction runs Lua synchronously. It may add or remove buffer states.
-	for (const auto& damage : pending_damage) {
-		auto* objp = damage.target.objp_or_null();
-		if (!objp || objp->flags[Object::Object_Flags::Should_be_dead]) {
-			continue;
-		}
-		auto* state = alcubierre_buffer_find(objp);
-		if (!state || !state->braced || state->subsystem_generation != damage.generation ||
-		    state->brace_epoch != damage.brace_epoch || damage.paid <= state->overload_paid) {
-			continue;
-		}
-		const double fraction = damage.paid - state->overload_paid;
-		state->overload_paid = damage.paid;
-		// This call can destroy or replace any buffer record. Do not use state afterward.
-		alcubierre_buffer_damage_engines(objp, fraction);
 	}
 }
 

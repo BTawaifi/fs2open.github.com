@@ -45,9 +45,10 @@ A warp near pass shows the existing optical distortion, but does not deal
 passive damage to ships or change their position, orientation, or velocity.
 Hull contact still uses normal collision rules. A metric buffer can engage
 automatically and interrupt the incoming warp; its separately configured
-capacity and overload rules are unchanged. New generated overlays do not
-drain weapons or afterburner on brace; existing tables can still explicitly
-configure that cost. Active warp bubbles
+capacity still determines whether it can hold. An overload weakens and can
+shut down the buffer, but does not damage the defender's engines. New
+generated overlays do not drain weapons or afterburner on brace; existing
+tables can still explicitly configure that cost. Active warp bubbles
 do not cancel each other just because their visible fields overlap. Loose
 debris, asteroids and projectiles retain their existing field interactions.
 Ship-versus-ship contact checks use a shared part of the frame when warp ends
