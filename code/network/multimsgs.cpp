@@ -4693,8 +4693,8 @@ void process_subsystem_destroyed_packet( ubyte *data, header *hinfo )
 		vm_vec_unrotate( &world_hit_pos, &local_hit_pos, &objp->orient );
 		vm_vec_add2( &world_hit_pos, &objp->pos );
 
-		do_subobj_destroyed_stuff( shipp, subsysp, &world_hit_pos );
-		if ( objp == Player_obj ) {
+		if (do_subobj_destroyed_stuff(shipp, subsysp, &world_hit_pos, false, SubsystemDestructionOrigin::Replicated)
+			&& objp == Player_obj) {
 			hud_gauge_popup_start(HUD_DAMAGE_GAUGE, 5000);
 		}
 	}

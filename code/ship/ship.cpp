@@ -130,6 +130,14 @@ int	Ship_auto_repair = 1;		// flag to indicate auto-repair of subsystem should o
 int	Num_wings = 0;
 ship	Ships[MAX_SHIPS];
 
+// Ship slots and subsystem pool addresses may be reused during a synchronous Lua hook.
+static std::uint64_t Ship_subsystem_generations[MAX_SHIPS]{};
+
+std::uint64_t ship_subsystem_generation(const ship* shipp)
+{
+	return Ship_subsystem_generations[shipp - Ships];
+}
+
 ship	*Player_ship;
 std::shared_ptr<model_texture_replace> Player_cockpit_textures;
 SCP_vector<cockpit_display> Player_displays;
@@ -8345,6 +8353,7 @@ void ship_end_render_cockpit_display(size_t cockpit_display_num)
 
 static void ship_subsystems_delete(ship *shipp)
 {
+	++Ship_subsystem_generations[shipp - Ships];
 	if ( NOT_EMPTY(&shipp->subsys_list) )
 	{
 		ship_subsys *systemp, *temp;
@@ -11486,6 +11495,8 @@ void change_ship_type(int n, int ship_type, int by_sexp)
 	if (sp->ship_info_index == ship_type)
 		return;
 
+	// Invalidate cached model/subsystem references before replacing the model or running warp hooks.
+	++Ship_subsystem_generations[n];
 	int objnum = sp->objnum;
 	auto ship_entry = ship_registry_get(sp->ship_name);
 
@@ -15706,7 +15717,9 @@ void ship_set_subsystem_strength( ship *shipp, int type, float strength )
 
 			// maybe blow up subsys
 			if (ssp->current_hits <= 0) {
-				do_subobj_destroyed_stuff(shipp, ssp, nullptr);
+				if (!do_subobj_destroyed_stuff(shipp, ssp, nullptr)) {
+					return;
+				}
 			} else if (was_destroyed) {
 				restore_subsystem_submodels(shipp, ssp);
 			}
