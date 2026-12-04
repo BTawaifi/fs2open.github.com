@@ -6,7 +6,6 @@
 #include "globalincs/systemvars.h"
 #include "cmdline/cmdline.h"
 #include "graphics/shader_types.h"
-#include "mod_table/mod_table.h"
 
 #include <cstdlib>
 
@@ -754,7 +753,7 @@ void material_prewarm_alcubierre_shaders_if_requested()
 {
 	const char* enabled = std::getenv("ALCUBIERRE_PREWARM_SHADERS");
 	if (!enabled || enabled[0] != '1' || enabled[1] != '\0' || (Game_mode & GM_MULTIPLAYER) ||
-		Enable_external_shaders || !gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+		!gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
 		return;
 	}
 

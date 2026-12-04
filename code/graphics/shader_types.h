@@ -58,6 +58,9 @@ const ShaderTypeInfo* shader_get_type_info(shader_type type);
 // Lookup helper: find variant info by (type, flag). Returns nullptr if not found.
 const ShaderVariantInfo* shader_get_variant_info(shader_type type, int flag);
 
+// Engine-owned variants with a new ABI must not mix embedded and external stages or includes.
+bool shader_variant_requires_embedded_sources(shader_type type, unsigned int flags);
+
 /**
  * @brief Bitmask of the vertex attribute locations a shader type reads.
  *

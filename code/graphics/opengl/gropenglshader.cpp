@@ -231,14 +231,18 @@ static SCP_string opengl_shader_get_header(shader_type type_id, int flags, bool 
 static SCP_vector<SCP_string>
 opengl_get_shader_content(shader_type type_id, const char* filename, int flags, bool has_geo_shader, bool spirv_shader)
 {
+	const auto policy = shader_variant_requires_embedded_sources(type_id, flags)
+		? ShaderSourcePolicy::EmbeddedOnly
+		: ShaderSourcePolicy::AllowExternal;
 	SCP_vector<SCP_string> parts;
 	if (spirv_shader) {
 		// No need to add a header here or handle includes since the original compiler did that
-		parts.push_back(shader_load_source(filename));
+		parts.push_back(shader_load_source(filename, policy));
 	} else {
 		parts.push_back(opengl_shader_get_header(type_id, flags, has_geo_shader));
 
-		parts.push_back(shader_preprocess_defines(filename, shader_preprocess_includes(filename, shader_load_source(filename))));
+		const auto source = shader_load_source(filename, policy);
+		parts.push_back(shader_preprocess_defines(filename, shader_preprocess_includes(filename, source, policy)));
 	}
 
 	return parts;

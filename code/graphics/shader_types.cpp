@@ -309,6 +309,21 @@ SCP_string shader_get_smaa_defines(AntiAliasMode aa_mode, bool glsl4)
 	return defines;
 }
 
+bool shader_variant_requires_embedded_sources(shader_type type, unsigned int flags)
+{
+	switch (type) {
+	case SDR_TYPE_MODEL:
+		return (flags & MODEL_SDR_FLAG_HULL_OPTICS) != 0;
+	case SDR_TYPE_EFFECT_DISTORTION:
+		return (flags & SDR_FLAG_DISTORT_ALCUBIERRE) != 0;
+	case SDR_TYPE_EFFECT_PARTICLE:
+	case SDR_TYPE_BATCHED_BITMAP:
+		return (flags & SDR_FLAG_EFFECT_LAYERING) != 0;
+	default:
+		return false;
+	}
+}
+
 SCP_string shader_get_shadow_cascade_defines()
 {
 	SCP_string header;

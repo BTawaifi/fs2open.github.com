@@ -1851,26 +1851,9 @@ void batching_load_buffers(int phase)
 	}
 }
 
-// True when the two bubbles' spheres overlap on the screen (a camera inside a sphere sees it everywhere).
-static bool batching_bubbles_overlap(const AlcubierreBubbleView& first, const AlcubierreBubbleView& second)
-{
-	const float distance_first = vm_vec_mag(&first.anchor);
-	const float distance_second = vm_vec_mag(&second.anchor);
-	const bool inside_first = distance_first <= first.radius;
-	const bool inside_second = distance_second <= second.radius;
-	if (inside_first || inside_second) {
-		return true;
-	}
-	if (first.anchor.xyz.z <= 0.0f || second.anchor.xyz.z <= 0.0f) {
-		return false;
-	}
-	const float cosine = vm_vec_dot(&first.anchor, &second.anchor) / (distance_first * distance_second);
-	return std::acos(std::clamp(cosine, -1.0f, 1.0f)) < std::asin(first.radius / distance_first) + std::asin(second.radius / distance_second);
-}
-
-// One bubble is a lens over the scene copy: what a ray sees after it leaves the field is read from that copy. A ray that
-// crosses two fields leaves the nearer one first, so what it reads there must already include the farther field's lens.
-// The bubbles are therefore drawn far to near, and the scene copy is taken again between two that overlap on the screen.
+// One bubble is a lens over the scene copy. Compose far to near, refreshing the
+// copy before each additional lens: a moving field can cover rays far from its
+// initial anchor, and refraction can sample outside its unrefracted footprint.
 static bool batching_bubble_farther(const primitive_batch_item* first, const primitive_batch_item* second)
 {
 	return batching_get_warp_bubble_view(first->batch_item_info.warp_slot)->depth_plane >
@@ -1887,12 +1870,8 @@ static void batching_render_bubble_items(primitive_batch_buffer* buffer)
 	}
 	std::sort(bubbles.begin(), bubbles.end(), batching_bubble_farther);
 	for (size_t i = 0; i < bubbles.size(); ++i) {
-		const AlcubierreBubbleView* view = batching_get_warp_bubble_view(bubbles[i]->batch_item_info.warp_slot);
-		for (size_t earlier = 0; earlier < i; ++earlier) {
-			if (batching_bubbles_overlap(*batching_get_warp_bubble_view(bubbles[earlier]->batch_item_info.warp_slot), *view)) {
-				gr_copy_effect_texture();
-				break;
-			}
+		if (i > 0) {
+			gr_copy_effect_texture();
 		}
 		batching_render_batch_item(bubbles[i], &buffer->layout, buffer->prim_type, buffer->buffer_num);
 	}
