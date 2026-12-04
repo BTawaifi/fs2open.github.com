@@ -1698,6 +1698,10 @@ add_file_folder("Ship"
 	ship/ship.h
 	ship/shipcontrails.cpp
 	ship/shipcontrails.h
+	ship/alcubierre_metric.h
+	ship/alcubierre_perf.h
+	ship/alcubierre_workers.h
+	ship/alcubierre_render.h
 	ship/shipfx.cpp
 	ship/shipfx.h
 	ship/shiphit.cpp

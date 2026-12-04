@@ -13,11 +13,19 @@
 #include "controlconfig/controlsconfig.h"
 #include "headtracking/headtracking.h"
 #include "playerman/player.h"
+#include "mod_table/mod_table.h"
 
 extern int mouse_inited;
 
 namespace scripting {
 namespace api {
+
+static int available_keybinding_count()
+{
+	static_assert(IoActionId::BRACE_METRIC_BUFFER + 1 == IoActionId::CCFG_MAX,
+		"The optional binding must stay at the end of the legacy keybinding list");
+	return Enable_alcubierre_interfaces ? IoActionId::CCFG_MAX : IoActionId::BRACE_METRIC_BUFFER;
+}
 
 //**********LIBRARY: Controls library
 ADE_LIB(l_Mouse, "Controls", "io", "Controls library");
@@ -39,14 +47,14 @@ ADE_INDEXER(l_Control_Keybindings, "string Name", "Gets handle to a keybinding",
 
 	idx = ActionToVal(name);
 	
-	if (idx < 0 || idx >= IoActionId::CCFG_MAX)
+	if (idx < 0 || idx >= available_keybinding_count())
 		return ade_set_args(L, "o", l_ControlBinding.Set(cci_h()));
 	else
 		return ade_set_args(L, "o", l_ControlBinding.Set(idx));
 }
 ADE_FUNC(__len, l_Control_Keybindings, nullptr, "Number of keybindings.", "number", "Number of keybindings in mission")
 {
-	return ade_set_args(L, "i", (int) IoActionId::CCFG_MAX);
+	return ade_set_args(L, "i", available_keybinding_count());
 }
 
 ADE_FUNC(getMouseX, l_Mouse, nullptr, "Gets Mouse X pos", "number", "Mouse x position, or 0 if mouse is not initialized yet")

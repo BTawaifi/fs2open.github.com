@@ -192,6 +192,7 @@ void	hud_show_target_model();
 void	hud_show_voice_status();
 
 void	hud_subspace_notify_abort();
+void hud_subspace_notify_intercepted();
 
 // render multiplayer text message currently being entered if any
 void hud_maybe_render_multi_text();
@@ -441,6 +442,15 @@ public:
 	void initTextValueOffsets(int x, int y);
 	void render(float frametime, bool config = false) override;
 	void pageIn() override;
+};
+
+// The static metric buffer of the player's ship (MODEL.md section 13): state, demand against capacity, strength and the time
+// left of a cooldown or lockout. Drawn only for a ship class that has a buffer.
+class HudGaugeAlcubierreBuffer: public HudGauge
+{
+public:
+	HudGaugeAlcubierreBuffer();
+	void render(float frametime, bool config = false) override;
 };
 
 class HudGaugeLag: public HudGauge

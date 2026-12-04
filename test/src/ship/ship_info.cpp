@@ -2,10 +2,13 @@
 
 #include "util/FSTestFixture.h"
 
+#include "fireball/fireballs.h"
 #include "hud/hud.h"
 #include "particle/ParticleManager.h"
+#include "parse/parselo.h"
 #include "radar/radarngon.h"
 #include "ship/ship.h"
+#include "ship/shipfx.h"
 
 class ShipInfoCloneTest : public test::FSTestFixture {
   public:
@@ -67,4 +70,32 @@ TEST_F(ShipInfoCloneTest, copies_members) {
 
 	// the copy of a derived gauge must not be sliced to its base class
 	EXPECT_NE(dynamic_cast<HudGaugeRadarNgon*>(dest.hud_gauges[1].get()), nullptr);
+}
+
+TEST_F(ShipInfoCloneTest, native_warp_keeps_legacy_fireball_ids_selectable)
+{
+	SCP_vector<fireball_info> saved_fireballs;
+	saved_fireballs.swap(Fireball_info);
+	const auto old_warp_count = Warp_params.size();
+	const auto parse_type = [](const char* type_field, WarpDirection direction) {
+		SCP_string text = type_field;
+		text += "\n#End\n";
+		reset_parse(text.data());
+		const auto type = Warp_params[parse_warp_params(nullptr, direction, "test ship", "Warp Test")].warp_type;
+		reset_parse(nullptr);
+		return type;
+	};
+
+	EXPECT_EQ(parse_type("$Warpout type: FSO::Alcubierre", WarpDirection::WARP_OUT), WT_ALCUBIERRE);
+	EXPECT_EQ(parse_type("$Warpin type: Alcubierre", WarpDirection::WARP_IN), WT_ALCUBIERRE);
+	Fireball_info.resize(2);
+	strcpy_s(Fireball_info[0].unique_id, "FSO::Alcubierre");
+	strcpy_s(Fireball_info[1].unique_id, "Alcubierre");
+	EXPECT_EQ(parse_type("$Warpout type: FSO::Alcubierre", WarpDirection::WARP_OUT), WT_DEFAULT_WITH_FIREBALL);
+	EXPECT_EQ(parse_type("$Warpin type: Alcubierre", WarpDirection::WARP_IN), WT_DEFAULT_WITH_FIREBALL | 1);
+	EXPECT_EQ(parse_type("$Warpout native type: Alcubierre", WarpDirection::WARP_OUT), WT_ALCUBIERRE);
+	EXPECT_EQ(parse_type("$Warpin native type: Alcubierre", WarpDirection::WARP_IN), WT_ALCUBIERRE);
+
+	Warp_params.resize(old_warp_count);
+	saved_fireballs.swap(Fireball_info);
 }

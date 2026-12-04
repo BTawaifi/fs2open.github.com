@@ -149,7 +149,11 @@ void trail_render( trail * trailp )
 		return;
 	}
 
-	auto batchp = batching_find_batch(ti->texture.bitmap_id, batch_info::FLAT_EMISSIVE);
+	int newest = trailp->tail - 1;
+	if (newest < 0)
+		newest = NUM_TRAIL_SECTIONS - 1;
+	const batch_layer layer = batching_layer_of(trailp->pos[trailp->head], trailp->pos[newest], MAX(ti->w_start, ti->w_end));
+	auto batchp = batching_find_batch(ti->texture.bitmap_id, batch_info::FLAT_EMISSIVE, PRIM_TYPE_TRIS, false, -1, layer);
 
 	if (trailp->single_segment) {
 		Assertion(trailp->tail == 2, "Single segment trail with more than two values!");

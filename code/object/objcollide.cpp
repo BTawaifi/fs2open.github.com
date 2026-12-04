@@ -15,6 +15,7 @@
 #include "object/object.h"
 #include "object/objectdock.h"
 #include "ship/ship.h"
+#include "ship/alcubierre_metric.h"
 #include "tracing/tracing.h"
 #include "weapon/beam.h"
 #include "weapon/weapon.h"
@@ -22,6 +23,7 @@
 #include "utils/threading.h"
 
 #include <limits>
+#include <mutex>
 
 
 // the next 2 variables are used for pair statistics
@@ -640,9 +642,22 @@ void obj_collide_obj_cache_stale(object* objp)
 	Collision_cache_stale_objects.insert(objp);
 }
 
+bool obj_alcubierre_swept_pair(const object* a, const object* b)
+{
+	if (!a->flags[Object::Object_Flags::Alcubierre_transit] && !b->flags[Object::Object_Flags::Alcubierre_transit]) {
+		return false;
+	}
+	const auto start = a->last_pos - b->last_pos;
+	const auto end = a->pos - b->pos;
+	return alcubierre::swept_hulls_may_touch({start.xyz.x, start.xyz.y, start.xyz.z},
+		{end.xyz.x, end.xyz.y, end.xyz.z}, static_cast<double>(a->radius) + b->radius);
+}
+
 //local helper functions only used in objcollide.cpp
 namespace
 {
+
+bool Sweep_warp_colliders = false;
 
 float obj_get_collider_endpoint(int obj_num, int axis, bool min)
 {
@@ -664,7 +679,9 @@ float obj_get_collider_endpoint(int obj_num, int axis, bool min)
         } else {
             return max_end;
         }
-    } else if ( Objects[obj_num].type == OBJ_WEAPON ) {
+    } else if ( Objects[obj_num].type == OBJ_WEAPON ||
+        (Sweep_warp_colliders && (Objects[obj_num].type == OBJ_SHIP ||
+         Objects[obj_num].type == OBJ_ASTEROID || Objects[obj_num].type == OBJ_PROP || Objects[obj_num].type == OBJ_DEBRIS)) ) {
         float min_end, max_end;
 
         if ( Objects[obj_num].pos.a1d[axis] > Objects[obj_num].last_pos.a1d[axis] ) {
@@ -1056,14 +1073,16 @@ void obj_collide_pair(object *A, object *B)
         collision_info->next_check_time = timestamp(0);
     }
 
-    if ( valid ) {
+    const bool warp_pair = A->flags[Object::Object_Flags::Alcubierre_transit] ||
+        B->flags[Object::Object_Flags::Alcubierre_transit];
+    if ( valid && !warp_pair ) {
         // if this signature is valid, make the necessary checks to see if we need to collide check
         if ( collision_info->next_check_time == -1 ) {
             return;
         } else if ( !timestamp_elapsed(collision_info->next_check_time) ) {
 			return;
         }
-    } else {
+    } else if (!valid) {
         // only check debris:weapon collisions for player
         if (check_collision == collide_debris_weapon) {
             // weapon is B
@@ -1127,9 +1146,9 @@ void obj_collide_pair(object *A, object *B)
 
     new_pair.a = A;
     new_pair.b = B;
-    new_pair.next_check_time = collision_info->next_check_time;
+    new_pair.next_check_time = warp_pair ? timestamp(0) : collision_info->next_check_time;
 
-	if (threading::is_threading() && support_mp) {
+	if (threading::is_threading() && support_mp && !warp_pair) {
 		queue_mp_collision(ctype, new_pair);
 	}
 	else {
@@ -1263,6 +1282,9 @@ void obj_sort_and_collide(SCP_vector<int>* Collision_list)
 	if (Collision_list == nullptr) {
 		Collision_list = &Collision_sort_list;
 	}
+	Sweep_warp_colliders = std::any_of(Collision_list->cbegin(), Collision_list->cend(), [](int objnum) {
+		return Objects[objnum].flags[Object::Object_Flags::Alcubierre_transit];
+	});
 
 	sort_list_y.clear();
 	{
@@ -1287,6 +1309,7 @@ void obj_sort_and_collide(SCP_vector<int>* Collision_list)
 
 	if (threading::is_threading())
 		post_process_threaded_collisions();
+	Sweep_warp_colliders = false;
 }
 
 void collide_apply_gravity_flags_weapons() {

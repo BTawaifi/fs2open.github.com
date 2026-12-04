@@ -317,6 +317,8 @@ enum IoActionId : int {
 
 	VR_RECENTER,
 
+	BRACE_METRIC_BUFFER,
+
 	/*!
 	 * This must always be below the last defined item
 	 */

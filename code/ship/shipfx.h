@@ -15,6 +15,7 @@
 #include "globalincs/pstypes.h"
 #include "graphics/grbatch.h"
 #include "model/modelrender.h"
+#include "ship/alcubierre_render.h"
 
 class object;
 class ship;
@@ -56,12 +57,15 @@ extern void shipfx_blow_up_model(object *obj, int submodel, int ndebris, const v
 #define WT_IN_PLACE_ANIM			3
 #define WT_SWEEPER					4
 #define WT_HYPERSPACE				5
+#define WT_ALCUBIERRE				6
 
 extern const char *Warp_types[];
 extern int Num_warp_types;
 extern int warptype_match(const char *p);
 
 extern void ship_set_warp_effects(object *objp);
+// Settle any active warp affected by the replacement before rebuilding the ship model and physics.
+extern void shipfx_prepare_warp_replacement(object* objp, int warpin_params_index, int warpout_params_index);
 
 enum class WarpDirection { NONE, WARP_IN, WARP_OUT };
 
@@ -72,11 +76,52 @@ extern void shipfx_warpin_start( object *objp );
 // During a ship warp in, this gets called each frame to move the ship
 extern void shipfx_warpin_frame( object *objp, float frametime );
 
-// When a ship warps out, this gets called to start the effect
-extern void shipfx_warpout_start( object *objp );
+// ScriptHandled means a Lua override owns the departure, not that the native effect refused to start.
+enum class WarpoutStartResult { Started, ScriptHandled, Rejected };
+WarpoutStartResult shipfx_warpout_start(object* objp);
 
 // During a ship warp out, this gets called each frame to move the ship
 extern void shipfx_warpout_frame( object *objp, float frametime );
+void shipfx_abort_warpout(object* objp);
+// True while this object belongs to a live Alcubierre docking assembly.
+bool shipfx_alcubierre_owns_dock_member(const object* objp);
+
+// True while the ship's own Alcubierre departure is still charging: the field has not started to carry it, so the
+// departure can be cancelled.
+bool shipfx_alcubierre_warpout_active(const object* objp);
+bool shipfx_alcubierre_charging(const object* objp);
+void shipfx_alcubierre_reset();
+void shipfx_alcubierre_process(float frametime);
+void shipfx_alcubierre_prepare_collisions();
+void shipfx_alcubierre_record_solid_collision(const object* member);
+void shipfx_alcubierre_finish_collisions();
+
+// Static metric buffer (tools/alcubierre/MODEL.md section 13). All of these do nothing in multiplayer.
+// True while the ship is braced or locked out after an overload: it must not warp.
+bool shipfx_alcubierre_buffer_blocks_warp(const ship* shipp);
+// Braces the ship's buffer now (player control, sexp). Returns false when the ship cannot brace: no buffer block, no
+// engine subsystem, engines out, own transit, lockout, cooldown, a wall that was on the hull when the last brace ended
+// still on it, or already braced.
+bool shipfx_alcubierre_buffer_brace(object* objp);
+// Ends the brace. `punish` true is the end of a brace that ran its course (an overload locks the buffer and warp out, and the
+// cooldown applies); false is the ship's own release (sexp), with neither.
+void shipfx_alcubierre_buffer_release(object* objp, bool punish = true);
+// The ship starts a warp of its own: its brace ends at once (the ship becomes a member of its own transit).
+void shipfx_alcubierre_buffer_own_warp(object* objp);
+// Sets whether the ship braces by itself when a transit's wall is predicted to reach its hull.
+void shipfx_alcubierre_buffer_set_auto(object* objp, bool enable);
+
+// What the buffer gauge of the HUD shows (MODEL.md section 13.3).
+enum class AlcubierreBufferHudState { Ready, Braced, Cooldown, Lockout, Offline };
+struct AlcubierreBufferHud {
+	AlcubierreBufferHudState state = AlcubierreBufferHudState::Ready;
+	float demand = 0.0f;       // demand of the last frame at full strength
+	float capacity = 0.0f;
+	float strength = 1.0f;     // s
+	float time_left = 0.0f;    // seconds of the lockout or the cooldown
+};
+// False when the ship has no buffer (the gauge shows nothing).
+bool shipfx_alcubierre_buffer_hud(const ship* shipp, AlcubierreBufferHud& out);
 
 
 // =================================================
@@ -111,6 +156,8 @@ public:
 extern SCP_vector<WarpParams> Warp_params;
 
 extern int find_or_add_warp_params(const WarpParams &params);
+int parse_warp_params(const WarpParams* inherit_from, WarpDirection direction, const char* info_type_name,
+	const char* info_name, bool set_supercap_warp_physics = false);
 
 extern float shipfx_calculate_warp_time(object *objp, WarpDirection warp_dir, float half_length, float warping_dist);
 extern float shipfx_calculate_arrival_warp_distance(object *objp);
@@ -212,6 +259,9 @@ public:
 	virtual int warpShipClip(model_render_params *render_info);
 	virtual int warpShipRender();
 	virtual int warpEnd();
+	virtual void warpAbort() {}
+	virtual bool isAlcubierre() const { return false; }
+	virtual bool clipsAtPortal() const { return true; }
 
 	//For VM_WARP_CHASE
 	virtual int getWarpPosition(vec3d *output) const;
@@ -219,6 +269,48 @@ public:
 };
 
 bool point_is_clipped_by_warp(const vec3d* point, WarpEffect* warp_effect);
+
+// Alcubierre transit rendering interface. The hull image is solved on the CPU for the current
+// camera (shipfx_alcubierre_prepare_frame) and read by the model renderer through the warp effect.
+const AlcubierreHullOptics* shipfx_alcubierre_hull_optics(const WarpEffect* effect);
+bool shipfx_alcubierre_optics_active(const object* objp);
+// Scale of the thruster plume (flames, thruster glow, RCS, heat distortion) of a ship in a transit; 1 outside one.
+float shipfx_alcubierre_plume_factor(const object* objp);
+// True when the light of a point reaches the camera through the field of a transit other than `own_transit`.
+bool shipfx_alcubierre_light_crosses_field(const vec3d& world, int own_transit);
+// True when some transit has a field the camera can see through.
+// The hull image of a ship whose arrival leg is over while light that crossed the field earlier is still on its way to the
+// camera (nullptr for any other ship).
+const AlcubierreHullOptics* shipfx_alcubierre_arrived_hull_optics(const object* objp);
+
+bool shipfx_alcubierre_has_transits();
+bool shipfx_alcubierre_has_fields();
+
+// True when some warp parameter set uses the Alcubierre drive or a transit has started: the lens shaders are worth compiling.
+
+// Appends a line to the Alcubierre trace file (ALCUBIERRE_TRACE_FILE), if there is one.
+void shipfx_alcubierre_trace_event(const char* text);
+
+// Classifies an emitter by sample points on its extent (radius: how far it reaches around them). 0: every point is behind a field
+// (light bent by it); 1: no point is; 2: some are, and *straddle_transit is the field they straddle.
+int shipfx_alcubierre_classify_points(const vec3d* points, int count, float radius, int own_transit, int* straddle_transit);
+// For a camera-facing sprite that reaches beyond the view: nine sample points on the part of it that is inside the view
+// (a 3 x 3 grid in the plane of the sprite). Returns 0 when the sprite lies inside the view, is out of it or is behind the
+// camera, which leaves the caller's own sample points in use.
+int shipfx_alcubierre_visible_sprite_points(const vec3d& centre, float radius, vec3d* points);
+void shipfx_alcubierre_prepare_frame();
+// Solves what light reaches each transiting hull through its bubble wall (MODEL.md section 7a, item 5). Call after
+// every light of the frame has been added and before the hulls are queued.
+void shipfx_alcubierre_prepare_hull_lighting();
+// A transiting hull is drawn once per image set (0, then 1); this selects the set that the next queue calls use.
+void shipfx_alcubierre_set_image_set(int set);
+// Which of the hull images is being queued (0 is the first; the others repeat the same ship).
+int shipfx_alcubierre_image_set();
+// Doppler-shifts an RGB colour by the frequency ratio g, the way the hull shader does.
+void shipfx_alcubierre_tint(float g, float& red, float& green, float& blue);
+void shipfx_alcubierre_queue_proxies(model_draw_list* scene);
+bool shipfx_alcubierre_has_proxies();
+bool shipfx_alcubierre_bubble_view(int transit_id, AlcubierreBubbleView& view);
 
 //********************-----CLASS: WE_Default-----********************//
 #define WE_DEFAULT_NUM_STAGES			2

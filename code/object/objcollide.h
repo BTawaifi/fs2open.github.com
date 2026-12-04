@@ -20,6 +20,9 @@ class object;
 struct CFILE;
 struct mc_info;
 
+// A field-carried hull may cross a whole collider between simulation frames.
+bool obj_alcubierre_swept_pair(const object* a, const object* b);
+
 // used for ship:ship and ship:debris and ship:prop
 struct collision_info_struct {
 	object	*heavy;

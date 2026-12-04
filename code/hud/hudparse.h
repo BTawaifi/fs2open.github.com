@@ -243,4 +243,7 @@ void load_gauge_secondary_weapons(gauge_settings* settings);
 #define HUD_OBJECT_SCRIPTING 56
 void load_gauge_scripting(gauge_settings* settings);
 
+#define HUD_OBJECT_ALCUBIERRE_BUFFER	57
+void load_gauge_alcubierre_buffer(gauge_settings* settings);
+
 #endif // _HUDPARSE_H

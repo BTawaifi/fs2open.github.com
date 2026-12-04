@@ -2550,6 +2550,8 @@ static void ship_run_damage_hook(object *ship_objp, object *other_obj, int weapo
 		source_kind = "COLLISION";
 	} else if (source == DamageSource::Explosion) {
 		source_kind = "EXPLOSION";
+	} else if (source == DamageSource::WarpTide) {
+		source_kind = "WARP_TIDE";
 	} else if (wash_damage) {
 		source_kind = "WASH";
 	} else if (other_obj == ship_objp) {
@@ -3404,7 +3406,7 @@ void ship_apply_global_damage(object *ship_objp, object *other_obj, const vec3d 
 		vm_vec_rotate( &local_hitpos, &tmp, &ship_objp->orient );
 
 		// shield_quad = quadrant facing the force_center
-		shield_quad = get_quadrant(&local_hitpos, ship_objp);
+		shield_quad = source == DamageSource::WarpTide ? MISS_SHIELDS : get_quadrant(&local_hitpos, ship_objp);
 
 		// world_hitpos use force_center for shockwave
 		// Goober5000 check for NULL

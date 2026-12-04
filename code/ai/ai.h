@@ -608,7 +608,8 @@ extern void ai_set_good_rearm_time( int team, int time );
 extern void ai_set_bad_rearm_time(int team, int time);
 extern void ai_good_secondary_time( int team, int weapon_index, int num_weapons, const char *shipname );
 
-extern void ai_do_objects_docked_stuff(object *docker, int docker_point, object *dockee, int dockee_point, bool update_clients = true);
+extern bool ai_do_objects_docked_stuff(object *docker, int docker_point, object *dockee, int dockee_point,
+	bool update_clients = true, bool align_pose = false);
 extern void ai_do_objects_undocked_stuff( object *docker, object *dockee );
 extern void ai_do_objects_repairing_stuff( object *repaired_obj, object *repair_obj, int how );
 
