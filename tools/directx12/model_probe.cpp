@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 namespace dx = graphics::directx12;
 namespace {
@@ -53,10 +54,69 @@ dx::FrameUpload::Slice stockModelConstants(dx::FrameUpload& uploads, std::int32_
 	return uploads.uploadConstants(block.data(), block.size());
 }
 
+struct DepthReadback {
+	ID3D12Resource* depth;
+	Microsoft::WRL::ComPtr<ID3D12Resource> copy;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+
+	DepthReadback(ID3D12Device* device, ID3D12Resource* target) : depth(target)
+	{
+		const auto image = target->GetDesc();
+		UINT64 bytes = 0;
+		device->GetCopyableFootprints(&image, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+		D3D12_HEAP_PROPERTIES memory{};
+		memory.Type = D3D12_HEAP_TYPE_READBACK;
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = bytes;
+		desc.Height = 1;
+		desc.MipLevels = desc.DepthOrArraySize = 1;
+		desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		dx::check(device->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(copy.GetAddressOf())),
+			"Create stock model depth readback buffer");
+	}
+
+	void record(ID3D12GraphicsCommandList* list) const
+	{
+		D3D12_RESOURCE_BARRIER change{};
+		change.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		change.Transition = {depth, 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+		list->ResourceBarrier(1, &change);
+		D3D12_TEXTURE_COPY_LOCATION source{};
+		source.pResource = depth;
+		source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		D3D12_TEXTURE_COPY_LOCATION destination{};
+		destination.pResource = copy.Get();
+		destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		destination.PlacedFootprint = footprint;
+		// D3D12 permits only a whole-subresource copy of a depth texture.
+		list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+		std::swap(change.Transition.StateBefore, change.Transition.StateAfter);
+		list->ResourceBarrier(1, &change);
+	}
+
+	float firstPixel() const
+	{
+		const auto offset = static_cast<SIZE_T>(footprint.Offset);
+		const D3D12_RANGE read{offset, offset + sizeof(float)};
+		void* mapped = nullptr;
+		dx::check(copy->Map(0, &read, &mapped), "Read native model depth");
+		float result;
+		std::memcpy(&result, static_cast<const std::uint8_t*>(mapped) + offset, sizeof(result));
+		const D3D12_RANGE written{};
+		copy->Unmap(0, &written);
+		return result;
+	}
+};
+
 template <typename Index>
 void modelFrame(const dx::ForwardModel& pipeline, dx::SwapChain& chain, dx::FrameUpload& uploads,
 	dx::FrameDescriptors& descriptors, D3D12_CPU_DESCRIPTOR_HANDLE depth, dx::TextureUpload& diffuse,
-	bool reverse, bool cutout, Pixel expect)
+	const DepthReadback& depthReadback, bool reverse, bool cutout, Pixel expect, float expectedDepth,
+	bool coplanar = false, const dx::ForwardModel* readModel = nullptr)
 {
 	dx::SwapChain::Recording frame{};
 	if (!chain.beginFrame(frame)) {
@@ -76,9 +136,10 @@ void modelFrame(const dx::ForwardModel& pipeline, dx::SwapChain& chain, dx::Fram
 
 	// Three poison vertices on the opposite side, then separate near/far
 	// model parts. The expected pixel needs both index offsets and base vertex.
+	const float farDepth = coplanar ? 0.25f : 0.75f;
 	const std::array vertices{vertex(0.6f, -0.6f, 0.1f), vertex(1, -0.6f, 0.1f), vertex(0.6f, -1, 0.1f),
 		vertex(-1, 1, 0.25f), vertex(0.5f, 1, 0.25f), vertex(-1, -0.5f, 0.25f),
-		vertex(-1, 1, 0.75f), vertex(0.5f, 1, 0.75f), vertex(-1, -0.5f, 0.75f)};
+		vertex(-1, 1, farDepth), vertex(0.5f, 1, farDepth), vertex(-1, -0.5f, farDepth)};
 	const std::array<Index, 15> indices{0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0};
 	auto vb = uploads.allocate(sizeof(vertices), alignof(float));
 	auto ib = uploads.allocate(sizeof(indices), alignof(Index));
@@ -99,7 +160,8 @@ void modelFrame(const dx::ForwardModel& pipeline, dx::SwapChain& chain, dx::Fram
 	sampler.MaxLOD = D3D12_FLOAT32_MAX;
 	auto draw = [&](bool nearPart) {
 		const auto constants = stockModelConstants(uploads, nearPart ? (cutout ? 2 : 1) : 0);
-		pipeline.bind(frame.commands, descriptors, uploads, target, constants, diffuse, sampler);
+		const auto& active = nearPart && readModel ? *readModel : pipeline;
+		active.bind(frame.commands, descriptors, uploads, target, constants, diffuse, sampler);
 		frame.commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		frame.commands->IASetVertexBuffers(0, 1, &vertexView);
 		frame.commands->IASetIndexBuffer(&indexView);
@@ -107,12 +169,17 @@ void modelFrame(const dx::ForwardModel& pipeline, dx::SwapChain& chain, dx::Fram
 	};
 	draw(!reverse);
 	draw(reverse);
+	depthReadback.record(frame.commands);
 	descriptors.seal();
 	Pixel actual{};
 	if (!chain.submitFrame(1, &actual, [](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); },
 		&uploads) || actual != expect) {
 		throw std::runtime_error("Stock indexed model readback mismatch: " + std::to_string(actual[0]) + "," +
 			std::to_string(actual[1]) + "," + std::to_string(actual[2]) + "," + std::to_string(actual[3]));
+	}
+	const auto actualDepth = depthReadback.firstPixel();
+	if (actualDepth != expectedDepth) {
+		throw std::runtime_error("Stock indexed model depth readback mismatch: " + std::to_string(actualDepth));
 	}
 }
 
@@ -161,9 +228,14 @@ void validateStockModel(const dx::Device& device, HWND window, const std::filesy
 	dx::FrameUpload uploads(device.gpu.Get());
 	dx::FrameDescriptors descriptors(device.gpu.Get());
 	dx::TextureUpload diffuse(device.gpu.Get(), 2, 2, 3, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+	const dx::ForwardModel modelReadOnly(device.gpu.Get(), {dx::SwapChain::Format, DepthFormat, D3D12_CULL_MODE_NONE, FALSE, FALSE},
+		{elements, std::size(elements)}, {vertexShader.data(), vertexShader.size()}, {pixelShader.data(), pixelShader.size()});
+	const DepthReadback readback(device.gpu.Get(), depth.Get());
 	dx::SwapChain chain(device, window, width, height);
-	modelFrame<std::uint16_t>(model, chain, uploads, descriptors, depthHandle, diffuse, false, false, Green);
-	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, true, false, Green);
-	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, false, true, Blue);
+	modelFrame<std::uint16_t>(model, chain, uploads, descriptors, depthHandle, diffuse, readback, false, false, Green, 0.25f);
+	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, readback, true, false, Green, 0.25f);
+	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, readback, false, true, Blue, 0.75f);
+	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, readback, false, false, Green, 0.25f, true);
+	modelFrame<std::uint32_t>(model, chain, uploads, descriptors, depthHandle, diffuse, readback, false, false, Blue, 0.75f, false, &modelReadOnly);
 	chain.finish();
 }

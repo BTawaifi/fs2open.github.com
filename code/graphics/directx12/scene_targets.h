@@ -31,6 +31,11 @@ public:
 	// Only valid during the active scene pass. Use colorView/depthView
 	// after endGeometry for read-only shader descriptors.
 	WritableViews sceneGeometryViews(ID3D12GraphicsCommandList* list) const;
+	struct SampledColor {
+		ID3D12Resource* image;
+		D3D12_SHADER_RESOURCE_VIEW_DESC view;
+	};
+	SampledColor sampledColor(Color color) const;
 	void colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
 	void depthView(D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
 	static DXGI_FORMAT colorFormat(Color color);

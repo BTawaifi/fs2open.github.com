@@ -138,7 +138,7 @@ SceneTargets::WritableViews SceneTargets::sceneGeometryViews(ID3D12GraphicsComma
 	return {_colorHandles[static_cast<UINT>(Color::Scene)], _depthHandle, _width, _height};
 }
 
-void SceneTargets::colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const
+SceneTargets::SampledColor SceneTargets::sampledColor(Color color) const
 {
 	if (_active) {
 		throw std::logic_error("Cannot sample D3D12 scene colors during geometry writes");
@@ -148,7 +148,13 @@ void SceneTargets::colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) cons
 	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	view.Texture2D.MipLevels = 1;
-	_device->CreateShaderResourceView(_colors.at(static_cast<UINT>(color)).Get(), &view, slot);
+	return {_colors.at(static_cast<UINT>(color)).Get(), view};
+}
+
+void SceneTargets::colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const
+{
+	const auto sampled = sampledColor(color);
+	_device->CreateShaderResourceView(sampled.image, &sampled.view, slot);
 }
 
 void SceneTargets::depthView(D3D12_CPU_DESCRIPTOR_HANDLE slot) const

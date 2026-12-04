@@ -10,7 +10,13 @@ void main()
 {
 #ifdef VULKAN
 	vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+#ifdef FSO_D3D12_TOP_LEFT_FULLSCREEN
+	// D3D12's fixed viewport maps NDC +Y to the top of the target,
+	// and Texture2D UV zero is at the top. Match their orientation.
+	fragTexCoord = vec2(pos.x, 1.0 - pos.y);
+#else
 	fragTexCoord = pos;
+#endif
 	gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
 #else
 	fragTexCoord = vertTexCoord;

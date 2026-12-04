@@ -1,0 +1,89 @@
+#include "graphics/directx12/fullscreen_pass.h"
+#include "graphics/directx12/scene_targets.h"
+
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace dx = graphics::directx12;
+namespace {
+
+std::vector<char> loadShader(const std::filesystem::path& path)
+{
+	std::ifstream stream(path, std::ios::binary | std::ios::ate);
+	const auto size = stream.tellg();
+	if (size < 4 || size > 1024 * 1024) {
+		throw std::runtime_error("Missing or invalid presentation shader: " + path.string());
+	}
+	std::vector<char> data(static_cast<std::size_t>(size));
+	stream.seekg(0);
+	if (!stream.read(data.data(), size) || std::memcmp(data.data(), "DXBC", 4) != 0) {
+		throw std::runtime_error("Could not read presentation shader: " + path.string());
+	}
+	return data;
+}
+
+struct ToneMapping {
+	float exposure;
+	std::int32_t mode;
+	float options[11];
+};
+static_assert(sizeof(ToneMapping) == 52, "Match the stock tonemapping shader's payload");
+
+} // namespace
+
+void validateScenePresentation(const dx::Device& device, HWND window, const std::filesystem::path& directory)
+{
+	const auto vs = loadShader(directory / "scene-tonemap-v.dxil");
+	const auto ps = loadShader(directory / "scene-tonemap-f.dxil");
+	dx::SceneTargets scene(device.gpu.Get(), 8, 6);
+	dx::FrameUpload upload(device.gpu.Get());
+	dx::FrameDescriptors descriptors(device.gpu.Get());
+	dx::FullscreenPass pass(device.gpu.Get(), dx::SwapChain::Format, sizeof(ToneMapping),
+		{vs.data(), vs.size()}, {ps.data(), ps.size()});
+	dx::SwapChain chain(device, window, 480, 320);
+	dx::SwapChain::Recording frame{};
+	if (!chain.beginFrame(frame)) {
+		throw std::runtime_error("No acquired D3D12 presentation fixture frame");
+	}
+	upload.begin(frame.slot);
+	descriptors.begin(frame.slot);
+	scene.beginGeometry(frame.commands, true);
+	const auto targets = scene.sceneGeometryViews(frame.commands);
+	const std::array<float, 4> colors[] = {{0.25f, 0, 0, 1}, {0, 0, 0.75f, 1}, {0, 0.75f, 0, 1}};
+	const D3D12_RECT rects[] = {{0, 0, 4, 3}, {4, 0, 8, 3}, {0, 3, 8, 6}};
+	for (size_t i = 0; i != std::size(rects); ++i) {
+		frame.commands->ClearRenderTargetView(targets.color, colors[i].data(), 1, &rects[i]);
+	}
+	scene.endGeometry(frame.commands);
+	ToneMapping constants{};
+	constants.exposure = 2.0f;
+	constants.mode = 0; // Stock linear clamp + gamma display encoding.
+	const auto input = scene.sampledColor(dx::SceneTargets::Color::Scene);
+	const dx::FullscreenPass::Target output{frame.color, frame.rtv, frame.width, frame.height};
+	bool rejectedAlias = false;
+	try {
+		pass.draw(frame.commands, descriptors, upload, output, {frame.color, input.view}, &constants);
+	} catch (const std::invalid_argument&) {
+		rejectedAlias = true;
+	}
+	if (!rejectedAlias) {
+		throw std::runtime_error("D3D12 fullscreen pass accepted aliasing its output");
+	}
+	pass.draw(frame.commands, descriptors, upload, output, {input.image, input.view}, &constants);
+	descriptors.seal();
+	std::array<std::uint8_t, 4> pixel{};
+	const auto submitted = chain.submitFrame(1, &pixel,
+		[](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &upload);
+	// Only the upper-left source region is red. The shader evaluates
+	// pow(0.25*2.0, 1/2.2) before RGBA8 quantization.
+	constexpr int ExpectedRed = 186;
+	if (!submitted || std::abs(static_cast<int>(pixel[0]) - ExpectedRed) > 1 || pixel[1] || pixel[2] || pixel[3] != 255) {
+		throw std::runtime_error("HDR scene tone map readback disagreed with source orientation or color: " +
+			std::to_string(pixel[0]) + "," + std::to_string(pixel[1]) + "," + std::to_string(pixel[2]) +
+			"," + std::to_string(pixel[3]));
+	}
+	chain.finish();
+}

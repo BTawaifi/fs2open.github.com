@@ -11,6 +11,7 @@
 
 namespace dx = graphics::directx12;
 void validateTextureCopies(const dx::Device& device);
+void validateScenePresentation(const dx::Device& device, HWND window, const std::filesystem::path& path);
 void validateStockModel(const dx::Device& device, HWND window, const std::filesystem::path& path);
 void validateLensPipeline(const dx::Device& device, const std::filesystem::path& path);
 
@@ -67,7 +68,7 @@ int main(int argc, char* argv[])
 {
 	bool warp = false;
 	bool debug = false;
-	std::filesystem::path lens, model;
+	std::filesystem::path lens, model, presentation;
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], "--warp") == 0) {
 			warp = true;
@@ -77,8 +78,10 @@ int main(int argc, char* argv[])
 			lens = argv[++i];
 		} else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
 			model = argv[++i];
+		} else if (std::strcmp(argv[i], "--presentation") == 0 && i + 1 < argc) {
+			presentation = argv[++i];
 		} else {
-			std::fprintf(stderr, "Usage: fso_dx12_probe [--warp] [--debug] [--lens shader-directory] [--model shader-directory]\n");
+			std::fprintf(stderr, "Usage: fso_dx12_probe [--warp] [--debug] [--lens shader-directory] [--model shader-directory] [--presentation shader-directory]\n");
 			return 2;
 		}
 	}
@@ -106,6 +109,10 @@ int main(int argc, char* argv[])
 			dx::check(device.gpu.As(&diagnostics), "Read D3D12 debug queue");
 		}
 		validateTextureCopies(device);
+		if (!presentation.empty()) {
+			validateScenePresentation(device, window.handle, presentation);
+			std::puts("PASS: stock HDR scene tonemapping, top-left orientation and exact SDR pixel");
+		}
 		if (!model.empty()) {
 			validateStockModel(device, window.handle, model);
 			std::puts("PASS: native stock forward model, texture layers, 16/32-bit index subranges, depth and alpha cutout");

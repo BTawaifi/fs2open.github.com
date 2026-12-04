@@ -22,8 +22,11 @@ It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
 - Paired descriptor-heap rollover and rebinding an earlier reservation.
 - With `--model`, draw a stock forward diffuse fixture using a three-layer checker
   texture, real ModelData, nonzero index offsets/base vertex, depth testing, and
-  alpha cutout; compare the presented pixels for both index widths. This is not
+  alpha cutout; compare exact color and float-depth readbacks across both index
+  widths, equal depths, and read-only depth masking. This is not
   a running mission or a deferred/material-variant parity test.
+- With `--presentation`, tone-map the real HDR scene attachment through
+  the stock shader and validate an asymmetric source and known SDR pixel.
 
 ## Engine development components
 
@@ -53,7 +56,7 @@ cmake --build build-dx12-probe --config Release
 
 Run in a visible interactive Windows session. Add `--debug` if the Windows
 Graphics Tools optional feature is installed. With the shader outputs present,
-append `--lens .\shader-out` or `--model .\shader-out`.
+append `--lens .\shader-out`, `--model .\shader-out` or `--presentation .\shader-out`.
 
 The Windows x64 probe was cross-compiled and linked with LLVM-MinGW, warnings as
 errors. It imports `d3d12.dll` and `dxgi.dll`. It was **not executed on Windows**

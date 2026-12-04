@@ -5,6 +5,7 @@
 #include "frame_descriptors.h"
 #include "solid_draw.h"
 #include "scene_targets.h"
+#include "fullscreen_pass.h"
 
 #include <memory>
 #include <optional>
@@ -30,6 +31,9 @@ public:
 	void endScene();
 	const SwapChain::Recording* activeFrame() const noexcept { return _active ? &*_active : nullptr; }
 	std::optional<SceneTargets::WritableViews> activeSceneGeometry() const;
+	// Tonemap/copy into a distinct, caller-owned composition target. The
+	// caller still owns HUD/menu composition and final gamma presentation.
+	void compositeScene(const FullscreenPass& pass, const FullscreenPass::Target& target, const void* constants);
 	const Device& device() const noexcept { return _device; }
 	FrameUpload& transientUpload() noexcept { return _uploads; }
 	FrameDescriptors& transientDescriptors() noexcept { return _descriptors; }

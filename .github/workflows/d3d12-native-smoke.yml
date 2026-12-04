@@ -7,12 +7,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: d3d12-native-smoke-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   warp:
+    concurrency:
+      group: d3d12-warp-fixture-${{ github.ref }}
+      cancel-in-progress: true
     if: github.event.repository.visibility == 'public'
     runs-on: windows-latest
     timeout-minutes: 12
@@ -49,15 +48,18 @@ jobs:
           $tools = 'C:\msys64\ucrt64\bin'
           $dxc = Join-Path $env:RUNNER_TEMP dxcompiler\bin\x64\dxc.exe
           if (!(Test-Path $dxc)) { throw 'DXC archive does not contain the Windows x64 compiler' }
-          python tools/directx12/compile_shader_probe.py --shaderc "$tools\libshaderc_shared.dll" --spirv-cross "$tools\spirv-cross.exe" --dxc $dxc --out build-dx12-smoke/shaders --group model-forward-diffuse --require-all
+          python tools/directx12/compile_shader_probe.py --shaderc "$tools\libshaderc_shared.dll" --spirv-cross "$tools\spirv-cross.exe" --dxc $dxc --out build-dx12-smoke/shaders --group model-forward-diffuse --group scene-tonemap --require-all
           exit $LASTEXITCODE
-      - name: Draw a stock indexed model on Windows WARP
+      - name: Draw a stock model and tone-map an HDR scene on Windows WARP
         shell: pwsh
         run: |
-          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp --model .\build-dx12-smoke\shaders
+          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp --model .\build-dx12-smoke\shaders --presentation .\build-dx12-smoke\shaders
           exit $LASTEXITCODE
 
   engine-build:
+    concurrency:
+      group: d3d12-engine-check-${{ github.ref }}
+      cancel-in-progress: false
     if: github.event.repository.visibility == 'public'
     runs-on: windows-2025
     timeout-minutes: 25

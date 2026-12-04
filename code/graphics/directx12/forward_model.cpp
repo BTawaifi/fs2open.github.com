@@ -50,7 +50,7 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	pso.RasterizerState.DepthClipEnable = TRUE;
 	pso.DepthStencilState.DepthEnable = TRUE;
 	pso.DepthStencilState.DepthWriteMask = format.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
 	pso.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
 		D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
 	pso.DepthStencilState.BackFace = pso.DepthStencilState.FrontFace;

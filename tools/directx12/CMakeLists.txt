@@ -9,6 +9,7 @@ add_executable(fso_dx12_probe
 	probe.cpp
 	lens_pipeline.cpp
 	model_probe.cpp
+	presentation_probe.cpp
 	texture_probe.cpp
 	../../code/graphics/directx12/device.cpp
 	../../code/graphics/directx12/frame_upload.cpp
@@ -18,6 +19,7 @@ add_executable(fso_dx12_probe
 	../../code/graphics/directx12/texture_upload.cpp
 	../../code/graphics/directx12/scene_targets.cpp
 	../../code/graphics/directx12/forward_model.cpp
+	../../code/graphics/directx12/fullscreen_pass.cpp
 )
 target_include_directories(fso_dx12_probe PRIVATE ../../code)
 target_compile_features(fso_dx12_probe PRIVATE cxx_std_17)

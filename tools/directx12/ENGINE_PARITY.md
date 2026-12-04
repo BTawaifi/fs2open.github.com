@@ -72,3 +72,9 @@ Native descriptor reservations now keep a matched resource/sampler page per
 draw, with each page retained by its frame slot until the fence is retired.
 Rollover no longer limits even a dense model layout to one sampler page;
 this is a correctness safeguard, not yet a performance benchmark.
+
+Scene composition uses a separate checked single-sample fullscreen target. The
+top-left D3D12 variant of the stock procedural triangle is tested with an
+asymmetric HDR source for the stock tone mapper. Display-referred HUD/UI
+composition and final whole-frame gamma remain separate gates, as does
+resize with different logical rendering and output dimensions.

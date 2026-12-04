@@ -131,7 +131,7 @@ void EngineForwardModels::install(screen& dispatch)
 		const auto map = material->get_texture_map(TM_BASE_TYPE);
 		const auto sampler = samplerFor(*material);
 		const ForwardModel::Format format{frame->colorFormat, frame->depthFormat,
-			material->get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE, FALSE,
+			material->get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE, frame->frontCounterClockwise,
 			material->get_depth_mode() == ZBUFFER_TYPE_FULL ? TRUE : FALSE};
 		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr());
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);

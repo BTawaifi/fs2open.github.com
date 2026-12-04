@@ -146,6 +146,16 @@ std::optional<SceneTargets::WritableViews> ViewportRenderer::activeSceneGeometry
 	return _scene->sceneGeometryViews(_active->commands);
 }
 
+void ViewportRenderer::compositeScene(const FullscreenPass& pass, const FullscreenPass::Target& target,
+	const void* constants)
+{
+	if (!_active || _sceneOpen || !_sceneTouched || !_scene) {
+		throw std::logic_error("D3D12 scene composition requires a closed scene pass from the current frame");
+	}
+	const auto sampled = _scene->sampledColor(SceneTargets::Color::Scene);
+	pass.draw(_active->commands, _descriptors, _uploads, target, {sampled.image, sampled.view}, constants);
+}
+
 void ViewportRenderer::endScene()
 {
 	if (!_active || !_sceneOpen) {

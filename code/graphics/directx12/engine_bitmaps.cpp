@@ -101,7 +101,22 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 			return false;
 		}
 	}
-	_images.insert_or_assign(handle, std::move(image));
+	auto& variants = _images[image.format == DXGI_FORMAT_R8_UNORM ? 1 : 0];
+	const auto previous = variants.find(handle);
+	if (previous != variants.end()) {
+		const auto& old = previous->second;
+		const auto sameLevel = [](const Level& a, const Level& b) {
+			return a.offset == b.offset && a.pitch == b.pitch && a.size == b.size;
+		};
+		if (old.width == image.width && old.height == image.height && old.format == image.format &&
+			std::equal(old.levels.begin(), old.levels.end(), image.levels.begin(), image.levels.end(), sameLevel) &&
+			old.bytes == image.bytes) {
+			// bm_lock forwards data on repeated locks. Identical bytes keep
+			// the resident GPU version and any pending upload transaction.
+			return true;
+		}
+	}
+	variants.insert_or_assign(handle, std::move(image));
 	return true;
 }
 
@@ -127,8 +142,9 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	if (handle < 0) {
 		return uploadImage(_white, frame, upload);
 	}
-	auto found = _images.find(handle);
-	if (found == _images.end()) {
+	auto& variants = _images[alphaMask ? 1 : 0];
+	auto found = variants.find(handle);
+	if (found == variants.end()) {
 		if (!bm_is_valid(handle)) {
 			throw std::invalid_argument("Invalid FreeSpace bitmap handle for Direct3D");
 		}
@@ -145,8 +161,8 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 		}
 		// Shared bitmap manager already invokes the installed data callback.
 		bm_unlock(handle);
-		found = _images.find(handle);
-		if (found == _images.end()) {
+		found = variants.find(handle);
+		if (found == variants.end()) {
 			throw std::runtime_error("Bitmap decoder returned no supported native D3D12 image");
 		}
 	}
@@ -158,7 +174,9 @@ void EngineBitmaps::install(screen& target)
 	target.gf_bm_data = [this](int handle, bitmap* data) { return data && stage(handle, *data); };
 	target.gf_bm_free_data = [this](bitmap_slot* slot, bool) {
 		if (slot) {
-			_images.erase(slot->entry.handle);
+			for (auto& variants : _images) {
+				variants.erase(slot->entry.handle);
+			}
 		}
 	};
 }

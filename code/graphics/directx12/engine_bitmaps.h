@@ -31,7 +31,9 @@ private:
 	};
 	const TextureUpload& uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
-	std::unordered_map<int, Image> _images;
+	// Alpha mask and color interpretations must not alias the same native
+	// texture, even when the bitmap manager uses the same logical handle.
+	std::array<std::unordered_map<int, Image>, 2> _images;
 	Image _white;
 };
 

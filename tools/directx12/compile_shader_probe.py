@@ -51,6 +51,12 @@ def stock_stages(root):
         yield "stock-" + kind.lower(), vertex, pixel, flags
 
 
+PRESENTATION_STAGES = (
+    ("scene-tonemap", "post-v.sdr", "tonemapping-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("scene-copy", "post-v.sdr", "copy-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("scene-gamma", "post-v.sdr", "gamma-correct-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+)
+
 def expand(root, name, flags, stack=()):
     if name in stack:
         raise ValueError(f"recursive include: {stack + (name,)}")
@@ -275,6 +281,7 @@ def main():
     compile_spirv = compiler(args.shaderc)
     status = {}
     groups = [(key, f"{base}-v.sdr", f"{base}-f.sdr", flags) for key, (base, flags) in SHADERS.items()]
+    groups.extend(PRESENTATION_STAGES)
     if args.stock:
         groups.extend(stock_stages(src))
     if args.group:
