@@ -55,7 +55,7 @@ game startup still does not select this incomplete dispatch.
 
 Texture state now commits when the native queue accepts a command list, not
 when a copy is recorded or when the subsequent swap succeeds. Dropping a
-recorded upload does not change the last completed texture state, and GPU
+recorded upload does not change the last submitted texture state, and GPU
 objects are retained until the reused frame slot's fence has been waited.
 The Windows probe includes a discard/retry with a subsequent sampled-image
 readback. The common shader audit now checks reflected register/array ranges

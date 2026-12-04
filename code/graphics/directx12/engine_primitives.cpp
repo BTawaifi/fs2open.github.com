@@ -8,7 +8,7 @@ namespace graphics::directx12 {
 
 EnginePrimitives::EnginePrimitives(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
 	ActiveFrame activeFrame)
-	: _activeFrame(std::move(activeFrame)), _buffers(device), _bitmaps(device), _defaultPass(device, vertex, pixel)
+	: _activeFrame(std::move(activeFrame)), _buffers(device), _uniforms(_buffers), _bitmaps(device), _defaultPass(device, vertex, pixel)
 {
 	if (!_activeFrame) {
 		throw std::invalid_argument("Native engine draw hooks require an active-frame source");
@@ -18,6 +18,7 @@ EnginePrimitives::EnginePrimitives(ID3D12Device* device, D3D12_SHADER_BYTECODE v
 void EnginePrimitives::install(screen& dispatch)
 {
 	installBufferHooks(dispatch, _buffers);
+	_uniforms.install(dispatch);
 	_bitmaps.install(dispatch);
 	dispatch.gf_render_primitives = [this](material* params, primitive_type type, vertex_layout* layout, int first,
 		int count, gr_buffer_handle buffer, size_t offset) {

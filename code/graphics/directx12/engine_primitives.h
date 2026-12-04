@@ -2,6 +2,7 @@
 
 #include "default_material_pass.h"
 #include "engine_bitmaps.h"
+#include "engine_uniforms.h"
 #include <optional>
 
 namespace graphics::directx12 {
@@ -22,11 +23,13 @@ public:
 	EnginePrimitives(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel, ActiveFrame activeFrame);
 	void install(screen& dispatch);
 	BufferStore& buffers() noexcept { return _buffers; }
+	EngineUniforms& uniforms() noexcept { return _uniforms; }
 	EngineBitmaps& bitmaps() noexcept { return _bitmaps; }
 
 private:
 	ActiveFrame _activeFrame;
 	BufferStore _buffers;
+	EngineUniforms _uniforms;
 	EngineBitmaps _bitmaps;
 	DefaultMaterialPass _defaultPass;
 };
