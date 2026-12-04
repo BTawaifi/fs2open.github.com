@@ -62,7 +62,16 @@ void VulkanRenderer::beginTrackedRenderPass(const PassBeginDesc& desc)
 
 void VulkanRenderer::acquireNextSwapChainImage()
 {
-	m_frames[m_currentFrame]->waitForFinish();
+	auto* const frame = m_frames[m_currentFrame].get();
+	frame->waitForFinish();
+
+	// Retire this slot's previous image before acquire updates the slot's image index.
+	// Otherwise an old image can keep pointing at the recycled slot and wait on
+	// unrelated work when the old image is acquired again.
+	const auto retiredImage = frame->lastAcquiredSwapchainImage();
+	if (retiredImage < m_swapChainImageRenderImage.size() && m_swapChainImageRenderImage[retiredImage] == frame) {
+		m_swapChainImageRenderImage[retiredImage] = nullptr;
+	}
 
 	// Acquire an image, recreating the swap chain as often as needed (bounded).
 	// The frame must never proceed without an acquired image: its image-available
@@ -81,7 +90,7 @@ void VulkanRenderer::acquireNextSwapChainImage()
 			}
 		}
 
-		status = m_frames[m_currentFrame]->acquireSwapchainImage(imageIndex);
+		status = frame->acquireSwapchainImage(imageIndex);
 		if (status != SwapChainStatus::eOutOfDate) {
 			break;
 		}
@@ -104,7 +113,7 @@ void VulkanRenderer::acquireNextSwapChainImage()
 		m_swapChainImageRenderImage[m_currentSwapChainImage]->waitForFinish();
 	}
 	// Reserve the image as in use
-	m_swapChainImageRenderImage[m_currentSwapChainImage] = m_frames[m_currentFrame].get();
+	m_swapChainImageRenderImage[m_currentSwapChainImage] = frame;
 }
 vk::Extent2D VulkanRenderer::wantedCompositionExtent() const
 {
