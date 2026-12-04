@@ -10,6 +10,8 @@
 #include <vulkan/vulkan.hpp>
 
 
+enum class EffectSnapshotMode;
+
 namespace graphics::vulkan {
 
 struct RenderTarget;
@@ -1162,7 +1164,7 @@ public:
 	 *
 	 * @param cmd Active command buffer (must be outside a render pass)
 	 */
-	void copyEffectTexture(vk::CommandBuffer cmd) const;
+	void copyEffectTexture(vk::CommandBuffer cmd, EffectSnapshotMode mode) const;
 
 	/**
 	 * @brief Copy scene depth to samplable depth copy for soft particle rendering

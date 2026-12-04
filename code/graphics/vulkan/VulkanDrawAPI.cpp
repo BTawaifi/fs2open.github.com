@@ -285,7 +285,7 @@ void vulkan_scene_texture_end()
 	High_dynamic_range = false;
 }
 
-void vulkan_copy_effect_texture()
+void vulkan_copy_effect_texture(EffectSnapshotMode mode)
 {
 	GR_DEBUG_SCOPE("Copy effect texture");
 
@@ -296,7 +296,7 @@ void vulkan_copy_effect_texture()
 		return;
 	}
 
-	renderer->copyEffectTexture();
+	renderer->copyEffectTexture(mode);
 }
 
 void vulkan_draw_sphere(material* material_def, float /*rad*/)

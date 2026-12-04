@@ -66,6 +66,8 @@ struct Counters {
 	double catchup_dropped_s = 0.0;
 	int lethal_retries = 0;
 	unsigned creations = 0;
+	unsigned ordinary_snapshot_copies = 0;
+	unsigned lens_snapshot_copies = 0;
 	std::vector<std::array<int, 3>> transits;   // transit id, cells integrated, cells deferred
 };
 
@@ -115,7 +117,8 @@ inline bool enabled()
 					"gpu_copy,gpu_post,gpu_frame,gpu_particles,gpu_poofs,gpu_batch,gpu_mid,gpu_cockpit,gpu_ui,gpu_flush1,gpu_flush2");
 				if (alcubierre_counters_enabled()) {
 					fprintf(s.file, ",rk4_steps,tide_cells,tide_deferred,catchup_dropped_s,lethal_retries,creations,tide_transits,"
-						"cpu_buffer,cyc_lattice,cyc_lighting,cyc_process,cyc_hull_draw,cyc_lens_draw,cyc_scene,cyc_flip,cyc_buffer");
+						"cpu_buffer,cyc_lattice,cyc_lighting,cyc_process,cyc_hull_draw,cyc_lens_draw,cyc_scene,cyc_flip,cyc_buffer,"
+						"ordinary_snapshot_copies,lens_snapshot_copies");
 				}
 				fprintf(s.file, "\n");
 			}
@@ -205,6 +208,7 @@ inline void write_record(State& s, FrameRecord& record)
 		for (CpuSection section : order) {
 			fprintf(s.file, ",%llu", static_cast<unsigned long long>(record.cpu_cycles[section]));
 		}
+		fprintf(s.file, ",%u,%u", c.ordinary_snapshot_copies, c.lens_snapshot_copies);
 	}
 	fprintf(s.file, "\n");
 	release_pairs(record);
@@ -313,6 +317,20 @@ inline std::uint64_t cycles_now()
 inline Counters* counters()
 {
 	return !(Game_mode & GM_MULTIPLAYER) && alcubierre_counters_enabled() && state().file ? &state().current.counters : nullptr;
+}
+
+// Count copies submitted by the renderer, even if mip generation later falls back.
+inline void note_snapshot_copy(bool lens_source)
+{
+	auto& s = state();
+	if (s.file && alcubierre_counters_enabled()) {
+		auto& c = s.current.counters;
+		if (lens_source) {
+			++c.lens_snapshot_copies;
+		} else {
+			++c.ordinary_snapshot_copies;
+		}
+	}
 }
 
 inline void note_lens(bool half, double cover)

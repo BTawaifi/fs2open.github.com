@@ -788,6 +788,11 @@ struct gr_memory_stats {
 	size_t gpu_render_target_bytes = 0;
 };
 
+enum class EffectSnapshotMode {
+	Scene,       // The initial snapshot, including the ordinary distortion texture.
+	LensRefresh, // Between native lenses; refresh only the lens texture when it is usable.
+};
+
 typedef struct screen {
 	int max_w = 0, max_h = 0; // Width and height
 	int max_w_unscaled = 0, max_h_unscaled = 0;
@@ -951,7 +956,7 @@ typedef struct screen {
 
 	std::function<void()> gf_scene_texture_begin;
 	std::function<void()> gf_scene_texture_end;
-	std::function<void()> gf_copy_effect_texture;
+	std::function<void(EffectSnapshotMode)> gf_copy_effect_texture;
 
 	std::function<void(int zbias)> gf_zbias;
 
@@ -1386,7 +1391,10 @@ inline void gr_flush_mapped_buffer(gr_buffer_handle handle, size_t offset, size_
 
 #define gr_scene_texture_begin GR_CALL(gr_screen.gf_scene_texture_begin)
 #define gr_scene_texture_end GR_CALL(gr_screen.gf_scene_texture_end)
-#define gr_copy_effect_texture GR_CALL(gr_screen.gf_copy_effect_texture)
+inline void gr_copy_effect_texture(EffectSnapshotMode mode = EffectSnapshotMode::Scene)
+{
+	gr_screen.gf_copy_effect_texture(mode);
+}
 
 #define gr_post_process_set_effect GR_CALL(gr_screen.gf_post_process_set_effect)
 #define gr_post_process_set_defaults GR_CALL(gr_screen.gf_post_process_set_defaults)

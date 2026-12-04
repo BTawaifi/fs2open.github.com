@@ -223,7 +223,7 @@ void gr_stub_scene_texture_end()
 {
 }
 
-void gr_stub_copy_effect_texture()
+void gr_stub_copy_effect_texture(EffectSnapshotMode)
 {
 }
 

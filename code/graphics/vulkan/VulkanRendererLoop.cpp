@@ -470,7 +470,7 @@ void VulkanRenderer::endSceneRendering()
 	m_useGbufRenderPass = false;
 }
 
-void VulkanRenderer::copyEffectTexture()
+void VulkanRenderer::copyEffectTexture(EffectSnapshotMode mode)
 {
 	if (!m_sceneRendering || !m_postProcessor || !m_postProcessor->isInitialized()) {
 		return;
@@ -481,8 +481,8 @@ void VulkanRenderer::copyEffectTexture()
 	// For G-buffer: all 6 color attachments transition to eShaderReadOnlyOptimal
 	m_currentCommandBuffer.endRenderPass();
 
-	// Copy scene color → effect texture (handles scene color transitions)
-	m_postProcessor->copyEffectTexture(m_currentCommandBuffer);
+	// Copy the current scene color and restore its attachment layout.
+	m_postProcessor->copyEffectTexture(m_currentCommandBuffer, mode);
 
 	// If G-buffer is active, transition attachments 1-5 for render pass resume
 	if (m_useGbufRenderPass) {

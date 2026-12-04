@@ -29,6 +29,7 @@
 #include "lighting/lighting.h"
 #include "render/3d.h"
 #include "render/batching.h"
+#include "ship/alcubierre_perf.h"
 #include "tracing/tracing.h"
 #ifdef USE_OPENGL_ES
 #include "es_compatibility.h"
@@ -1092,7 +1093,7 @@ GLuint gr_opengl_get_lens_source_texture()
 	return Lens_source_frame == Framecount ? Lens_source_texture : 0;
 }
 
-void gr_opengl_copy_effect_texture()
+void gr_opengl_copy_effect_texture(EffectSnapshotMode mode)
 {
 	GR_DEBUG_SCOPE("Copy effect texture");
 
@@ -1100,16 +1101,26 @@ void gr_opengl_copy_effect_texture()
 		return;
 	}
 
-    //Make sure we're reading from the up-to-date color texture
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-	glDrawBuffer(GL_COLOR_ATTACHMENT5);
-	glBlitFramebuffer(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, gr_screen.max_w, gr_screen.max_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	// In both modes the source is the current scene color. If the first
+	// lens already used the mipmapped texture, ordinary distortion no
+	// longer needs its own copy unless the lens refresh fails.
+	glReadBuffer(GL_COLOR_ATTACHMENT0);
+	const bool lens_only = mode == EffectSnapshotMode::LensRefresh && gr_opengl_get_lens_source_texture() != 0;
+	const auto copy_ordinary = [] {
+		glDrawBuffer(GL_COLOR_ATTACHMENT5);
+		glBlitFramebuffer(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, gr_screen.max_w, gr_screen.max_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		alcubierre_perf::note_snapshot_copy(false);
+	};
+	if (!lens_only) {
+		copy_ordinary();
+	}
 
 	Lens_source_frame = -1;
 	if (batching_warp_bubbles_queued() && opengl_create_lens_source()) {
 		GR_DEBUG_SCOPE("Warp lens source mips");
 		glDrawBuffer(GL_COLOR_ATTACHMENT6);
 		glBlitFramebuffer(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, gr_screen.max_w, gr_screen.max_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		alcubierre_perf::note_snapshot_copy(true);
 		GL_state.Texture.SetActiveUnit(0);
 		GL_state.Texture.SetTarget(GL_TEXTURE_2D);
 		GL_state.Texture.Enable(Lens_source_texture);
@@ -1123,6 +1134,11 @@ void gr_opengl_copy_effect_texture()
 			glDrawBuffer(GL_COLOR_ATTACHMENT0);
 			opengl_discard_lens_source();
 		}
+	}
+	if (lens_only && Lens_source_frame != Framecount) {
+		// A stale ordinary copy would lose the farther lenses. Refresh it
+		// from the same scene before handing it to the next lens instead.
+		copy_ordinary();
 	}
 	glDrawBuffer(GL_COLOR_ATTACHMENT0);
 }
