@@ -31,3 +31,20 @@ The full [model notes](MODEL.md) and [live validation checklist][checks] are kep
 separate from this minimal branch. Multiplayer uses the conventional warp path.
 
 [checks]: https://github.com/BTawaifi/fs2open.github.com/blob/f08420d4b2706e9d9caca6fcd9a592efa0d6d273/tools/alcubierre/MERGE_CHECKLIST.md
+
+### Compatibility notes
+
+- Use a different overlay folder name per source mod. FreeSpace treats the first
+  `-mod` entry as the primary mod, so the overlay gets its own per-mod settings.
+  Existing settings are not deleted, but they aren't automatically copied.
+  Primary-mod names reported to scripts and some custom HUD IDs can also change.
+- A higher-priority source's table shadows lower copies with the same
+  case-insensitive filename, even if the lower copy contains different classes
+  or type flags. Buffer capacities are a heuristic, not a full simulation of
+  ship table parsing; use `--keep` to retain hand-tuned capacities.
+- New overlays bundle sounds but do not register a custom bubble animation.
+  The engine uses the active game's default warp effect unless the game
+  supplies a valid `Alcubierre Bubble` effect. If regenerating an old overlay,
+  use a fresh output folder or move its generated `alcubierre-fbl.tbm` out of
+  `data/tables` first: that old table required a retail animation that standalone
+  games may not have.

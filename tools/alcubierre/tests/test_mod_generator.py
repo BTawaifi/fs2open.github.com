@@ -1,5 +1,6 @@
 """Isolated table-generator regression tests (no FreeSpace executable)."""
 
+import struct
 import sys
 import subprocess
 import tempfile
@@ -51,6 +52,37 @@ class LegacyCaseTest(unittest.TestCase):
                     self.assertNotIn(b"$Enable Alcubierre Interfaces:", contents)
 
 
+class TablePriorityTest(unittest.TestCase):
+    @staticmethod
+    def make_vp(path, name, data):
+        def entry(name, offset=0, size=0, timestamp=0):
+            return struct.pack("<ii32si", offset, size, name.encode("ascii"), timestamp)
+
+        entries = (entry("data"), entry("tables"), entry(name, 16, len(data), 1), entry(".."), entry(".."))
+        path.write_bytes(struct.pack("<4siii", b"VPVP", 2, 16 + len(data), len(entries)) + data + b"".join(entries))
+
+    def test_case_insensitive_shadowing_across_loose_and_vp_sources(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            high = root / "High"
+            low = root / "Low"
+            for source in (high, low):
+                (source / "data/tables").mkdir(parents=True)
+
+            visible = high / "data/tables/Custom-shp.tbm"
+            visible.write_bytes(b"#Ship Classes\n$Name: Custom\n#End\n")
+            shadowed = b'#Ship Classes\n$Name: Custom\n$Flags: ( "capital" )\n$Name: Hidden\n#End\n'
+            self.make_vp(high / "a.vp", "CUSTOM-shp.tbm", shadowed)
+            (low / "data/tables/custom-shp.tbm").write_bytes(shadowed)
+            self.make_vp(high / "b.vp", "ships.tbl", b"#Ship Classes\n$Name: Archive A\n#End\n")
+            self.make_vp(high / "Z.vp", "SHIPS.tbl", b"#Ship Classes\n$Name: Archive Z\n#End\n")
+            (low / "data/tables/other-shp.tbm").write_bytes(b"#Ship Classes\n$Name: Unrelated\n#End\n")
+
+            capacities, rules, _ = generator.collect_classes([str(high), str(low)], [])
+            self.assertEqual(capacities, {"Custom": 400, "Archive A": 400, "Unrelated": 400})
+            self.assertEqual(rules["Custom"], "name")
+
+
 class ConverterCliTest(unittest.TestCase):
     def test_overlay_writes_only_the_output_and_copies_support_assets(self):
         with tempfile.TemporaryDirectory() as work:
@@ -76,7 +108,17 @@ class ConverterCliTest(unittest.TestCase):
                 asset = output / "data" / relative
                 self.assertEqual(asset.read_bytes(), (Path(generator.SUPPORT_DIR) / relative).read_bytes())
             self.assertEqual(ships.read_bytes(), source)
-            self.assertEqual(len(list(output.rglob("*.*"))), 7)
+            self.assertFalse((output / "data/tables/alcubierre-fbl.tbm").exists())
+            self.assertEqual(len(list(output.rglob("*.*"))), 6)
+
+            # Regenerating must not leave the old animation requirement in
+            # place silently or destroy an existing user's table.
+            stale = output / "data/tables/alcubierre-fbl.tbm"
+            stale.write_bytes(b"legacy table")
+            result = subprocess.run(command + ["--force"], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"legacy bubble table exists", result.stderr)
+            self.assertEqual(stale.read_bytes(), b"legacy table")
 
 
 if __name__ == "__main__":
