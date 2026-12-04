@@ -214,7 +214,7 @@ static std::tuple<bool, bool, ship_weapon_collision_data> ship_weapon_check_coll
 	Assert( shipp->objnum == OBJ_INDEX(ship_objp));
 
 	// Make ships that are warping in not get collision detection done
-	if ( shipp->is_arriving() ) return {false, true, {std::nullopt, -1, false, -1, -1, ZERO_VECTOR, false, false}};
+	if ( shipp->is_arriving() && !ship_objp->flags[Object::Object_Flags::Alcubierre_transit] ) return {false, true, {std::nullopt, -1, false, -1, -1, ZERO_VECTOR, false, false}};
 	
 	//	Return information for AI to detect incoming fire.
 	//	Could perhaps be done elsewhere at lower cost --MK, 11/7/97
@@ -235,8 +235,11 @@ static std::tuple<bool, bool, ship_weapon_collision_data> ship_weapon_check_coll
 	vec3d weapon_start_pos = weapon_objp->last_pos;
 	// Maybe take into account the ship's velocity, so it won't later overstep the weapon's
 	// current position (what will be its last_pos next frame)
-	if (The_mission.ai_profile()->flags[AI::Profile_Flags::Fixed_ship_weapon_collision])
+	if (ship_objp->flags[Object::Object_Flags::Alcubierre_transit]) {
+		weapon_start_pos += ship_objp->pos - ship_objp->last_pos;
+	} else if (The_mission.ai_profile()->flags[AI::Profile_Flags::Fixed_ship_weapon_collision]) {
 		weapon_start_pos += ship_objp->phys_info.vel * flFrametime;
+	}
 
 	if (!IS_VEC_NULL(&The_mission.gravity) && wip->gravity_const != 0.0f) {
 		// subtle point about simulating collisions against a parabola
@@ -801,7 +804,7 @@ int collide_ship_weapon( obj_pair * pair )
 	}
 
 	// Don't check collisions for player if past first warpout stage.
-	if ( Player->control_mode > PCM_WARPOUT_STAGE1)	{
+	if ( Player->control_mode > PCM_WARPOUT_STAGE1 && !ship->flags[Object::Object_Flags::Alcubierre_transit])	{
 		if ( ship == Player_obj )
 			return 0;
 	}
@@ -813,7 +816,7 @@ int collide_ship_weapon( obj_pair * pair )
 	// If it does hit, don't check the pair until about 200 ms before collision.  
 	// If it does not hit and is within error tolerance, cull the pair.
 
-	if ( (sip->is_big_or_huge()) && (weapon_obj->phys_info.flags & PF_CONST_VEL) ) {
+	if ( !ship->flags[Object::Object_Flags::Alcubierre_transit] && (sip->is_big_or_huge()) && (weapon_obj->phys_info.flags & PF_CONST_VEL) ) {
 		// Check when within ~1.1 radii.  
 		// This allows good transition between sphere checking (leaving the laser about 200 ms from radius) and checking
 		// within the sphere with little time between.  There may be some time for "small" big ships
@@ -831,7 +834,7 @@ int collide_ship_weapon( obj_pair * pair )
 	if (do_postproc)
 		ship_weapon_process_collision(pair, collision_data);
 
-	if ( check_if_never_hits )	{
+	if ( check_if_never_hits && !ship->flags[Object::Object_Flags::Alcubierre_transit] )	{
 		// Since we didn't hit, check to see if we can disable all future collisions
 		// between these two.
 		return weapon_will_never_hit( weapon_obj, ship, pair );
@@ -857,7 +860,7 @@ collision_result collide_ship_weapon_check( obj_pair * pair )
 	}
 
 	// Don't check collisions for player if past first warpout stage.
-	if ( Player->control_mode > PCM_WARPOUT_STAGE1)	{
+	if ( Player->control_mode > PCM_WARPOUT_STAGE1 && !ship->flags[Object::Object_Flags::Alcubierre_transit])	{
 		if ( ship == Player_obj )
 			return {false, std::any(), &ship_weapon_process_collision};
 	}
@@ -869,7 +872,7 @@ collision_result collide_ship_weapon_check( obj_pair * pair )
 	// If it does hit, don't check the pair until about 200 ms before collision.
 	// If it does not hit and is within error tolerance, cull the pair.
 
-	if ( (sip->is_big_or_huge()) && (weapon_obj->phys_info.flags & PF_CONST_VEL) ) {
+	if ( !ship->flags[Object::Object_Flags::Alcubierre_transit] && (sip->is_big_or_huge()) && (weapon_obj->phys_info.flags & PF_CONST_VEL) ) {
 		// Check when within ~1.1 radii.
 		// This allows good transition between sphere checking (leaving the laser about 200 ms from radius) and checking
 		// within the sphere with little time between.  There may be some time for "small" big ships
@@ -882,7 +885,8 @@ collision_result collide_ship_weapon_check( obj_pair * pair )
 	}
 
 	const auto& [do_postproc, check_if_never_hits, collision_data] = ship_weapon_check_collision( ship, weapon_obj );
-	bool never_hits = check_if_never_hits ? weapon_will_never_hit( weapon_obj, ship, pair ) : false;
+	bool never_hits = check_if_never_hits && !ship->flags[Object::Object_Flags::Alcubierre_transit]
+		? weapon_will_never_hit(weapon_obj, ship, pair) : false;
 
 	return {never_hits, do_postproc ? collision_data : std::any(), &ship_weapon_process_collision};
 }

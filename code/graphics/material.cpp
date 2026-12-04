@@ -5,6 +5,9 @@
 #include "graphics/shadows.h"
 #include "globalincs/systemvars.h"
 #include "cmdline/cmdline.h"
+#include "graphics/shader_types.h"
+
+#include <cstdlib>
 
 #define MODEL_SDR_FLAG_MODE_CPP
 #include "def_files/data/effects/model_shader_flags.h"
@@ -746,6 +749,27 @@ void model_material::reset_alpha_mult() {
 	Alpha_mult = 1.0f;
 }
 
+void material_prewarm_alcubierre_shaders_if_requested()
+{
+	const char* enabled = std::getenv("ALCUBIERRE_PREWARM_SHADERS");
+	if (!enabled || enabled[0] != '1' || enabled[1] != '\0' || (Game_mode & GM_MULTIPLAYER) ||
+		!gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+		return;
+	}
+
+	// Compile the embedded variants without drawing a synthetic scene or allocating lens textures.
+	// Vulkan still creates the draw-specific pipelines (and the lens targets) on the first real draw.
+	if (gr_is_capable(gr_capability::CAPABILITY_LARGE_SHADER)) {
+		gr_maybe_create_shader(SDR_TYPE_MODEL, MODEL_SDR_FLAG_HULL_OPTICS);
+		if (shadows_use_raytracing()) {
+			gr_maybe_create_shader(SDR_TYPE_MODEL, MODEL_SDR_FLAG_HULL_OPTICS | MODEL_SDR_FLAG_RT_SHADOWS);
+		}
+	}
+	gr_maybe_create_shader(SDR_TYPE_EFFECT_DISTORTION, SDR_FLAG_DISTORT_ALCUBIERRE);
+	gr_maybe_create_shader(SDR_TYPE_EFFECT_PARTICLE, SDR_FLAG_EFFECT_LAYERING);
+	gr_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, SDR_FLAG_EFFECT_LAYERING);
+}
+
 uint model_material::get_shader_flags() const
 {
 	uint Shader_flags = 0;
@@ -768,6 +792,10 @@ uint model_material::get_shader_flags() const
 	// on MODEL_SDR_FLAG_RT_SHADOWS in model_shader_flags.h.
 	if (is_shadow_receiving() && shadows_use_raytracing()) {
 		Shader_flags |= MODEL_SDR_FLAG_RT_SHADOWS;
+	}
+
+	if (get_hull_optics() != nullptr) {
+		Shader_flags |= MODEL_SDR_FLAG_HULL_OPTICS;
 	}
 
     if (!gr_is_capable(gr_capability::CAPABILITY_LARGE_SHADER)) {
@@ -841,6 +869,9 @@ uint particle_material::get_shader_flags() const
 	if ( Point_sprite ) {
 		flags |= SDR_FLAG_PARTICLE_POINT_GEN;
 	}
+	if (get_layer_filter() != 0) {
+		flags |= SDR_FLAG_EFFECT_LAYERING;
+	}
 
 	return flags;
 }
@@ -849,6 +880,14 @@ distortion_material::distortion_material():
 material()
 {
 	set_shader_type(SDR_TYPE_EFFECT_DISTORTION);
+}
+
+uint distortion_material::get_shader_flags() const
+{
+	if (Warp_bubble == nullptr) {
+		return 0;
+	}
+	return SDR_FLAG_DISTORT_ALCUBIERRE;
 }
 
 void distortion_material::set_thruster_rendering(bool enabled)
@@ -925,6 +964,11 @@ void movie_material::setVtex(int _Vtex) {
 
 batched_bitmap_material::batched_bitmap_material() {
 	set_shader_type(SDR_TYPE_BATCHED_BITMAP);
+}
+
+uint batched_bitmap_material::get_shader_flags() const
+{
+	return get_layer_filter() != 0 ? SDR_FLAG_EFFECT_LAYERING : 0;
 }
 
 nanovg_material::nanovg_material() {

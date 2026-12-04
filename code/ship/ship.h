@@ -1307,6 +1307,14 @@ public:
 	int warpin_params_index;
 	int warpout_params_index;
 
+	// Alcubierre static metric buffer (tools/alcubierre/MODEL.md section 13). Absent block: the ship has none.
+	bool alcubierre_buffer;
+	float alcubierre_buffer_capacity;
+	float alcubierre_buffer_duration;
+	float alcubierre_buffer_energy_drain;
+	float alcubierre_buffer_lockout;
+	float alcubierre_buffer_cooldown;
+
 	flagset<Ship::Info_Flags> flags;							//	See SIF_xxxx - changed to uint by Goober5000, changed back by Zacam, and changed to something entirely different by The E!
 	int		ai_class;							//	Index into Ai_classes[].  Defined in ai.tbl
 	float		max_speed, min_speed, max_accel;
@@ -1806,6 +1814,7 @@ extern void change_ship_type(int n, int ship_type, int by_sexp = 0);
 extern void ship_process_pre( object * objp, float frametime );
 extern void ship_process_post( object * objp, float frametime );
 extern void ship_render( object * obj, model_draw_list * scene );
+int ship_render_get_insignia(object* obj, ship* shipp);
 // whether this ship class shows a cockpit at all: it has a cockpit model and the player hasn't turned cockpits off
 extern bool ship_cockpit_enabled(const ship_info* sip);
 // whether the cockpit model is rendered for this ship class when it is the viewer
@@ -2011,6 +2020,7 @@ extern int get_quadrant(const vec3d *hit_pnt, const object *shipobjp = nullptr);
 int ship_secondary_bank_has_ammo(int shipnum);	// check if current secondary bank has ammo
 
 int ship_engine_ok_to_warp(ship *sp);		// check if ship has engine power to warp
+int ship_engine_ok_to_warp_unbuffered(ship *sp);	// the same check without the Alcubierre buffer brace and lockout
 int ship_navigation_ok_to_warp(ship *sp);	// check if ship has navigation power to warp
 bool ship_can_warp_full_check(ship *sp);		// checks both the warp flags and ship_engine_ok_to_warp() and ship_navigation_ok_to_warp() --wookieejedi
 bool ship_can_bay_depart(ship *sp);			// checks to see if a ship has a departure location as a bay and if the mothership is present

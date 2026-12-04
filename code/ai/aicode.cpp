@@ -3402,15 +3402,30 @@ void ai_stay_still(object *still_objp, vec3d *view_pos)
 // when two objects have completed docking.  used because we can dock object initially at misison load
 // time (meaning that ai_dock() might never get called).  docker has docked with dockee (i.e. docker
 // would be a freighter and dockee would be a cargo).
-void ai_do_objects_docked_stuff(object *docker, int docker_point, object *dockee, int dockee_point, bool update_clients)
+static bool ai_dock_paused_for_transit(const object* docker, const object* dockee)
+{
+	return shipfx_alcubierre_owns_dock_member(docker) || shipfx_alcubierre_owns_dock_member(dockee);
+}
+
+static bool ai_can_attach_to_dockpoint(object* docker, int docker_point, object* dockee, int dockee_point)
+{
+	if (ai_dock_paused_for_transit(docker, dockee)) {
+		return false;
+	}
+	return !dock_check_find_direct_docked_object(docker, dockee) &&
+		!dock_find_object_at_dockpoint(docker, docker_point) &&
+		!dock_find_object_at_dockpoint(dockee, dockee_point);
+}
+
+bool ai_do_objects_docked_stuff(object *docker, int docker_point, object *dockee, int dockee_point,
+	bool update_clients, bool align_pose)
 {
 	Assert((docker != NULL) && (dockee != NULL));
-
-	// make sure they're not already docked!
-	if (dock_check_find_direct_docked_object(docker, dockee))
-	{
-		Warning(LOCATION, "Call to ai_do_objects_docked_stuff when objects are already docked!  Trace out and fix!\n");
-		return;
+	if (!ai_can_attach_to_dockpoint(docker, docker_point, dockee, dockee_point)) {
+		return false;
+	}
+	if (align_pose) {
+		dock_orient_and_approach(docker, docker_point, dockee, dockee_point, DOA_DOCK_STAY);
 	}
 
 	// link the two objects
@@ -3444,6 +3459,7 @@ void ai_do_objects_docked_stuff(object *docker, int docker_point, object *dockee
 	// add multiplayer hook here to deal with docked objects.  
 	if ( MULTIPLAYER_MASTER && update_clients)
 		send_ai_info_update_packet( docker, AI_UPDATE_DOCK, dockee );
+	return true;
 }
 
 // code which is called when objects become undocked. Equivalent of above function.
@@ -3507,6 +3523,10 @@ void ai_dock_with_object(object *docker, int docker_index, object *dockee, int d
 	Assert(docker_index >= 0);
 	Assert(dockee_index >= 0);
 
+	if (dock_type == AIDO_DOCK_NOW && !ai_can_attach_to_dockpoint(docker, docker_index, dockee, dockee_index)) {
+		return;
+	}
+
 	ai_info *aip = &Ai_info[Ships[docker->instance].ai_index];
 
 	aip->goal_objnum = OBJ_INDEX(dockee);
@@ -3565,8 +3585,7 @@ void ai_dock_with_object(object *docker, int docker_index, object *dockee, int d
 			+ goal_sip->animations.getAll(goal_shipp_pmi, animation::ModelAnimationTriggerType::Docking_Stage3, dockee_index)
 			+ goal_sip->animations.getAll(goal_shipp_pmi, animation::ModelAnimationTriggerType::Docked, dockee_index)).start(animation::ModelAnimationDirection::FWD, true, true);
 
-		dock_orient_and_approach(docker, docker_index, dockee, dockee_index, DOA_DOCK_STAY);
-		ai_do_objects_docked_stuff( docker, docker_index, dockee, dockee_index, false );
+		ai_do_objects_docked_stuff(docker, docker_index, dockee, dockee_index, false, true);
 	}
 	// pick a path to use to start docking
 	else
@@ -12001,6 +12020,14 @@ void ai_dock()
 	case AIS_DOCK_3:
 	{
 		Assert(aip->goal_objnum != -1);
+		// An Alcubierre transit owns the assembly's pose; wait instead of steering
+		// into the target's moving dockpoint or claiming to have attached.
+		if (ai_dock_paused_for_transit(Pl_objp, goal_objp)) {
+			if (!shipfx_alcubierre_owns_dock_member(Pl_objp)) {
+				accelerate_ship(aip, 0.0f);
+			}
+			break;
+		}
 		int	r;
 
 		if ((r = maybe_dock_obstructed(Pl_objp, goal_objp,0)) != -1) {
@@ -12028,13 +12055,23 @@ void ai_dock()
 
 			if (dist < tolerance)
 			{
-				// - Removed by MK on 11/7/97, causes errors for ships docked at mission start: maybe_recreate_path(Pl_objp, aip, 1);
+				const bool already_attached = dock_find_object_at_dockpoint(Pl_objp, docker_index) == goal_objp &&
+					dock_find_object_at_dockpoint(goal_objp, dockee_index) == Pl_objp;
+				if (!already_attached &&
+					!ai_can_attach_to_dockpoint(Pl_objp, docker_index, goal_objp, dockee_index)) {
+					break;
+				}
+
+				// Retain the conventional align/reset even if a script already linked
+				// the pair. The transit pause above still blocks an unsafe approach.
 				dist = dock_orient_and_approach(Pl_objp, docker_index, goal_objp, dockee_index, DOA_DOCK);
 				Assert(dist != UNINITIALIZED_VALUE);
-
 				physics_ship_init(Pl_objp);
 
-				ai_do_objects_docked_stuff( Pl_objp, docker_index, goal_objp, dockee_index );
+				if (!already_attached &&
+					!ai_do_objects_docked_stuff(Pl_objp, docker_index, goal_objp, dockee_index)) {
+					break;
+				}
 
 				if (aip->submode == AIS_DOCK_3) {
 					// Play a ship docking attach sound
@@ -14739,7 +14776,7 @@ void ai_warp_out(object *objp)
 	// Goober5000 - make sure the flag is clear (if it was previously set)
 	aip->ai_flags.remove(AI::AI_Flags::Trying_unsuccessfully_to_warp);
 
-	WarpParams* warp_params = &Warp_params[shipp->warpout_params_index];
+	const auto* warp_params = &shipfx_runtime_warp_params(shipp->warpout_params_index);
 
 	switch (aip->submode) {
 	case AIS_WARP_1:
@@ -14794,7 +14831,19 @@ void ai_warp_out(object *objp)
 	case AIS_WARP_4: {
 		// Only lets the ship warp after waiting for the warpout engage time
 		if ( (Missiontime / 100) >= (aip->submode_start_time / 100 + warp_params->warpout_engage_time) ) {
-			shipfx_warpout_start(objp);
+			const object_h departing(objp);
+			const bool alcubierre = shipp->warpout_effect && shipp->warpout_effect->isAlcubierre();
+			const bool claimed = shipfx_alcubierre_owns_dock_member(objp);
+			const auto result = shipfx_warpout_start(objp);
+			if (!departing.objp_or_null() || aip->mode != AIM_WARP_OUT || aip->submode != AIS_WARP_4) {
+				break; // A synchronous warp hook may remove the ship or change its orders.
+			}
+			if (result != WarpoutStartResult::ScriptHandled && (alcubierre || claimed) &&
+			    !shipp->flags[Ship::Ship_Flags::Depart_warp] &&
+			    !objp->flags[Object::Object_Flags::Should_be_dead]) {
+				aip->submode_start_time = Missiontime + fl2f(0.25f);
+				break; // Retry a rejected Alcubierre/overlapping departure rather than waiting forever.
+			}
 			aip->submode = AIS_WARP_5;
 			aip->submode_start_time = Missiontime;
 		}

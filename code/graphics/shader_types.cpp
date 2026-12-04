@@ -133,6 +133,11 @@ static ShaderVariantInfo SHADER_VARIANTS[] = {
 
 	{SDR_TYPE_EFFECT_PARTICLE, true, SDR_FLAG_PARTICLE_POINT_GEN, "FLAG_EFFECT_GEOMETRY", {VATTRIB_UVEC}, "Geometry shader point-based particles"},
 
+	{SDR_TYPE_EFFECT_PARTICLE, false, SDR_FLAG_EFFECT_LAYERING, "FLAG_ALCUBIERRE_LAYER", {}, "Alcubierre layer split"},
+	{SDR_TYPE_BATCHED_BITMAP, false, SDR_FLAG_EFFECT_LAYERING, "FLAG_ALCUBIERRE_LAYER", {}, "Alcubierre layer split"},
+
+	{SDR_TYPE_EFFECT_DISTORTION, false, SDR_FLAG_DISTORT_ALCUBIERRE, "FLAG_ALCUBIERRE", {}, "Alcubierre bubble lens"},
+
 	{SDR_TYPE_DEFERRED_LIGHTING, false, SDR_FLAG_ENV_MAP, "ENV_MAP", {}, "Render ambient light with env and irrmaps"},
 
 	{SDR_TYPE_DEFERRED_LIGHTING, false, SDR_FLAG_DEFERRED_RT_SHADOWS, "RT_SHADOWS", {}, "Use raytraced (TLAS ray query) shadows instead of cascaded shadow maps"},
@@ -302,6 +307,21 @@ SCP_string shader_get_smaa_defines(AntiAliasMode aa_mode, bool glsl4)
 	}
 
 	return defines;
+}
+
+bool shader_variant_requires_embedded_sources(shader_type type, unsigned int flags)
+{
+	switch (type) {
+	case SDR_TYPE_MODEL:
+		return (flags & MODEL_SDR_FLAG_HULL_OPTICS) != 0;
+	case SDR_TYPE_EFFECT_DISTORTION:
+		return (flags & SDR_FLAG_DISTORT_ALCUBIERRE) != 0;
+	case SDR_TYPE_EFFECT_PARTICLE:
+	case SDR_TYPE_BATCHED_BITMAP:
+		return (flags & SDR_FLAG_EFFECT_LAYERING) != 0;
+	default:
+		return false;
+	}
 }
 
 SCP_string shader_get_shadow_cascade_defines()

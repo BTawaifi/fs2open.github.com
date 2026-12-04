@@ -170,6 +170,7 @@ void OptionsManager::removeOption(const std::shared_ptr<const OptionBase>& optio
 		return;
 
 	_optionsMapping.erase(option->getConfigKey());
+	_optionsSorted = false;
 	_options.erase(
 	    std::remove_if(_options.begin(), _options.end(),
 	                   [option](const std::shared_ptr<const OptionBase>& ptr) { return ptr == option; }));
@@ -179,7 +180,8 @@ void OptionsManager::removeOption(const std::shared_ptr<const OptionBase>& optio
 const OptionBase* OptionsManager::getOptionByKey(SCP_string key)
 {
 	for (size_t i = 0; i < _options.size(); i++) {
-		if (_options[i].get()->getConfigKey() == key) {
+		if (_options[i]->getConfigKey() == key &&
+			(Enable_alcubierre_interfaces || !_options[i]->getFlags()[OptionFlags::AlcubierreInterface])) {
 			return _options[i].get();
 		}
 	}
@@ -212,9 +214,15 @@ const SCP_vector<std::shared_ptr<const options::OptionBase>>& OptionsManager::ge
 			          return *left < *right;
 		          });
 
+		_stockOptions.clear();
+		for (const auto& option : _options) {
+			if (!option->getFlags()[OptionFlags::AlcubierreInterface]) {
+				_stockOptions.push_back(option);
+			}
+		}
 		_optionsSorted = true;
 	}
-	return _options;
+	return Enable_alcubierre_interfaces ? _options : _stockOptions;
 }
 
 //Write the option to the registry and return if it was changed or not

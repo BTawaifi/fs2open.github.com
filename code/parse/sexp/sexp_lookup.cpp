@@ -215,12 +215,12 @@ int add_dynamic_sexp(std::unique_ptr<DynamicSEXP>&& sexp, sexp_oper_type type)
 	new_op.min = sexp->getMinimumArguments();
 	new_op.max = sexp->getMaximumArguments();
 
-	int free_op_index = global.next_free_operator_id++;
-
-	if (Operators.size() >= FIRST_OP) {
+	if (Operators.size() >= FIRST_OP || !is_dynamic_sexp_id(global.next_free_operator_id)) {
 		Warning(LOCATION, "There are too many total SEXPs.  The SEXP %s will not be added.", new_op.text.c_str());
 		return -1;
 	}
+
+	const int free_op_index = global.next_free_operator_id++;
 
 	// sanity check
 	int subcategory = sexp->getSubcategory();

@@ -146,6 +146,22 @@ inline double speed_fraction_rate(double u)
 	return 30.0 * u * u * om * om;
 }
 
+// Place a light body at the moving heavy body's sampled contact. After the
+// hit, keep only the part of the remaining translation that closes its contact
+// plane; tangential motion and retreat must not drag the light body along.
+inline Vec3 moving_hull_contact_anchor(Vec3 start, Vec3 end, Vec3 normal, double fraction)
+{
+	const auto hit = start + (end - start) * std::clamp(fraction, 0.0, 1.0);
+	return hit + normal * std::max(0.0, dot(end - hit, normal));
+}
+
+// Sample an object's stored chord at a shared frame fraction. A zero-length
+// sweep has only its endpoint, regardless of the requested fraction.
+inline float sweep_sample_portion(float frame_fraction, float object_prefix)
+{
+	return object_prefix > 0.0f ? std::clamp(frame_fraction / object_prefix, 0.0f, 1.0f) : 1.0f;
+}
+
 // Relative swept-sphere broad phase; the ordinary engine still decides if
 // there is an actual model surface hit.
 inline bool swept_hulls_may_touch(Vec3 start, Vec3 end, double radius)
@@ -261,6 +277,33 @@ inline double speed(const Trajectory& tr, double t)
 	}
 	}
 	return 0.0;
+}
+
+// Native narrow phase returns a spatial fraction on the sampled hull chord.
+// Recover the field clock at that projection before integrating tide on the
+// realized prefix, instead of treating field speed as constant.
+inline double swept_contact_clock(const Trajectory& tr, Vec3 drift, double t0, double t1, double fraction)
+{
+	if (fraction <= 0.0 || t1 <= t0) return t0;
+	if (fraction >= 1.0) return t1;
+	const double offset = center_offset(tr, t0);
+	const auto displacement = [&](double t) {
+		return tr.heading * (center_offset(tr, t) - offset) + drift * (t - t0);
+	};
+	const auto chord = displacement(t1);
+	const double length_sq = dot(chord, chord);
+	if (length_sq <= 1.0e-12) return t0 + fraction * (t1 - t0);
+	const double target = fraction * length_sq;
+	double lower = t0, upper = t1;
+	for (int i = 0; i < 32; ++i) {
+		const double mid = lower + 0.5 * (upper - lower);
+		if (dot(displacement(mid), chord) < target) {
+			lower = mid;
+		} else {
+			upper = mid;
+		}
+	}
+	return lower;
 }
 
 inline double acceleration(const Trajectory& tr, double t)

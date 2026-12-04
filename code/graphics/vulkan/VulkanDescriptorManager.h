@@ -94,6 +94,7 @@ static constexpr uint32_t DepthMap = 4;      // sampler2D: depth (soft particles
 static constexpr uint32_t SceneColor = 5;    // sampler2D: scene color (distortion)
 static constexpr uint32_t DistortionMap = 6; // sampler2D: distortion texture
 static constexpr uint32_t ShadowMapData = 7; // dynamic UBO: shadow map generation per-draw data (shadow_render_list)
+static constexpr uint32_t ModelWarp = 8;     // dynamic UBO: Alcubierre hull image lattice, bound only for a transiting hull's draws
 }
 
 // Texture array slot indices (elements within MaterialBinding::TextureArray)
@@ -144,6 +145,7 @@ inline constexpr DescriptorBindingTemplate MaterialSetBindings[] = {
 	{MaterialBinding::SceneColor, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment},
 	{MaterialBinding::DistortionMap, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment},
 	{MaterialBinding::ShadowMapData, vk::DescriptorType::eUniformBufferDynamic, 1, vk::ShaderStageFlagBits::eVertex},
+	{MaterialBinding::ModelWarp, vk::DescriptorType::eUniformBufferDynamic, 1, vk::ShaderStageFlagBits::eVertex},
 };
 
 inline constexpr DescriptorBindingTemplate PerDrawSetBindings[] = {
@@ -226,6 +228,9 @@ constexpr uint32_t PERDRAW_DYNAMIC_OFFSET_COUNT = dynamic_offset_count(PerDrawSe
 namespace MaterialDynamicSlot {
 constexpr uint32_t ModelData = dynamic_offset_slot(MaterialSetBindings, MaterialBinding::ModelData);
 constexpr uint32_t ShadowMapData = dynamic_offset_slot(MaterialSetBindings, MaterialBinding::ShadowMapData);
+constexpr uint32_t ModelWarp = dynamic_offset_slot(MaterialSetBindings, MaterialBinding::ModelWarp);
+static_assert(ModelWarp != DYNAMIC_SLOT_INVALID,
+	"MaterialBinding::ModelWarp is not a dynamic descriptor of the Material set.");
 static_assert(ModelData != DYNAMIC_SLOT_INVALID,
 	"MaterialBinding::ModelData is not a dynamic descriptor of the Material set.");
 static_assert(ShadowMapData != DYNAMIC_SLOT_INVALID,

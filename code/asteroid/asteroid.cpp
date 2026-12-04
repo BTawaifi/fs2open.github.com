@@ -1259,10 +1259,13 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 	object *heavy_obj = heavy;
 	object *light_obj = lighter;
 
+	const auto sweep = obj_sample_solid_collision_sweep(heavy_obj, light_obj);
+	asteroid_hit_info->warp_frame_prefix = sweep.frame_prefix;
+
 	vec3d zero, p0, p1;
 	vm_vec_zero( &zero );
 	vm_vec_sub( &p0, &lighter->last_pos, &heavy->last_pos );
-	vm_vec_sub( &p1, &lighter->pos, &heavy->pos );
+	vm_vec_sub( &p1, &sweep.light_end, &sweep.heavy_end );
 
 	mc.pos = &zero;								// The object's position
 	mc.p0 = &p0;									// Point 1 of ray to check
@@ -1277,7 +1280,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 		// collide_rotate calculate (1) start position and (2) relative velocity
 		asteroid_hit_info->collide_rotate = true;
 		vm_vec_rotate( &p0_temp, &p0, &heavy->last_orient );
-		vm_vec_unrotate( &p0_rotated, &p0_temp, &heavy->orient );
+		vm_vec_unrotate( &p0_rotated, &p0_temp, &sweep.heavy_end_orient );
 		mc.p0 = &p0_rotated;				// Point 1 of ray to check
 		vm_vec_sub( &asteroid_hit_info->light_rel_vel, &p1, &p0_rotated );
 		vm_vec_scale( &asteroid_hit_info->light_rel_vel, 1/flFrametime );
@@ -1296,7 +1299,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 	if ( asteroid_hit_info->heavy == pship_obj ) {	// ship is heavier, so asteroid is sphere. Check sphere collision against ship poly model
 		mc.model_instance_num = Ships[pship_obj->instance].model_instance_num;
 		mc.model_num = Ship_info[Ships[pship_obj->instance].ship_info_index].model_num;		// Fill in the model to check
-		mc.orient = &pship_obj->orient;								// The object's orient
+		mc.orient = &sweep.heavy_end_orient;								// The object's orient
 		mc.radius = pasteroid->radius;
 		mc.flags = (MC_CHECK_MODEL | MC_CHECK_SPHERELINE);
 
@@ -1338,7 +1341,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 
 					// find the start and end positions of the sphere in submodel RF
 					model_instance_global_to_local_point(&p0, &light_obj->last_pos, pm, pmi, submodel, &heavy_obj->last_orient, &heavy_obj->last_pos, true);
-					model_instance_global_to_local_point(&p1, &light_obj->pos, pm, pmi, submodel, &heavy_obj->orient, &heavy_obj->pos);
+					model_instance_global_to_local_point(&p1, &sweep.light_end, pm, pmi, submodel, &sweep.heavy_end_orient, &sweep.heavy_end);
 
 					mc.p0 = &p0;
 					mc.p1 = &p1;
@@ -1355,14 +1358,14 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 
 							// set up asteroid_hit_info for rotating submodel
 							if (!asteroid_hit_info->edge_hit) {
-								model_instance_local_to_global_dir(&asteroid_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_obj->orient);
+								model_instance_local_to_global_dir(&asteroid_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &sweep.heavy_end_orient);
 							}
 
 							// find position in submodel RF of light object at collison
 							vec3d int_light_pos, diff;
 							vm_vec_sub(&diff, mc.p1, mc.p0);
 							vm_vec_scale_add(&int_light_pos, mc.p0, &diff, mc.hit_dist);
-							model_instance_local_to_global_point(&asteroid_hit_info->light_collision_cm_pos, &int_light_pos, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
+							model_instance_local_to_global_point(&asteroid_hit_info->light_collision_cm_pos, &int_light_pos, pm, pmi, mc.hit_submodel, &sweep.heavy_end_orient, &zero);
 						}
 					}
 					// Don't look at this submodel again
@@ -1378,7 +1381,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 			mc.flags = orig_flags;
 			mc.p0 = &orig_p0;
 			mc.p1 = &orig_p1;
-			mc.orient = &heavy_obj->orient;
+			mc.orient = &sweep.heavy_end_orient;
 
 			// usual ship_ship collision test
 			if ( model_collide(&mc) )	{
@@ -1390,7 +1393,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 
 					// get collision normal if not edge hit
 					if (!asteroid_hit_info->edge_hit) {
-						model_instance_local_to_global_dir(&asteroid_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_obj->orient);
+						model_instance_local_to_global_dir(&asteroid_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &sweep.heavy_end_orient);
 					}
 
 					// find position in submodel RF of light object at collison
@@ -1406,7 +1409,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 		// Asteroid is heavier obj
 		mc.model_instance_num = Asteroids[num].model_instance_num;
 		mc.model_num = Asteroid_info[Asteroids[num].asteroid_type].subtypes[asteroid_subtype].model_number;		// Fill in the model to check
-		mc.orient = &pasteroid->orient;				// The object's orient
+		mc.orient = &sweep.heavy_end_orient;				// The object's orient
 		mc.radius = model_get_core_radius(Ship_info[Ships[pship_obj->instance].ship_info_index].model_num);
 
 		// check for collision between asteroid model and ship sphere
@@ -1419,7 +1422,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 
 			// set normal if not edge hit
 			if ( !asteroid_hit_info->edge_hit ) {
-				vm_vec_unrotate(&asteroid_hit_info->collision_normal, &mc.hit_normal, &heavy->orient);
+				vm_vec_unrotate(&asteroid_hit_info->collision_normal, &mc.hit_normal, &sweep.heavy_end_orient);
 			}
 
 			// find position in submodel RF of light object at collison
@@ -1437,7 +1440,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 
 		// this is extremely confusing but mc.hit_point_world isn't actually in world coords
 		// everything above was calculated relative to the heavy's position
-		vec3d actual_world_hit_pos = mc.hit_point_world + heavy_obj->pos;
+		vec3d actual_world_hit_pos = mc.hit_point_world + sweep.heavy_contact_position(heavy_obj, asteroid_hit_info->hit_time);
 		if ((shipp->is_arriving()) && (shipp->warpin_effect != nullptr))
 			warp_effect = shipp->warpin_effect.get();
 		else if ((shipp->flags[Ship::Ship_Flags::Depart_warp]) && (shipp->warpout_effect != nullptr))
@@ -1464,7 +1467,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 		}
 
 		// get world hitpos
-		vm_vec_add(hitpos, &asteroid_hit_info->heavy->pos, &asteroid_hit_info->r_heavy);
+		*hitpos = sweep.heavy_contact_position(heavy_obj, asteroid_hit_info->hit_time) + asteroid_hit_info->r_heavy;
 
 		return 1;
 	} else {

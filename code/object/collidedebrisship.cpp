@@ -39,7 +39,7 @@ int collide_debris_ship( obj_pair * pair )
 	object *ship_objp = pair->b;
 
 	// Don't check collisions for warping out player
-	if ( Player->control_mode != PCM_NORMAL )	{
+	if ( Player->control_mode != PCM_NORMAL && !ship_objp->flags[Object::Object_Flags::Alcubierre_transit] )	{
 		if ( ship_objp == Player_obj )
 			return 0;
 	}
@@ -56,7 +56,7 @@ int collide_debris_ship( obj_pair * pair )
 		return 0;
 
 	dist = vm_vec_dist( &debris_objp->pos, &ship_objp->pos );
-	if ( dist < debris_objp->radius + ship_objp->radius )	{
+	if ( dist < debris_objp->radius + ship_objp->radius || obj_alcubierre_swept_pair(debris_objp, ship_objp) )	{
 		int hit;
 		vec3d	hitpos;
 		// create and initialize ship_ship_hit_info struct
@@ -74,6 +74,9 @@ int collide_debris_ship( obj_pair * pair )
 		hit = debris_check_collision(debris_objp, ship_objp, &hitpos, &debris_hit_info );
 		if ( hit )
 		{
+			if (!obj_should_apply_solid_hit(*pair, debris_hit_info.hit_time, debris_hit_info.warp_frame_prefix)) {
+				return 0;
+			}
 			bool ship_override = false, debris_override = false;
 
 			// get submodel handle if scripting needs it
@@ -238,7 +241,7 @@ int collide_asteroid_ship( obj_pair * pair )
 	object	*ship_objp = pair->b;
 
 	// Don't check collisions for warping out player
-	if ( Player->control_mode != PCM_NORMAL )	{
+	if ( Player->control_mode != PCM_NORMAL && !ship_objp->flags[Object::Object_Flags::Alcubierre_transit] )	{
 		if ( ship_objp == Player_obj ) return 0;
 	}
 
@@ -252,7 +255,7 @@ int collide_asteroid_ship( obj_pair * pair )
 
 	ship* shipp = &Ships[ship_objp->instance];
 
-	if ( dist < asteroid_objp->radius + ship_objp->radius )	{
+	if ( dist < asteroid_objp->radius + ship_objp->radius || obj_alcubierre_swept_pair(asteroid_objp, ship_objp) )	{
 		int hit;
 		vec3d	hitpos;
 		// create and initialize ship_ship_hit_info struct
@@ -270,6 +273,9 @@ int collide_asteroid_ship( obj_pair * pair )
 		hit = asteroid_check_collision(asteroid_objp, ship_objp, &hitpos, &asteroid_hit_info );
 		if ( hit )
 		{
+			if (!obj_should_apply_solid_hit(*pair, asteroid_hit_info.hit_time, asteroid_hit_info.warp_frame_prefix)) {
+				return 0;
+			}
 			bool ship_override = false, asteroid_override = false;
 
 			// get submodel handle if scripting needs it

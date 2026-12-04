@@ -218,7 +218,7 @@ size_t opengl::ShaderUniforms::findUniform(const SCP_string& name)
 		return iter->second;
 	}
 }
-void opengl::ShaderUniforms::setTextureUniform(const SCP_string& name, const int texture_unit)
+void opengl::ShaderUniforms::setTextureUniform(const SCP_string& name, const int texture_unit, bool optional)
 {
 	Assertion(GL_state.IsCurrentProgram(_program->getShaderHandle()),
 			  "The program must be current before setting uniforms!");
@@ -251,17 +251,20 @@ void opengl::ShaderUniforms::setTextureUniform(const SCP_string& name, const int
 		_uniform_lookup[name] = _uniforms.size() - 1;
 	}
 
-	glUniform1i(findUniformLocation(name.c_str()), texture_unit);
+	const auto location = findUniformLocation(name, optional);
+	if (location != -1) {
+		glUniform1i(location, texture_unit);
+	}
 }
 
-GLint opengl::ShaderUniforms::findUniformLocation(const SCP_string& name) {
+GLint opengl::ShaderUniforms::findUniformLocation(const SCP_string& name, bool optional) {
 	auto iter = _uniform_locations.find(name);
 
 	if (iter == _uniform_locations.end()) {
 		// Lazily initialize the uniform locations when required. This avoids keeping a list of all uniforms in the code
 		auto location = glGetUniformLocation(_program->getShaderHandle(), name.c_str());
 
-		if (location == -1)
+		if (location == -1 && !optional)
 		{
 			// This can happen if the uniform has been optimized out by the driver
 			mprintf(("WARNING: Failed to find uniform '%s'.\n", name.c_str()));

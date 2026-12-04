@@ -38,6 +38,7 @@ class OptionsManager {
 	SCP_unordered_set<SCP_string> _enforcedOptions;
 
 	SCP_vector<std::shared_ptr<const OptionBase>> _options;
+	SCP_vector<std::shared_ptr<const OptionBase>> _stockOptions;
 	bool _optionsSorted = false;
 
 	SCP_map<int, PostPersistHook> _post_persist_hooks;

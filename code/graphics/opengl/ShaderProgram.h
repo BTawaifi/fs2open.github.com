@@ -28,11 +28,11 @@ class ShaderUniforms {
 	SCP_unordered_map<SCP_string, GLint> _uniform_locations;
 
 	size_t findUniform(const SCP_string &name);
-	GLint findUniformLocation(const SCP_string& name);
+	GLint findUniformLocation(const SCP_string& name, bool optional);
  public:
 	explicit ShaderUniforms(ShaderProgram* shaderProgram);
 
-	void setTextureUniform(const SCP_string &name, const int texture_unit);
+	void setTextureUniform(const SCP_string &name, const int texture_unit, bool optional = false);
 };
 
 enum ShaderStage {

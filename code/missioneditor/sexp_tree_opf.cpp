@@ -420,7 +420,7 @@ sexp_list_item *SexpTreeOPF::get_listing_opf_docker_point(int parent_node, int a
 	if (parent_node < 0)
 		return nullptr;
 	Assertion(!stricmp(_model.tree_nodes[parent_node].text, "ai-dock") || !stricmp(_model.tree_nodes[parent_node].text, "set-docked") ||
-		   get_operator_const(_model.tree_nodes[parent_node].text) >= static_cast<int>(First_available_operator_id), "Invalid node type");
+		   is_dynamic_sexp_id(get_operator_const(_model.tree_nodes[parent_node].text)), "Invalid node type");
 
 	int sh = -1;
 	if (!stricmp(_model.tree_nodes[parent_node].text, "ai-dock"))
@@ -444,7 +444,7 @@ sexp_list_item *SexpTreeOPF::get_listing_opf_docker_point(int parent_node, int a
 		sh = ship_name_lookup(_model.tree_nodes[z].text, 1);
 	}
 	// for Lua sexps
-	else if (get_operator_const(_model.tree_nodes[parent_node].text) >= static_cast<int>(First_available_operator_id))
+	else if (is_dynamic_sexp_id(get_operator_const(_model.tree_nodes[parent_node].text)))
 	{
 		int this_index = get_dynamic_parameter_index(_model.tree_nodes[parent_node].text, arg_num);
 
@@ -1765,7 +1765,7 @@ sexp_list_item *SexpTreeOPF::get_listing_opf_subsystem(int parent_node, int arg_
 			break;
 
 		default:
-			if (op < First_available_operator_id) {
+			if (!is_dynamic_sexp_id(op)) {
 				break;
 			} else {
 				int this_index = get_dynamic_parameter_index(_model.tree_nodes[parent_node].text, arg_index);

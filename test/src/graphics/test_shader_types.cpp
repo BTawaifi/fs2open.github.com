@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
 #include <graphics/shader_types.h>
 
+#define MODEL_SDR_FLAG_MODE_CPP
+#include "def_files/data/effects/model_shader_flags.h"
+#undef MODEL_SDR_FLAG_MODE_CPP
+#undef SDR_FLAG
+
 // A mat4 input spans locations 8-11; the Vulkan pipeline drops any location the mask omits.
 TEST(ShaderTypes, ModelMatrixInputMaskCoversFourLocations)
 {
@@ -34,4 +39,23 @@ TEST(ShaderTypes, VertexInputMaskIsExactPerType)
 		ASSERT_NE(info, nullptr) << "type " << static_cast<int>(c.type);
 		EXPECT_EQ(shader_vertex_input_mask(*info), c.expected) << "type " << static_cast<int>(c.type);
 	}
+}
+
+
+// Native variants must keep their complete shader ABI; similarly numbered stock flags must not.
+TEST(ShaderTypes, AlcubierreVariantsRequireEmbeddedSources)
+{
+	EXPECT_TRUE(shader_variant_requires_embedded_sources(SDR_TYPE_MODEL,
+		MODEL_SDR_FLAG_HULL_OPTICS | MODEL_SDR_FLAG_RT_SHADOWS));
+	EXPECT_TRUE(shader_variant_requires_embedded_sources(SDR_TYPE_EFFECT_DISTORTION, SDR_FLAG_DISTORT_ALCUBIERRE));
+	EXPECT_TRUE(shader_variant_requires_embedded_sources(SDR_TYPE_EFFECT_PARTICLE,
+		SDR_FLAG_EFFECT_LAYERING | SDR_FLAG_PARTICLE_POINT_GEN));
+	EXPECT_TRUE(shader_variant_requires_embedded_sources(SDR_TYPE_BATCHED_BITMAP, SDR_FLAG_EFFECT_LAYERING));
+
+	EXPECT_FALSE(shader_variant_requires_embedded_sources(SDR_TYPE_MODEL,
+		MODEL_SDR_FLAG_RT_SHADOWS | MODEL_SDR_FLAG_LIGHT | MODEL_SDR_FLAG_DEFERRED));
+	EXPECT_FALSE(shader_variant_requires_embedded_sources(SDR_TYPE_EFFECT_DISTORTION, 0));
+	EXPECT_FALSE(shader_variant_requires_embedded_sources(SDR_TYPE_EFFECT_PARTICLE, SDR_FLAG_PARTICLE_POINT_GEN));
+	EXPECT_FALSE(shader_variant_requires_embedded_sources(SDR_TYPE_BATCHED_BITMAP, 0));
+	EXPECT_FALSE(shader_variant_requires_embedded_sources(SDR_TYPE_DEFERRED_LIGHTING, SDR_FLAG_ENV_MAP));
 }

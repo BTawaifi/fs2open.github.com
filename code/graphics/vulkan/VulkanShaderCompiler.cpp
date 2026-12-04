@@ -249,14 +249,17 @@ SCP_vector<uint32_t> VulkanShaderCompiler::compile(const SCP_string& filename,
 		return {};
 	}
 
-	// Load and preprocess GLSL source
-	SCP_string source = shader_load_source(filename);
+	// Load and preprocess the entire stage from the same source policy, including its includes.
+	const auto policy = shader_variant_requires_embedded_sources(sdrType, flags)
+		? ShaderSourcePolicy::EmbeddedOnly
+		: ShaderSourcePolicy::AllowExternal;
+	SCP_string source = shader_load_source(filename, policy);
 	if (source.empty()) {
 		nprintf(("vulkan", "VulkanShaderCompiler: Failed to load GLSL source: %s\n", filename.c_str()));
 		return {};
 	}
 
-	source = shader_preprocess_includes(filename, source);
+	source = shader_preprocess_includes(filename, source, policy);
 	source = shader_preprocess_defines(filename, source);
 
 	// Build preprocessor header with #defines for variant flags

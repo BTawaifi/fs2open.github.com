@@ -37,6 +37,7 @@
 #include "parse/parselo.h"
 #include "playerman/player.h"
 #include "ship/ship.h"
+#include "ship/afterburner.h"
 #include "ship/shipfx.h"
 #include "weapon/weapon.h"
 
@@ -1079,6 +1080,9 @@ void read_player_controls(object *objp, float frametime)
 
 	joy_ff_adjust_handling((int) objp->phys_info.speed);
 
+	// An Alcubierre departure is carried by the field: the pilot's controls and the flight physics no longer act.
+	bool carried_by_field = false;
+
 	switch( Player->control_mode )
 	{
 		case PCM_SUPERNOVA:
@@ -1157,6 +1161,36 @@ void read_player_controls(object *objp, float frametime)
 			{
 				Warpout_time += flFrametime;
 
+				const auto& departure = Ships[objp->instance].warpout_effect;
+				if (departure && departure->isAlcubierre()) {
+					carried_by_field = true;
+					const auto& warp_flags = Ships[objp->instance].flags;
+					const bool effectless_departure = warp_flags[Ship::Ship_Flags::No_departure_warp] &&
+					    warp_flags[Ship::Ship_Flags::Depart_warp];
+					if (Player->control_mode != PCM_WARPOUT_STAGE1 &&
+					    !objp->flags[Object::Object_Flags::Should_be_dead] && !effectless_departure &&
+					    !shipfx_alcubierre_warpout_active(objp)) {
+						gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+						break;
+					}
+					if (Player->control_mode != PCM_WARPOUT_STAGE1 && !Warpout_forced && shipfx_alcubierre_charging(objp) &&
+						!ship_can_warp_full_check(&Ships[objp->instance])) {
+						HUD_sourced_printf(HUD_SOURCE_HIDDEN, "%s", NOX("Warp drive offline"));
+						snd_play(gamesnd_get_game_sound(GameSounds::PLAYER_WARP_FAIL));
+						gameseq_post_event( GS_EVENT_PLAYER_WARPOUT_STOP );
+					}
+					if (Player->control_mode == PCM_WARPOUT_STAGE1) {
+						if (Warpout_forced || ship_can_warp_full_check(&Ships[objp->instance])) {
+							gameseq_post_event( GS_EVENT_PLAYER_WARPOUT_DONE_STAGE1 );
+						} else {
+							HUD_sourced_printf(HUD_SOURCE_HIDDEN, "%s", XSTR("Cannot warp out at this time.", 81));
+							snd_play(gamesnd_get_game_sound(GameSounds::PLAYER_WARP_FAIL));
+							gameseq_post_event( GS_EVENT_PLAYER_WARPOUT_STOP );
+						}
+					}
+					break;
+				}
+
 				target_warpout_speed = ship_get_warpout_speed(objp);
 
 				// check if warp ability has been disabled
@@ -1183,7 +1217,7 @@ void read_player_controls(object *objp, float frametime)
 				if ( Player->control_mode == PCM_WARPOUT_STAGE1 )
 				{
 					float warpout_delay;
-					int warpout_engage_time = Warp_params[Ships[objp->instance].warpout_params_index].warpout_engage_time;
+					const int warpout_engage_time = shipfx_runtime_warp_params(Ships[objp->instance].warpout_params_index).warpout_engage_time;
 
 					if (warpout_engage_time >= 0)
 						warpout_delay = warpout_engage_time / 1000.0f;
@@ -1206,6 +1240,20 @@ void read_player_controls(object *objp, float frametime)
 
 			break;
 		}
+	}
+
+	if (carried_by_field) {
+		// Unless the departure is still charging the field carries the ship: no thrust or afterburner state is left
+		// running for the logs, sounds and HUD to read.
+		if (!shipfx_alcubierre_charging(objp)) {
+			objp->phys_info.flags &= ~PF_AFTERBURNER_WAIT;
+			vm_vec_zero(&objp->phys_info.linear_thrust);
+			vm_vec_zero(&objp->phys_info.rotational_thrust);
+			if (objp->type == OBJ_SHIP && ((objp->phys_info.flags & PF_AFTERBURNER_ON) || Ships[objp->instance].flags[Ship::Ship_Flags::Attempting_to_afterburn])) {
+				afterburners_stop(objp, 1);
+			}
+		}
+		return;
 	}
 
 	if(Player_obj->type == OBJ_SHIP && !Player_use_ai){	

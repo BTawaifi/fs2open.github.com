@@ -270,7 +270,13 @@ int obj_create(ubyte type, int parent_obj, int instance, const matrix *orient, c
 
 void obj_render(object* obj);
 
-void obj_queue_render(object* obj, model_draw_list* scene);
+// Returns true when a script took over the render of the object.
+bool obj_queue_render(object* obj, model_draw_list* scene);
+
+// Draws the transiting Alcubierre hulls queued by obj_render_queue_all(); called after the distortion pass.
+void obj_render_alcubierre_hulls();
+
+// Draws one empty-image transiting hull of each loaded ship class so that the pipelines of a transit exist (once per mission).
 
 //Sorts and renders all the ojbects
 void obj_render_all(const std::function<void(object*)>& render_function, bool* render_viewer_last );

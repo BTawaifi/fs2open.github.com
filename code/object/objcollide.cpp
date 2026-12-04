@@ -15,13 +15,18 @@
 #include "object/object.h"
 #include "object/objectdock.h"
 #include "ship/ship.h"
+#include "ship/shipfx.h"
+#include "ship/alcubierre_metric.h"
 #include "tracing/tracing.h"
 #include "weapon/beam.h"
 #include "weapon/weapon.h"
 #include "tracing/Monitor.h"
 #include "utils/threading.h"
 
+#include <cmath>
 #include <limits>
+#include <mutex>
+#include <queue>
 
 
 // the next 2 variables are used for pair statistics
@@ -568,6 +573,7 @@ void init_collision_info_struct(collision_info_struct *cis)
 {
 	memset(cis, -1, sizeof(collision_info_struct));
 	cis->is_landing = false;
+	cis->warp_frame_prefix = -1.0f;
 }
 
 void obj_add_collider(int obj_index)
@@ -640,9 +646,78 @@ void obj_collide_obj_cache_stale(object* objp)
 	Collision_cache_stale_objects.insert(objp);
 }
 
+namespace
+{
+vec3d solid_position_at(const object* body, float frame_fraction, float body_prefix)
+{
+	return frame_fraction < body_prefix
+		? body->last_pos + (body->pos - body->last_pos) * alcubierre::sweep_sample_portion(frame_fraction, body_prefix)
+		: body->pos;
+}
+}
+
+SolidCollisionSweep obj_sample_solid_collision_sweep(const object* heavy, const object* lighter)
+{
+	SolidCollisionSweep sweep{heavy->pos, lighter->pos, heavy->orient, -1.0f, 1.0f};
+	if (!heavy->flags[Object::Object_Flags::Alcubierre_transit] && !lighter->flags[Object::Object_Flags::Alcubierre_transit]) {
+		return sweep;
+	}
+	sweep.heavy_prefix = shipfx_alcubierre_collision_prefix(heavy);
+	const float light_prefix = shipfx_alcubierre_collision_prefix(lighter);
+	sweep.frame_prefix = std::min(sweep.heavy_prefix, light_prefix);
+	sweep.heavy_end = solid_position_at(heavy, sweep.frame_prefix, sweep.heavy_prefix);
+	sweep.light_end = solid_position_at(lighter, sweep.frame_prefix, light_prefix);
+	if (sweep.frame_prefix < sweep.heavy_prefix) {
+		const float portion = alcubierre::sweep_sample_portion(sweep.frame_prefix, sweep.heavy_prefix);
+		vm_interpolate_matrices(&sweep.heavy_end_orient, &heavy->last_orient, &heavy->orient, portion);
+	}
+	return sweep;
+}
+
+vec3d SolidCollisionSweep::heavy_contact_position(const object* heavy, float hit_time) const
+{
+	return frame_prefix >= 0.0f
+		? solid_position_at(heavy, frame_prefix * hit_time, heavy_prefix)
+		: heavy->pos;
+}
+
+bool obj_alcubierre_swept_pair(const object* a, const object* b)
+{
+	if (!a->flags[Object::Object_Flags::Alcubierre_transit] && !b->flags[Object::Object_Flags::Alcubierre_transit]) {
+		return false;
+	}
+	const float first = shipfx_alcubierre_collision_prefix(a);
+	const float second = shipfx_alcubierre_collision_prefix(b);
+	const float prefix = std::min(first, second);
+	const auto start = a->last_pos - b->last_pos;
+	const auto end = solid_position_at(a, prefix, first) - solid_position_at(b, prefix, second);
+	return alcubierre::swept_hulls_may_touch({start.xyz.x, start.xyz.y, start.xyz.z},
+		{end.xyz.x, end.xyz.y, end.xyz.z}, static_cast<double>(a->radius) + b->radius);
+}
+
 //local helper functions only used in objcollide.cpp
 namespace
 {
+
+enum class Collision_pass { Stock, Warp_solids, Warp_resolving, Warp_remainder };
+Collision_pass Current_collision_pass = Collision_pass::Stock;
+
+struct Warp_solid_hit {
+    object_h a;
+    object_h b;
+    float time;
+    size_t order;
+};
+
+struct Warp_solid_later {
+    bool operator()(const Warp_solid_hit& a, const Warp_solid_hit& b) const {
+        return std::tie(a.time, a.order) > std::tie(b.time, b.order);
+    }
+};
+std::priority_queue<Warp_solid_hit, SCP_vector<Warp_solid_hit>, Warp_solid_later> Warp_solid_hits;
+size_t Warp_solid_order = 0;
+float Warp_solid_clock = 0.0f;
+float Warp_candidate_time = 0.0f;
 
 float obj_get_collider_endpoint(int obj_num, int axis, bool min)
 {
@@ -664,7 +739,9 @@ float obj_get_collider_endpoint(int obj_num, int axis, bool min)
         } else {
             return max_end;
         }
-    } else if ( Objects[obj_num].type == OBJ_WEAPON ) {
+    } else if ( Objects[obj_num].type == OBJ_WEAPON ||
+        (Current_collision_pass != Collision_pass::Stock && (Objects[obj_num].type == OBJ_SHIP ||
+         Objects[obj_num].type == OBJ_ASTEROID || Objects[obj_num].type == OBJ_PROP || Objects[obj_num].type == OBJ_DEBRIS)) ) {
         float min_end, max_end;
 
         if ( Objects[obj_num].pos.a1d[axis] > Objects[obj_num].last_pos.a1d[axis] ) {
@@ -1030,6 +1107,18 @@ void obj_collide_pair(object *A, object *B)
         std::swap(A,B);
     }
 
+    const bool warp_pair = A->flags[Object::Object_Flags::Alcubierre_transit] ||
+        B->flags[Object::Object_Flags::Alcubierre_transit];
+    const bool warp_hull_pair = Current_collision_pass != Collision_pass::Stock && warp_pair &&
+        ((check_collision == collide_ship_ship && !ship_ship_is_planet_damage_pair(A, B)) ||
+         check_collision == collide_asteroid_ship || check_collision == collide_debris_ship ||
+         check_collision == collide_prop_ship);
+    if (((Current_collision_pass == Collision_pass::Warp_solids ||
+          Current_collision_pass == Collision_pass::Warp_resolving) && !warp_hull_pair) ||
+        (Current_collision_pass == Collision_pass::Warp_remainder && warp_hull_pair)) {
+        return;
+    }
+
     bool valid = false;
     uint key = (OBJ_INDEX(A) << collision_cache_bitshift) + OBJ_INDEX(B);
 
@@ -1056,14 +1145,14 @@ void obj_collide_pair(object *A, object *B)
         collision_info->next_check_time = timestamp(0);
     }
 
-    if ( valid ) {
+    if ( valid && !warp_pair ) {
         // if this signature is valid, make the necessary checks to see if we need to collide check
         if ( collision_info->next_check_time == -1 ) {
             return;
         } else if ( !timestamp_elapsed(collision_info->next_check_time) ) {
 			return;
         }
-    } else {
+    } else if (!valid) {
         // only check debris:weapon collisions for player
         if (check_collision == collide_debris_weapon) {
             // weapon is B
@@ -1127,9 +1216,9 @@ void obj_collide_pair(object *A, object *B)
 
     new_pair.a = A;
     new_pair.b = B;
-    new_pair.next_check_time = collision_info->next_check_time;
+    new_pair.next_check_time = warp_pair ? timestamp(0) : collision_info->next_check_time;
 
-	if (threading::is_threading() && support_mp) {
+	if (Current_collision_pass == Collision_pass::Stock && threading::is_threading() && support_mp && !warp_pair) {
 		queue_mp_collision(ctype, new_pair);
 	}
 	else {
@@ -1190,6 +1279,34 @@ void obj_find_overlap_colliders(SCP_vector<int> &overlap_list_out, SCP_vector<in
 
 } //anon namespace
 
+bool obj_should_apply_solid_hit(const obj_pair& pair, float hit_time, float frame_prefix)
+{
+    if (Current_collision_pass != Collision_pass::Warp_solids &&
+        Current_collision_pass != Collision_pass::Warp_resolving) {
+        return true;
+    }
+    const bool frame_time = frame_prefix >= 0.0f;
+    // Native solid pairs report a common prefix. Keep a fallback for legacy
+    // call sites that still report the local fraction of a single chord.
+    const float queue_prefix = frame_time ? frame_prefix : std::min(
+        shipfx_alcubierre_collision_prefix(pair.a), shipfx_alcubierre_collision_prefix(pair.b));
+    const float queue_time = hit_time * queue_prefix;
+    const float buffer_time = frame_time ? queue_time : hit_time;
+    if (!std::isfinite(hit_time) || hit_time < 0.0f || hit_time > 1.0f || queue_time < Warp_solid_clock ||
+        shipfx_alcubierre_buffer_precedes_contact(pair.a, buffer_time, frame_time) ||
+        shipfx_alcubierre_buffer_precedes_contact(pair.b, buffer_time, frame_time)) {
+        return false;
+    }
+    // Queue only handles and time. No model data (or pointers into it)
+    // survive a collision response or a re-entrant script callback.
+    if (Current_collision_pass == Collision_pass::Warp_resolving && queue_time <= Warp_candidate_time) {
+        Warp_solid_clock = queue_time;
+        return true;
+    }
+    Warp_solid_hits.push({object_h(pair.a), object_h(pair.b), queue_time, Warp_solid_order++});
+    return false;
+}
+
 void collide_mp_worker_thread(size_t threadIdx) {
 	auto& thread = collision_thread_data_buffer[threadIdx];
 	thread.result_length.store(0);
@@ -1243,26 +1360,8 @@ void collide_init() {
 static SCP_vector<int> sort_list_y;
 static SCP_vector<int> sort_list_z;
 
-void obj_sort_and_collide(SCP_vector<int>* Collision_list)
+static void sweep_collision_pairs(SCP_vector<int>* Collision_list)
 {
-	if (Cmdline_dis_collisions)
-		return;
-
-	if ( !(Game_detail_flags & DETAIL_FLAG_COLLISION) )
-		return;
-
-	if (threading::is_threading())
-		spin_up_mp_collision();
-
-	if (!Collision_cache_stale_objects.empty()) {
-		obj_collide_retime_stale_pairs();
-	}
-
-	// the main use case is to go through the main Collision detection list, so use that if
-	// nothing is defined.
-	if (Collision_list == nullptr) {
-		Collision_list = &Collision_sort_list;
-	}
 
 	sort_list_y.clear();
 	{
@@ -1285,8 +1384,53 @@ void obj_sort_and_collide(SCP_vector<int>* Collision_list)
 	}
 	obj_find_overlap_colliders(sort_list_y, sort_list_z, 2, true);
 
-	if (threading::is_threading())
-		post_process_threaded_collisions();
+}
+
+void obj_sort_and_collide(SCP_vector<int>* Collision_list, bool sweep_warp)
+{
+    if (Cmdline_dis_collisions || !(Game_detail_flags & DETAIL_FLAG_COLLISION))
+        return;
+
+    if (!Collision_cache_stale_objects.empty()) {
+        obj_collide_retime_stale_pairs();
+    }
+    if (!Collision_list) {
+        Collision_list = &Collision_sort_list;
+    }
+    if (!sweep_warp) {
+        if (threading::is_threading())
+            spin_up_mp_collision();
+        sweep_collision_pairs(Collision_list);
+        if (threading::is_threading())
+            post_process_threaded_collisions();
+        return;
+    }
+
+    // No workers in either pass: collision response mutates live objects,
+    // which can be shared with ordinary (non-warp) collision pairs.
+    Current_collision_pass = Collision_pass::Warp_solids;
+    Warp_solid_order = 0;
+    Warp_solid_clock = 0.0f;
+    sweep_collision_pairs(Collision_list);
+    Current_collision_pass = Collision_pass::Warp_resolving;
+    while (!Warp_solid_hits.empty()) {
+        const auto hit = Warp_solid_hits.top();
+        Warp_solid_hits.pop();
+        auto* a = hit.a.objp_or_null();
+        auto* b = hit.b.objp_or_null();
+        if (a && b && !a->flags[Object::Object_Flags::Should_be_dead] &&
+            !b->flags[Object::Object_Flags::Should_be_dead] &&
+            !shipfx_alcubierre_solid_contact(a) && !shipfx_alcubierre_solid_contact(b)) {
+            Warp_candidate_time = hit.time;
+            // The last response may have moved either object or a script
+            // may have changed its model. Re-test before committing.
+            obj_collide_pair(a, b);
+        }
+    }
+    shipfx_alcubierre_sync_solid_contacts();
+    Current_collision_pass = Collision_pass::Warp_remainder;
+    sweep_collision_pairs(Collision_list);
+    Current_collision_pass = Collision_pass::Stock;
 }
 
 void collide_apply_gravity_flags_weapons() {

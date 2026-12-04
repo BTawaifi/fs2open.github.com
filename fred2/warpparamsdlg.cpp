@@ -72,7 +72,7 @@ BOOL warp_params_dlg::OnInitDialog()
 	CComboBox *ptr = (CComboBox *) GetDlgItem(IDC_WARP_TYPE);
 	ptr->ResetContent();
 	for (int i = 0; i < Num_warp_types; ++i)
-		ptr->AddString(Warp_types[i]);
+		ptr->AddString(i == WT_ALCUBIERRE ? "Alcubierre (native)" : Warp_types[i]);
 	for (const auto &fi: Fireball_info)
 		ptr->AddString(fi.unique_id);
 

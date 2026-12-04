@@ -26,6 +26,7 @@
 #include "graphics/grinternal.h"
 #include "math/vecmat.h"
 #include "ktxutils/ktxutils.h"
+#include "graphics/render_target_return.h"
 #ifdef USE_OPENGL_ES
 #include "es_compatibility.h"
 #endif
@@ -1768,6 +1769,8 @@ void opengl_kill_all_render_targets()
 		GL_renderbuffer_bytes_used);
 }
 
+static bool GL_render_target_scene_pushed = false;
+
 int opengl_set_render_target( int slot, int face, int is_static )
 {
 	tcache_slot_opengl *ts = NULL;
@@ -1787,10 +1790,15 @@ int opengl_set_render_target( int slot, int face, int is_static )
 			}
 		}
 
-		const GLuint screen_framebuffer = opengl_get_screen_framebuffer();
-		GL_state.BindFrameBuffer(screen_framebuffer);
-		if (screen_framebuffer == 0) {
-			glBindRenderbuffer(GL_RENDERBUFFER, 0);
+		if (GL_render_target_scene_pushed) {
+			GL_render_target_scene_pushed = false;
+			GL_state.PopFramebufferState();
+		} else {
+			const GLuint screen_framebuffer = opengl_get_screen_framebuffer();
+			GL_state.BindFrameBuffer(screen_framebuffer);
+			if (screen_framebuffer == 0) {
+				glBindRenderbuffer(GL_RENDERBUFFER, 0);
+			}
 		}
 		GL_state.SetCoverageAlpha(opengl_screen_layer_active());
 
@@ -1827,6 +1835,10 @@ int opengl_set_render_target( int slot, int face, int is_static )
 	}
 
 //	glBindRenderbuffer(GL_RENDERBUFFER, fbo->renderbuffer_id);
+	if (Render_target_returns_to_scene && render_target == nullptr && !GL_render_target_scene_pushed) {
+		GL_state.PushFramebufferState();
+		GL_render_target_scene_pushed = true;
+	}
 	GL_state.BindFrameBuffer(fbo->framebuffer_id);
 	GL_state.SetCoverageAlpha(false);
 
@@ -1914,8 +1926,9 @@ int opengl_make_render_target( int handle, int *w, int *h, int *bpp, int *mm_lvl
 
 	// Initialize the texture storage of the framebuffer. Framebuffers always have only a single layer in the texture array
 	// This automatically handles cubemaps correctly
-	const bool hdr = (flags & BMP_FLAG_RENDER_TARGET_HDR) != 0;
-	opengl_tex_array_storage(GL_state.Texture.GetTarget(), ts->mipmap_levels, hdr ? GL_RGBA16F : GL_RGBA8, *w, *h, 1);
+	const bool float32 = (flags & BMP_FLAG_RENDER_TARGET_FLOAT32) != 0;
+	const bool hdr = float32 || (flags & BMP_FLAG_RENDER_TARGET_HDR) != 0;
+	opengl_tex_array_storage(GL_state.Texture.GetTarget(), ts->mipmap_levels, float32 ? GL_RGBA32F : (hdr ? GL_RGBA16F : GL_RGBA8), *w, *h, 1);
 
 	if (flags & BMP_FLAG_RENDER_TARGET_MIPMAP) {
 		glGenerateMipmap(GL_state.Texture.GetTarget());
@@ -1925,7 +1938,7 @@ int opengl_make_render_target( int handle, int *w, int *h, int *bpp, int *mm_lvl
 
 	// Record the bytes of the color texture, which opengl_tex_array_storage() gave the format
 	// GL_RGBA8 (4 bytes for each pixel) or GL_RGBA16F (8). A cube map holds 6 faces of that size.
-	const size_t bytes_per_pixel = hdr ? 8 : 4;
+	const size_t bytes_per_pixel = float32 ? 16 : (hdr ? 8 : 4);
 	size_t rt_texture_bytes = 0;
 	for (int level = 0; level < ts->mipmap_levels; ++level) {
 		auto level_w = static_cast<size_t>(std::max(1, *w >> level));

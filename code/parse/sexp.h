@@ -1029,9 +1029,23 @@ enum : int {
 	OP_NODE_TARGETED, // FUBAR
 	OP_IGNORE_KEY, // Karajorma
 	
-	// this should come after every operator
-	First_available_operator_id
+	// Keep the start of the legacy dynamic operator range stable across builds.
+	First_available_operator_id,
+
+	// Native extension ID outside the dynamic allocation range.
+	OP_ALCUBIERRE_BRACE = 0x2000
 };
+static_assert(First_available_operator_id + FIRST_OP < OP_ALCUBIERRE_BRACE,
+	"The native Alcubierre operator ID must not overlap ordinary or dynamic SEXP IDs.");
+
+constexpr bool is_dynamic_sexp_id(int op_id)
+{
+	return op_id >= First_available_operator_id && op_id < OP_ALCUBIERRE_BRACE;
+}
+static_assert(is_dynamic_sexp_id(First_available_operator_id) &&
+			  !is_dynamic_sexp_id(OP_ALCUBIERRE_BRACE) &&
+			  (OP_ALCUBIERRE_BRACE & OP_REPLACE_FLAG) == 0,
+	"Scripting and editors must classify the native Alcubierre SEXP as neither Lua nor a replacement token.");
 
 // defines for string constants
 #define SEXP_HULL_STRING			"Hull"

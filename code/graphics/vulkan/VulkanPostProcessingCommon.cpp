@@ -312,7 +312,7 @@ bool PostProcessContext::createImage(uint32_t width, uint32_t height, vk::Format
                                       vk::ImageUsageFlags usage, vk::ImageAspectFlags aspect,
                                       vk::Image& outImage, vk::ImageView& outView,
                                       VulkanAllocation& outAllocation,
-                                      vk::SampleCountFlagBits sampleCount) const
+                                      vk::SampleCountFlagBits sampleCount, uint32_t mipLevels) const
 {
 	// Create image
 	vk::ImageCreateInfo imageInfo;
@@ -321,7 +321,7 @@ bool PostProcessContext::createImage(uint32_t width, uint32_t height, vk::Format
 	imageInfo.extent.width = width;
 	imageInfo.extent.height = height;
 	imageInfo.extent.depth = 1;
-	imageInfo.mipLevels = 1;
+	imageInfo.mipLevels = mipLevels;
 	imageInfo.arrayLayers = 1;
 	imageInfo.samples = sampleCount;
 	imageInfo.tiling = vk::ImageTiling::eOptimal;
@@ -351,7 +351,7 @@ bool PostProcessContext::createImage(uint32_t width, uint32_t height, vk::Format
 	viewInfo.format = format;
 	viewInfo.subresourceRange.aspectMask = aspect;
 	viewInfo.subresourceRange.baseMipLevel = 0;
-	viewInfo.subresourceRange.levelCount = 1;
+	viewInfo.subresourceRange.levelCount = mipLevels;
 	viewInfo.subresourceRange.baseArrayLayer = 0;
 	viewInfo.subresourceRange.layerCount = 1;
 

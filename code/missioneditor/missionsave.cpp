@@ -101,9 +101,7 @@ int Fred_mission_save::autosave_mission_file(char* pathname)
 
 	strcpy(backup_name + len, ".001");
 
-	save_mission_internal(backup_name);
-
-	return err;
+	return save_autosave_file(backup_name);
 }
 
 void Fred_mission_save::bypass_comment(const char* comment, const char* end)
@@ -1224,7 +1222,9 @@ int Fred_mission_save::save_briefing()
 
 			required_string_fred("$Formula:");
 			parse_comments();
-			convert_sexp_to_string(sexp_out, bs->formula, SEXP_SAVE_MODE);
+			if (!save_sexp(sexp_out, bs->formula)) {
+				return -1;
+			}
 			fout(" %s", sexp_out.c_str());
 
 			for (j = 0; j < bs->num_icons; j++) {
@@ -1846,7 +1846,9 @@ int Fred_mission_save::save_cutscenes()
 
 					required_string_fred("+formula:");
 					parse_comments();
-					convert_sexp_to_string(sexp_out, The_mission.cutscenes[i].formula, SEXP_SAVE_MODE);
+					if (!save_sexp(sexp_out, The_mission.cutscenes[i].formula)) {
+						return -1;
+					}
 					fout(" %s\n", sexp_out.c_str());
 				}
 			}
@@ -1888,7 +1890,9 @@ int Fred_mission_save::save_debriefing()
 		for (i = 0; i < Debriefing->num_stages; i++) {
 			required_string_fred("$Formula:");
 			parse_comments(2);
-			convert_sexp_to_string(sexp_out, Debriefing->stages[i].formula, SEXP_SAVE_MODE);
+			if (!save_sexp(sexp_out, Debriefing->stages[i].formula)) {
+				return -1;
+			}
 			fout(" %s", sexp_out.c_str());
 
 			// XSTR
@@ -1938,7 +1942,9 @@ int Fred_mission_save::save_events()
 		required_string_either_fred("$Formula:", "#Goals");
 		required_string_fred("$Formula:");
 		parse_comments(i ? 2 : 1);
-		convert_sexp_to_string(sexp_out, Mission_events[i].formula, SEXP_SAVE_MODE);
+		if (!save_sexp(sexp_out, Mission_events[i].formula)) {
+			return -1;
+		}
 		fout(" %s", sexp_out.c_str());
 
 		if (!Mission_events[i].name.empty()) {
@@ -2214,7 +2220,9 @@ int Fred_mission_save::save_fiction()
 				// save sexp formula if we have one
 				if (stage.formula >= 0 && stage.formula != Locked_sexp_true) {
 					SCP_string sexp_out;
-					convert_sexp_to_string(sexp_out, stage.formula, SEXP_SAVE_MODE);
+					if (!save_sexp(sexp_out, stage.formula)) {
+						return -1;
+					}
 
 					if (optional_string_fred("$Formula:"))
 						parse_comments();
@@ -2274,7 +2282,9 @@ int Fred_mission_save::save_goals()
 
 		required_string_fred("$Formula:");
 		parse_comments();
-		convert_sexp_to_string(sexp_out, Mission_goals[i].formula, SEXP_SAVE_MODE);
+		if (!save_sexp(sexp_out, Mission_goals[i].formula)) {
+			return -1;
+		}
 		fout(" %s", sexp_out.c_str());
 
 		if (Mission_goals[i].type & INVALID_GOAL) {
@@ -2443,6 +2453,30 @@ int Fred_mission_save::save_mission_file(const char* pathname)
 		}
 	}
 
+	if (save_config.save_format == MissionFormat::COMPATIBILITY_MODE) {
+		for (int i = 0; i < MAX_SHIPS; ++i) {
+			const auto& shipp = Ships[i];
+			if (shipp.objnum < 0 || (Objects[shipp.objnum].type != OBJ_SHIP && Objects[shipp.objnum].type != OBJ_START)) {
+				continue;
+			}
+			const auto& sip = Ship_info[shipp.ship_info_index];
+			const auto has_native_override = [](int ship_params, int class_params) {
+				return ship_params >= 0 && class_params >= 0 &&
+						static_cast<size_t>(ship_params) < Warp_params.size() &&
+						static_cast<size_t>(class_params) < Warp_params.size() &&
+						Warp_params[ship_params].warp_type == WT_ALCUBIERRE &&
+						Warp_params[class_params].warp_type != WT_ALCUBIERRE;
+			};
+			if (has_native_override(shipp.warpin_params_index, sip.warpin_params_index) ||
+				has_native_override(shipp.warpout_params_index, sip.warpout_params_index)) {
+				Message(os::dialogs::MESSAGEBOX_ERROR,
+					"Compatibility Mode omits per-ship native Alcubierre warp type overrides. "
+					"Save in standard FSO format to retain them.");
+				break;
+			}
+		}
+	}
+
 	save_mission_internal(savepath);
 
 	if (!err) {
@@ -2473,6 +2507,14 @@ int Fred_mission_save::save_mission_file(const char* pathname)
 
 int Fred_mission_save::save_autosave_file(const char* pathname)
 {
+	// Undo/history and QtFRED crash recovery are internal snapshots, not
+	// older-build exports. Restore the user's export format even if saving fails.
+	struct RestoreFormat {
+		MissionFormat& current;
+		MissionFormat previous;
+		~RestoreFormat() { current = previous; }
+	} restore{save_config.save_format, save_config.save_format};
+	save_config.save_format = MissionFormat::STANDARD;
 	save_mission_internal(pathname);
 	return err;
 }
@@ -3177,6 +3219,38 @@ int Fred_mission_save::save_mission_info()
 	return err;
 }
 
+namespace {
+bool has_native_brace_operator(int node)
+{
+	for (; node >= 0 && node < Num_sexp_nodes; node = CDR(node)) {
+		const auto& entry = Sexp_nodes[node];
+		if (SEXP_TYPE_MASK(entry.type) == SEXP_ATOM && entry.subtype == SEXP_ATOM_OPERATOR &&
+			!stricmp(entry.text, "alcubierre-brace")) {
+			return true;
+		}
+		if (has_native_brace_operator(CAR(node))) {
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
+
+bool Fred_mission_save::save_sexp(SCP_string& output, int root)
+{
+	// Do not mistake a mod's preexisting same-name Lua operator for the native one.
+	// Check only formulas this format actually writes, not unused editor nodes.
+	if (save_config.save_format != MissionFormat::STANDARD &&
+		get_operator_const("alcubierre-brace") == OP_ALCUBIERRE_BRACE && has_native_brace_operator(root)) {
+		Message(os::dialogs::MESSAGEBOX_ERROR,
+			"This mission uses the native alcubierre-brace operator, which older engines cannot load. "
+			"Save in standard FSO format, or remove the native operator before exporting for older engines.");
+		return false;
+	}
+	convert_sexp_to_string(output, root, SEXP_SAVE_MODE);
+	return true;
+}
+
 void Fred_mission_save::save_mission_internal(const char* pathname)
 {
 	time_t currentTime;
@@ -3296,6 +3370,9 @@ void Fred_mission_save::save_mission_internal(const char* pathname)
 		parse_comments();
 		fout("\n");
 	}
+
+	if (err)
+		fso_comment_pop(true);
 
 	// the last buffered bytes are written out only here
 	if (cfclose(fp) != 0 && err == 0)
@@ -3498,6 +3575,13 @@ int Fred_mission_save::save_warp_params(WarpDirection direction, ship* shipp)
 			fout("\n%s type: %s", prefix, Fireball_info[shipp_params->warp_type & WT_FLAG_MASK].unique_id);
 		}
 		// probably a warp type
+		else if (shipp_params->warp_type == WT_ALCUBIERRE) {
+			// Builds without this syntax can share our version number. A version comment
+			// cannot safely hide the token from them, so leave it out of compatibility saves.
+			if (save_config.save_format == MissionFormat::STANDARD) {
+				fout("\n%s native type: Alcubierre", prefix);
+			}
+		}
 		else if (shipp_params->warp_type >= 0 && shipp_params->warp_type < Num_warp_types) {
 			fout("\n%s type: %s", prefix, Warp_types[shipp_params->warp_type]);
 		}
@@ -3786,7 +3870,9 @@ int Fred_mission_save::save_objects()
 
 		required_string_fred("$Arrival Cue:");
 		parse_comments();
-		convert_sexp_to_string(sexp_out, shipp->arrival_cue, SEXP_SAVE_MODE);
+		if (!save_sexp(sexp_out, shipp->arrival_cue)) {
+			return -1;
+		}
 		fout(" %s", sexp_out.c_str());
 
 		if (shipp->wingnum >= 0) {
@@ -3835,7 +3921,9 @@ int Fred_mission_save::save_objects()
 
 		required_string_fred("$Departure Cue:");
 		parse_comments();
-		convert_sexp_to_string(sexp_out, shipp->departure_cue, SEXP_SAVE_MODE);
+		if (!save_sexp(sexp_out, shipp->departure_cue)) {
+			return -1;
+		}
 		fout(" %s", sexp_out.c_str());
 
 		save_warp_params(WarpDirection::WARP_IN, shipp);
@@ -5265,7 +5353,9 @@ int Fred_mission_save::save_wings()
 
 		required_string_fred("$Arrival Cue:");
 		parse_comments();
-		convert_sexp_to_string(sexp_out, w.arrival_cue, SEXP_SAVE_MODE);
+		if (!save_sexp(sexp_out, w.arrival_cue)) {
+			return -1;
+		}
 		fout(" %s", sexp_out.c_str());
 
 		required_string_fred("$Departure Location:");
@@ -5310,7 +5400,9 @@ int Fred_mission_save::save_wings()
 
 		required_string_fred("$Departure Cue:");
 		parse_comments();
-		convert_sexp_to_string(sexp_out, w.departure_cue, SEXP_SAVE_MODE);
+		if (!save_sexp(sexp_out, w.departure_cue)) {
+			return -1;
+		}
 		fout(" %s", sexp_out.c_str());
 
 		required_string_fred("$Ships:");
