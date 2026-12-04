@@ -39,6 +39,21 @@ snapshots retain it.
 
 [checks]: https://github.com/BTawaifi/fs2open.github.com/blob/f08420d4b2706e9d9caca6fcd9a592efa0d6d273/tools/alcubierre/MERGE_CHECKLIST.md
 
+### Near passes and interception
+
+A warp near pass shows the existing optical distortion, but does not deal
+passive damage to ships or change their position, orientation, or velocity.
+Hull contact still uses normal collision rules. A metric buffer can engage
+automatically and interrupt the incoming warp; its separately configured
+capacity and overload rules are unchanged. New generated overlays do not
+drain weapons or afterburner on brace; existing tables can still explicitly
+configure that cost. Active warp bubbles
+do not cancel each other just because their visible fields overlap. Loose
+debris, asteroids and projectiles retain their existing field interactions.
+Ship-versus-ship contact checks use a shared part of the frame when warp ends
+early. This does not yet put weapon rays, moving submodels or non-ship hull
+queries on the same collision clock.
+
 ### Compatibility notes
 
 - Use a different overlay folder name per source mod. FreeSpace treats the first

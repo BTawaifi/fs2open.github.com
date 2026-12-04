@@ -3385,6 +3385,9 @@ static alc::Frame alcubierre_to_frame(const matrix& m)
 
 // Render-only copy of one ship of a departed transit assembly.
 // Diagnostics for the transit code go to the file named by the environment variable ALCUBIERRE_TRACE_FILE.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
 static void alcubierre_trace(const char* format, ...)
 {
 	static FILE* file = nullptr;
@@ -3620,6 +3623,8 @@ struct AlcubierreReleasedMember {
 };
 static SCP_vector<AlcubierreReleasedMember> Alcubierre_released_this_frame;
 static int Alcubierre_next_id = 1;
+// Duration represented by a full ordinary-object sweep this frame, in field-clock units.
+static float Alcubierre_collision_frame_step = 0.0f;
 
 // Static metric buffer state (MODEL.md section 13).
 constexpr double ALCUBIERRE_BUFFER_NEVER = 1.0e9;
@@ -5516,8 +5521,6 @@ bool shipfx_alcubierre_owns_dock_member(const object* objp)
 	});
 }
 
-static const object* alcubierre_assembly_carrier(const object* target);
-
 // A ship that is dying stays a target for the wall's motion (it is carried and turned like any hull), but takes no more damage
 // from it: the tide has no hit left for a hull that is already being destroyed.
 static bool alcubierre_is_wreck(const object* target)
@@ -5525,23 +5528,16 @@ static bool alcubierre_is_wreck(const object* target)
 	return target->type == OBJ_SHIP && Ships[target->instance].flags[Ship::Ship_Flags::Dying];
 }
 
-// A ship docked to a ship whose buffer is up is carried with it (MODEL.md section 13.3), so it is not a target of its own.
-static bool alcubierre_can_affect(object* target)
+// Near passes of ships are visual only. Keep ordinary hull contacts and the
+// separate automatic buffer interception; never displace a ship indirectly
+// through a docked assembly's legacy tide response, either.
+static bool alcubierre_can_affect(const object* target)
 {
-	if (target->flags[Object::Object_Flags::Should_be_dead] || !target->flags[Object::Object_Flags::Collides] ||
+	if (target->type == OBJ_SHIP || target->dock_list || target->flags[Object::Object_Flags::Should_be_dead] || !target->flags[Object::Object_Flags::Collides] ||
 	    target->flags[Object::Object_Flags::Invulnerable]) {
 		return false;
 	}
-	if (target->dock_list) {
-		const object* carrier = alcubierre_assembly_carrier(target);
-		if (carrier && carrier != target) {
-			return false;
-		}
-	}
 	switch (target->type) {
-		case OBJ_SHIP:
-			return !Ships[target->instance].is_arriving() && !Ships[target->instance].flags[Ship::Ship_Flags::Depart_warp] &&
-				!ship_get_SIF(target->instance)[Ship::Info_Flags::Navbuoy];
 		case OBJ_WEAPON:
 		case OBJ_DEBRIS:
 		case OBJ_ASTEROID:
@@ -5603,10 +5599,12 @@ static bool alcubierre_reaches_path(const AlcubierreTransit& transit, const vec3
 	return closest < transit.field.shape.outer() + extent + 1.0;
 }
 
-// Does the swept bubble reach the object during [t0, t1]?
-static bool alcubierre_reaches(const AlcubierreTransit& transit, const object* target, double t0, double t1, double extent)
+// A brace, solid hit or the leg endpoint can cut the transit short. Use the
+// target's pose at that same fraction of this simulation step, not its full-frame endpoint.
+static vec3d alcubierre_target_prefix_end(const object* target, double elapsed, double frame_step)
 {
-	return alcubierre_reaches_path(transit, target->last_pos, target->pos, t0, t1, extent);
+	const float fraction = frame_step > 0.0 ? static_cast<float>(std::clamp(elapsed / frame_step, 0.0, 1.0)) : 0.0f;
+	return target->last_pos + (target->pos - target->last_pos) * fraction;
 }
 
 static void alcubierre_add_velocity(object* target, const alc::Vec3& dv)
@@ -5772,27 +5770,6 @@ static float alcubierre_buffer_hull_radius(const object* objp)
 		radius = std::max(radius, vm_vec_dist(&member->pos, &objp->pos) + member->radius);
 	}
 	return radius;
-}
-
-// The ship of a docked assembly that carries the whole assembly through a wall: the one of the lowest signature among those
-// whose buffer is up. Null when no ship of the assembly has its buffer up (every object then takes the tide on its own).
-static const object* alcubierre_assembly_carrier(const object* target)
-{
-	if (Alcubierre_buffers.empty() || !target->dock_list) {
-		return nullptr;
-	}
-	SCP_vector<const object*> assembly;
-	alcubierre_collect_assembly(target, assembly);
-	const object* carrier = nullptr;
-	const double now = alcubierre_now();
-	for (const auto* member : assembly) {
-		const auto* state = alcubierre_buffer_find(member);
-		if (state && member->type == OBJ_SHIP && !member->flags[Object::Object_Flags::Should_be_dead] &&
-			alcubierre_buffer_factor(*state, now) > 0.0 && (!carrier || member->signature < carrier->signature)) {
-			carrier = member;
-		}
-	}
-	return carrier;
 }
 
 // The brace is possible: the class has a buffer, the same engine gate as warping, not in a transit of its own.
@@ -6432,7 +6409,7 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<AlcubierreDrop
 			alc::Shape shape;
 			shape.radius = ALCUBIERRE_BUFFER_RADIUS_FACTOR * alcubierre_buffer_hull_radius(objp);
 			const double extent = shape.outer();
-			if (t1 <= t0 || !alcubierre_reaches(*transit, objp, t0, t1, extent)) {
+			if (t1 <= t0 || !alcubierre_reaches_path(*transit, objp->last_pos, alcubierre_target_prefix_end(objp, t1 - t0, frametime), t0, t1, extent)) {
 				continue;
 			}
 			const alc::Buffer buffer = alcubierre_make_buffer(*transit, objp, 1.0, t0, t1);
@@ -6734,11 +6711,12 @@ static double alcubierre_cell_first_contact(const AlcubierreTideCell& cell, cons
 // t1 relative to the cell's box (object axes), comes within the outer radius of the box. The first time it does the anchor of
 // the cell is chosen, and it is kept for the crossing: it is taken where the bubble centre first comes within the outer radius
 // along that path, which does not depend on how long the frame is (the closest place of a frame does).
-static bool alcubierre_cell_reach(const AlcubierreTransit& transit, const object* target, AlcubierreTideCell& cell, double t0, double t1)
+static bool alcubierre_cell_reach(const AlcubierreTransit& transit, const object* target, const vec3d& target_end,
+	AlcubierreTideCell& cell, double t0, double t1)
 {
 	const alc::Vec3 drift = alcubierre_to_vec(transit.drift);
 	const alc::Vec3 x0 = alcubierre_to_vec(target->last_pos) - drift * (t0 - transit.ref_time);
-	const alc::Vec3 x1 = alcubierre_to_vec(target->pos) - drift * (t1 - transit.ref_time);
+	const alc::Vec3 x1 = alcubierre_to_vec(target_end) - drift * (t1 - transit.ref_time);
 	const alc::Vec3 from = alcubierre_to_local(target, alc::center(transit.field.trajectory, t0) - x0);
 	const alc::Vec3 to = alcubierre_to_local(target, alc::center(transit.field.trajectory, t1) - x1);
 	double lo = 0.0;
@@ -6881,7 +6859,7 @@ static bool alcubierre_target_owed(AlcubierreTransit& transit, const object* tar
 // box the wall reaches carries its own cloud; the hull is charged the volume-weighted sum of the cells' damage increments, and its
 // centre, velocity and rotation get the volume-weighted mean of the cells' changes (a cell the wall does not reach changes
 // nothing). With the buffer up the centre moves as the composite field carries the hull centre, and a docked assembly moves with it.
-static void alcubierre_apply_tide(AlcubierreTransit& transit, object* target, object* source, double t0, double t1,
+static void alcubierre_apply_tide(AlcubierreTransit& transit, object* target, object* source, const vec3d& target_end, double t0, double t1,
 	SCP_vector<AlcubierreDamage>& damage, SCP_vector<AlcubierreAssemblyMotion>& assemblies)
 {
 	if (t1 <= t0) {
@@ -6915,11 +6893,11 @@ static void alcubierre_apply_tide(AlcubierreTransit& transit, object* target, ob
 	int reached_count = 0;
 	bool owed = false;
 	for (size_t i = 0; i < cell_count; ++i) {
-		reached[i] = alcubierre_cell_reach(transit, target, (*cells)[i], t0, t1);
+		reached[i] = alcubierre_cell_reach(transit, target, target_end, (*cells)[i], t0, t1);
 		reached_count += reached[i] ? 1 : 0;
 		owed = owed || (*cells)[i].pending_time > 0.0;
 	}
-	const bool ball_met = buffer_in_use && alcubierre_reaches_path(transit, target->last_pos, target->pos, t0, t1, buffer.shape.radius);
+	const bool ball_met = buffer_in_use && alcubierre_reaches_path(transit, target->last_pos, target_end, t0, t1, buffer.shape.radius);
 	if (reached_count == 0 && !ball_met && !owed) {
 		return;
 	}
@@ -7300,14 +7278,34 @@ bool shipfx_alcubierre_solid_contact(const object* member)
 	return false;
 }
 
-bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_time)
+float shipfx_alcubierre_collision_prefix(const object* member)
+{
+	if (!member->flags[Object::Object_Flags::Alcubierre_transit] || Alcubierre_collision_frame_step <= 0.0f) {
+		return 1.0f;
+	}
+	for (const auto& transit : Alcubierre_transits) {
+		if (!transit->ship_active || !std::any_of(transit->members.cbegin(), transit->members.cend(),
+			[member](const auto& handle) { return handle.sig == member->signature; })) {
+			continue;
+		}
+		const double interval = transit->clock - transit->previous_clock;
+		if (interval <= 0.0 && !transit->buffer_contact_pending && !transit->finish_after_mechanics) {
+			return 1.0f; // no current motion to trim (e.g. just captured this frame)
+		}
+		return static_cast<float>(std::clamp(interval / Alcubierre_collision_frame_step, 0.0, 1.0));
+	}
+	return 1.0f; // a released member retains its saved sweep
+}
+
+bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_time, bool frame_time)
 {
 	if (!member->flags[Object::Object_Flags::Alcubierre_transit]) {
 		return false;
 	}
 	for (const auto& transit : Alcubierre_transits) {
 		if (transit->ship_active && transit->buffer_contact_pending &&
-			(hit_time >= 1.0f || transit->clock <= transit->previous_clock) &&
+			(hit_time >= (frame_time ? shipfx_alcubierre_collision_prefix(member) : 1.0f) ||
+			 transit->clock <= transit->previous_clock) &&
 			std::any_of(transit->members.begin(), transit->members.end(),
 				[member](const auto& handle) { return handle.sig == member->signature; })) {
 			return true;
@@ -7316,7 +7314,7 @@ bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_t
 	return false;
 }
 
-void shipfx_alcubierre_record_solid_collision(const object* member, float hit_time)
+void shipfx_alcubierre_record_solid_collision(const object* member, float hit_time, bool frame_time)
 {
 	if (!member->flags[Object::Object_Flags::Alcubierre_transit]) {
 		return;
@@ -7329,10 +7327,16 @@ void shipfx_alcubierre_record_solid_collision(const object* member, float hit_ti
 			if (handle.sig == member->signature) {
 				transit->solid_contact = handle;
 				if (transit->ship_active) {
-					// The narrow phase found contact at this fraction of the sampled segment.
-					// Tide must not integrate the discarded suffix.
-					transit->clock = alc::swept_contact_clock(transit->field.trajectory, alcubierre_to_vec(transit->drift),
-						transit->previous_clock, transit->clock, hit_time);
+					// Tide must not integrate the discarded suffix. Ship/ship CCD
+					// shares a frame-time chord; the legacy non-ship queries still
+					// report a fraction of the native hull's own chord.
+					if (frame_time && Alcubierre_collision_frame_step > 0.0f) {
+						transit->clock = std::min(transit->clock, transit->previous_clock +
+							static_cast<double>(Alcubierre_collision_frame_step) * hit_time);
+					} else {
+						transit->clock = alc::swept_contact_clock(transit->field.trajectory, alcubierre_to_vec(transit->drift),
+							transit->previous_clock, transit->clock, hit_time);
+					}
 				}
 				return;
 			}
@@ -7447,10 +7451,11 @@ void shipfx_alcubierre_finish_collisions()
 
 void shipfx_alcubierre_process(float frametime)
 {
+	Alcubierre_collision_frame_step = alcubierre_step_for(frametime);
 	if (frametime <= 0.0f) {
 		return;
 	}
-	frametime = alcubierre_step_for(frametime);
+	frametime = Alcubierre_collision_frame_step;
 	if (alcubierre_active_fixed_step() > 0.0) {
 		static bool announced = false;
 		if (!announced) {
@@ -7506,7 +7511,7 @@ void shipfx_alcubierre_process(float frametime)
 		cycles_start != 0 ? alcubierre_perf::cycles_now() - cycles_start : 0);
 }
 
-void shipfx_alcubierre_process_tide()
+void shipfx_alcubierre_process_tide(float frametime)
 {
 	if (Alcubierre_transits.empty()) {
 		return;
@@ -7514,6 +7519,7 @@ void shipfx_alcubierre_process_tide()
 	const std::uint64_t timing_start = timer_get_microseconds();
 	const std::uint64_t cycles_start = alcubierre_perf::cycles_now();
 	const unsigned long long steps_start = alc::g_particle_steps;
+	const double step = alcubierre_step_for(frametime);
 	SCP_vector<AlcubierreTransit*> tiding;
 	for (auto& transit : Alcubierre_transits) {
 		if (transit->ship_active && transit->clock > transit->previous_clock) {
@@ -7567,9 +7573,10 @@ void shipfx_alcubierre_process_tide()
 			if (!target || target->flags[Object::Object_Flags::Should_be_dead]) {
 				continue;
 			}
-			if (alcubierre_reaches(*transit, target, t0, t1, alcubierre_tide_prefilter(target)) ||
+			const vec3d target_end = alcubierre_target_prefix_end(target, t1 - t0, step);
+			if (alcubierre_reaches_path(*transit, target->last_pos, target_end, t0, t1, alcubierre_tide_prefilter(target)) ||
 				alcubierre_target_owed(*transit, target)) {
-				alcubierre_apply_tide(*transit, target, source, t0, t1, damage, assemblies);
+				alcubierre_apply_tide(*transit, target, source, target_end, t0, t1, damage, assemblies);
 			}
 		}
 		alcubierre_apply_assembly_motion(assemblies);
@@ -7909,7 +7916,7 @@ int WE_Alcubierre::warpStart()
 		transit->members.push_back(saved.handle);
 	}
 
-	alcubierre_trace("transit %d: %s %s radius %.1f object radius %.1f leg %.2f s length %.0f u anchor (%.0f, %.0f, %.0f) heading (%.3f, %.3f, %.3f) cost bounds %d\n",
+	alcubierre_trace("transit %d: %s %s radius %.1f object radius %.1f leg %.2f s length %.0f u anchor (%.0f, %.0f, %.0f) heading (%.3f, %.3f, %.3f)\n",
 		transit->id, ship.ship_name, arriving ? "arrives" : "departs", bubble_radius, hull_radius, travel_time,
 		transit->field.trajectory.leg_length(), anchor.x, anchor.y, anchor.z, heading.x, heading.y, heading.z);
 	transit_id = transit->id;

@@ -155,6 +155,13 @@ inline Vec3 moving_hull_contact_anchor(Vec3 start, Vec3 end, Vec3 normal, double
 	return hit + normal * std::max(0.0, dot(end - hit, normal));
 }
 
+// Sample an object's stored chord at a shared frame fraction. A zero-length
+// sweep has only its endpoint, regardless of the requested fraction.
+inline float sweep_sample_portion(float frame_fraction, float object_prefix)
+{
+	return object_prefix > 0.0f ? std::clamp(frame_fraction / object_prefix, 0.0f, 1.0f) : 1.0f;
+}
+
 // Relative swept-sphere broad phase; the ordinary engine still decides if
 // there is an actual model surface hit.
 inline bool swept_hulls_may_touch(Vec3 start, Vec3 end, double radius)

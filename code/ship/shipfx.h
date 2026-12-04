@@ -92,12 +92,14 @@ bool shipfx_alcubierre_warpout_active(const object* objp);
 bool shipfx_alcubierre_charging(const object* objp);
 void shipfx_alcubierre_reset();
 void shipfx_alcubierre_process(float frametime);
-void shipfx_alcubierre_process_tide();
+void shipfx_alcubierre_process_tide(float frametime);
 bool shipfx_alcubierre_prepare_collisions();
 bool shipfx_alcubierre_solid_contact(const object* member);
-bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_time);
+// Fraction of the current simulation step covered by the member's swept hull.
+float shipfx_alcubierre_collision_prefix(const object* member);
+bool shipfx_alcubierre_buffer_precedes_contact(const object* member, float hit_time, bool frame_time = false);
 void shipfx_alcubierre_sync_solid_contacts();
-void shipfx_alcubierre_record_solid_collision(const object* member, float hit_time);
+void shipfx_alcubierre_record_solid_collision(const object* member, float hit_time, bool frame_time = false);
 void shipfx_alcubierre_finish_collisions();
 
 // Static metric buffer (tools/alcubierre/MODEL.md section 13). All of these do nothing in multiplayer.

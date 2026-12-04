@@ -1828,7 +1828,7 @@ void obj_move_all(float frametime)
 	}
 
 	if (frametime > 0.0f) {
-		shipfx_alcubierre_process_tide();
+		shipfx_alcubierre_process_tide(frametime);
 	}
 	shipfx_alcubierre_finish_collisions();
 

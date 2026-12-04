@@ -281,7 +281,7 @@ def ship_table_text(capacities, buffer, kept):
             lines.extend(kept[class_key(name)])
         elif buffer:
             lines.extend(("$Alcubierre Buffer: YES", f"+Capacity: {capacity}", "+Duration: 4",
-                          "+Energy Drain: 20", "+Lockout: 25"))
+                          "+Energy Drain: 0", "+Lockout: 25"))
         lines.append("")
     lines.append("#End")
     return "\n".join(lines) + "\n"

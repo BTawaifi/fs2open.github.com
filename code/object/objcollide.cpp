@@ -573,6 +573,7 @@ void init_collision_info_struct(collision_info_struct *cis)
 {
 	memset(cis, -1, sizeof(collision_info_struct));
 	cis->is_landing = false;
+	cis->warp_frame_prefix = -1.0f;
 }
 
 void obj_add_collider(int obj_index)
@@ -651,7 +652,17 @@ bool obj_alcubierre_swept_pair(const object* a, const object* b)
 		return false;
 	}
 	const auto start = a->last_pos - b->last_pos;
-	const auto end = a->pos - b->pos;
+	auto end = a->pos - b->pos;
+	if (a->type == OBJ_SHIP && b->type == OBJ_SHIP) {
+		const float first = shipfx_alcubierre_collision_prefix(a);
+		const float second = shipfx_alcubierre_collision_prefix(b);
+		const float prefix = std::min(first, second);
+		const auto a_end = prefix < first
+			? a->last_pos + (a->pos - a->last_pos) * alcubierre::sweep_sample_portion(prefix, first) : a->pos;
+		const auto b_end = prefix < second
+			? b->last_pos + (b->pos - b->last_pos) * alcubierre::sweep_sample_portion(prefix, second) : b->pos;
+		end = a_end - b_end;
+	}
 	return alcubierre::swept_hulls_may_touch({start.xyz.x, start.xyz.y, start.xyz.z},
 		{end.xyz.x, end.xyz.y, end.xyz.z}, static_cast<double>(a->radius) + b->radius);
 }
@@ -1240,24 +1251,31 @@ void obj_find_overlap_colliders(SCP_vector<int> &overlap_list_out, SCP_vector<in
 
 } //anon namespace
 
-bool obj_should_apply_solid_hit(const obj_pair& pair, float hit_time)
+bool obj_should_apply_solid_hit(const obj_pair& pair, float hit_time, float frame_prefix)
 {
     if (Current_collision_pass != Collision_pass::Warp_solids &&
         Current_collision_pass != Collision_pass::Warp_resolving) {
         return true;
     }
-    if (!std::isfinite(hit_time) || hit_time < Warp_solid_clock || hit_time > 1.0f ||
-        shipfx_alcubierre_buffer_precedes_contact(pair.a, hit_time) ||
-        shipfx_alcubierre_buffer_precedes_contact(pair.b, hit_time)) {
+    const bool frame_time = frame_prefix >= 0.0f;
+    // Ship/ship pairs report a common prefix. Other solid types still use
+    // the original chord; scale their queue time without changing their geometry.
+    const float queue_prefix = frame_time ? frame_prefix : std::min(
+        shipfx_alcubierre_collision_prefix(pair.a), shipfx_alcubierre_collision_prefix(pair.b));
+    const float queue_time = hit_time * queue_prefix;
+    const float buffer_time = frame_time ? queue_time : hit_time;
+    if (!std::isfinite(hit_time) || hit_time < 0.0f || hit_time > 1.0f || queue_time < Warp_solid_clock ||
+        shipfx_alcubierre_buffer_precedes_contact(pair.a, buffer_time, frame_time) ||
+        shipfx_alcubierre_buffer_precedes_contact(pair.b, buffer_time, frame_time)) {
         return false;
     }
     // Queue only handles and time. No model data (or pointers into it)
     // survive a collision response or a re-entrant script callback.
-    if (Current_collision_pass == Collision_pass::Warp_resolving && hit_time <= Warp_candidate_time) {
-        Warp_solid_clock = hit_time;
+    if (Current_collision_pass == Collision_pass::Warp_resolving && queue_time <= Warp_candidate_time) {
+        Warp_solid_clock = queue_time;
         return true;
     }
-    Warp_solid_hits.push({object_h(pair.a), object_h(pair.b), hit_time, Warp_solid_order++});
+    Warp_solid_hits.push({object_h(pair.a), object_h(pair.b), queue_time, Warp_solid_order++});
     return false;
 }
 

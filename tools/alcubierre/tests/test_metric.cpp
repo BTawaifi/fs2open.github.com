@@ -813,6 +813,24 @@ static void test_solid_warp_broad_phase()
 		"exact contact on the last frame reaches the native model check");
 }
 
+static void test_shared_sweep_prefix()
+{
+	const Vec3 warp_start{-100, 0, 0}, warp_end{100, 0, 0};
+	const Vec3 obstacle_start{0, 100, 0};
+	const float prefix = 0.25f;
+	const auto endpoint = [&](Vec3 full_end) {
+		return obstacle_start + (full_end - obstacle_start) * sweep_sample_portion(prefix, 1.0f);
+	};
+	check(swept_hulls_may_touch(warp_start - obstacle_start, warp_end - endpoint({0, -700, 0}), 20),
+		"detect a crossing before a clipped warp endpoint");
+	check(!swept_hulls_may_touch(warp_start - obstacle_start, warp_end - endpoint({0, -100, 0}), 20),
+		"discard an apparent crossing that only occurs after the warp endpoint");
+	check(sweep_sample_portion(0.125f, prefix) == 0.5f,
+		"map accepted contact time back to a shorter hull's chord");
+	check(sweep_sample_portion(0.0f, 0.0f) == 1.0f,
+		"a zero-duration sweep retains its only pose");
+}
+
 static void test_solid_contact_clock()
 {
 	const Vec3 drift{11, 7, 40};
@@ -858,6 +876,7 @@ int main()
 	test_particles();
 	test_braced_interception();
 	test_solid_warp_broad_phase();
+	test_shared_sweep_prefix();
 	test_solid_contact_clock();
 	test_spectral();
 	std::printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);

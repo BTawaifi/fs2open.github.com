@@ -150,6 +150,7 @@ class ConverterCliTest(unittest.TestCase):
             self.assertIn("$Warpin native type: Alcubierre", generated)
             self.assertIn("$Warpout native type: Alcubierre", generated)
             self.assertIn("+Capacity: 40", generated)
+            self.assertIn("+Energy Drain: 0", generated)
             for relative in generator.SUPPORT_FILES:
                 asset = output / "data" / relative
                 self.assertEqual(asset.read_bytes(), (Path(generator.SUPPORT_DIR) / relative).read_bytes())

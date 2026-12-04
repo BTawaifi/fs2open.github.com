@@ -183,18 +183,38 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 		}
 	}
 
+	// Use the same subframe interval for both ships. An automatic buffer
+	// interception or the end of a warp leg can shorten one hull's sweep.
+	vec3d heavy_end = heavy_obj->pos;
+	vec3d light_end = light_obj->pos;
+	matrix heavy_end_orient = heavy_obj->orient;
+	if (warp_pair) {
+		const float heavy_prefix = shipfx_alcubierre_collision_prefix(heavy_obj);
+		const float light_prefix = shipfx_alcubierre_collision_prefix(light_obj);
+		const float prefix = std::min(heavy_prefix, light_prefix);
+		ship_ship_hit_info->warp_frame_prefix = prefix;
+		if (heavy_prefix > prefix) {
+			const float portion = alcubierre::sweep_sample_portion(prefix, heavy_prefix);
+			heavy_end = heavy_obj->last_pos + (heavy_obj->pos - heavy_obj->last_pos) * portion;
+			vm_interpolate_matrices(&heavy_end_orient, &heavy_obj->last_orient, &heavy_obj->orient, portion);
+		}
+		if (light_prefix > prefix) {
+			light_end = light_obj->last_pos + (light_obj->pos - light_obj->last_pos) * alcubierre::sweep_sample_portion(prefix, light_prefix);
+		}
+	}
+
 	// Set up model_collide info
 	mc_info mc;
 
 	// Do in heavy object RF
 	mc.model_num = heavy_sip->model_num;	// Fill in the model to check
 	mc.model_instance_num = heavy_shipp->model_instance_num;
-	mc.orient = &heavy_obj->orient;		// The object's orient
+	mc.orient = &heavy_end_orient;		// The object's orient
 
 	vec3d zero, p0, p1;
 	vm_vec_zero(&zero);		// we need the physical vector and can not set its value to zero
 	vm_vec_sub(&p0, &light_obj->last_pos, &heavy_obj->last_pos);
-	vm_vec_sub(&p1, &light_obj->pos, &heavy_obj->pos);
+	vm_vec_sub(&p1, &light_end, &heavy_end);
 
 	// find the light object's position in the heavy object's reference frame at last frame and also in this frame.
 	vec3d p0_temp, p0_rotated;
@@ -205,7 +225,7 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 		// collide_rotate calculate (1) start position and (2) relative velocity
 		ship_ship_hit_info->collide_rotate = true;
 		vm_vec_rotate(&p0_temp, &p0, &heavy_obj->last_orient);
-		vm_vec_unrotate(&p0_rotated, &p0_temp, &heavy_obj->orient);
+		vm_vec_unrotate(&p0_rotated, &p0_temp, &heavy_end_orient);
 		mc.p0 = &p0_rotated;				// Point 1 of ray to check
 		vm_vec_sub(&ship_ship_hit_info->light_rel_vel, &p1, &p0_rotated);
 		vm_vec_scale(&ship_ship_hit_info->light_rel_vel, 1/flFrametime);
@@ -294,7 +314,7 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 
 				// find the start and end positions of the sphere in submodel RF
 				model_instance_global_to_local_point(&p0, &light_obj->last_pos, pm, pmi, submodel, &heavy_obj->last_orient, &heavy_obj->last_pos, true);
-				model_instance_global_to_local_point(&p1, &light_obj->pos, pm, pmi, submodel, &heavy_obj->orient, &heavy_obj->pos);
+				model_instance_global_to_local_point(&p1, &light_end, pm, pmi, submodel, &heavy_end_orient, &heavy_end);
 
 				mc.p0 = &p0;
 				mc.p1 = &p1;
@@ -308,18 +328,18 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 
 						// set up ship_ship_hit_info common
 						set_hit_struct_info(ship_ship_hit_info, &mc, true);
-						model_instance_local_to_global_point(&ship_ship_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
+						model_instance_local_to_global_point(&ship_ship_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &heavy_end_orient, &zero);
 
 						// set up ship_ship_hit_info for rotating submodel
 						if (!ship_ship_hit_info->edge_hit) {
-							model_instance_local_to_global_dir(&ship_ship_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_obj->orient);
+							model_instance_local_to_global_dir(&ship_ship_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_end_orient);
 						}
 
 						// find position in submodel RF of light object at collison
 						vec3d int_light_pos, diff;
 						vm_vec_sub(&diff, mc.p1, mc.p0);
 						vm_vec_scale_add(&int_light_pos, mc.p0, &diff, mc.hit_dist);
-						model_instance_local_to_global_point(&ship_ship_hit_info->light_collision_cm_pos, &int_light_pos, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
+						model_instance_local_to_global_point(&ship_ship_hit_info->light_collision_cm_pos, &int_light_pos, pm, pmi, mc.hit_submodel, &heavy_end_orient, &zero);
 					}
 				}
 
@@ -335,7 +355,7 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 		mc.flags = orig_flags;
 		mc.p0 = &orig_p0;
 		mc.p1 = &orig_p1;
-		mc.orient = &heavy_obj->orient;
+		mc.orient = &heavy_end_orient;
 
 		// usual ship_ship collision test
 		if ( model_collide(&mc) )	{
@@ -347,7 +367,7 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 
 				// get collision normal if not edge hit
 				if (!ship_ship_hit_info->edge_hit) {
-					model_instance_local_to_global_dir(&ship_ship_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_obj->orient);
+					model_instance_local_to_global_dir(&ship_ship_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_end_orient);
 				}
 
 				// find position in submodel RF of light object at collison
@@ -364,7 +384,14 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 
 		// this is extremely confusing but mc.hit_point_world isn't actually in world coords
 		// everything above was calculated relative to the heavy's position
-		vec3d actual_world_hit_pos = mc.hit_point_world + heavy_obj->pos;
+		vec3d heavy_hit_pos = heavy_obj->pos;
+		if (warp_pair && ship_ship_hit_info->warp_frame_prefix < 1.0f) {
+			const float frame_hit = ship_ship_hit_info->hit_time * ship_ship_hit_info->warp_frame_prefix;
+			const float heavy_prefix = shipfx_alcubierre_collision_prefix(heavy_obj);
+			heavy_hit_pos = heavy_obj->last_pos + (heavy_obj->pos - heavy_obj->last_pos) *
+				alcubierre::sweep_sample_portion(frame_hit, heavy_prefix);
+		}
+		vec3d actual_world_hit_pos = mc.hit_point_world + heavy_hit_pos;
 
 		if (heavy_shipp->flags[Ship::Ship_Flags::Depart_warp] && heavy_shipp->warpout_effect != nullptr)
 			warp_effect = heavy_shipp->warpout_effect.get();
@@ -817,12 +844,20 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 		vm_vec_add2( &lighter->phys_info.rotvel, &landing_delta_rotvel );
 	}
 
+	const float segment_hit_time = ship_ship_hit_info->hit_time;
+	const float prefix = ship_ship_hit_info->warp_frame_prefix;
+	const bool frame_time = prefix >= 0.0f;
+	const float hit_time = frame_time ? segment_hit_time * prefix : segment_hit_time;
+
 	// The stock response rewinds the lighter object relative to the heavy
 	// object's pose. A heavy warping ship also needs its swept contact pose.
 	if (should_collide && heavy->flags[Object::Object_Flags::Alcubierre_transit] &&
 		heavy->flags.none_of(Object::Object_Flags::Dont_change_position, Object::Object_Flags::Immobile) &&
-		ship_ship_hit_info->hit_time >= 0.0f && ship_ship_hit_info->hit_time <= 1.0f) {
-		heavy->pos = heavy->last_pos + (heavy->pos - heavy->last_pos) * ship_ship_hit_info->hit_time;
+		segment_hit_time >= 0.0f && segment_hit_time <= 1.0f) {
+		const float heavy_prefix = frame_time ? shipfx_alcubierre_collision_prefix(heavy) : 1.0f;
+		if (heavy_prefix > 0.0f) {
+			heavy->pos = heavy->last_pos + (heavy->pos - heavy->last_pos) * alcubierre::sweep_sample_portion(hit_time, heavy_prefix);
+		}
 	}
 
 	// Find final positions
@@ -836,7 +871,7 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 			!ship_ship_hit_info->is_landing) {
 			const auto as_vec = [](const vec3d& v) { return alcubierre::Vec3{v.xyz.x, v.xyz.y, v.xyz.z}; };
 			const auto contact = alcubierre::moving_hull_contact_anchor(as_vec(heavy->last_pos), as_vec(heavy->pos),
-				as_vec(ship_ship_hit_info->collision_normal), ship_ship_hit_info->hit_time);
+				as_vec(ship_ship_hit_info->collision_normal), hit_time);
 			anchor = vm_vec_new(static_cast<float>(contact.x), static_cast<float>(contact.y), static_cast<float>(contact.z));
 		}
 		vm_vec_add(&lighter->pos, &anchor, &ship_ship_hit_info->light_collision_cm_pos);
@@ -881,8 +916,8 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 	}
 
 	if (should_collide) {
-		shipfx_alcubierre_record_solid_collision(heavy, ship_ship_hit_info->hit_time);
-		shipfx_alcubierre_record_solid_collision(lighter, ship_ship_hit_info->hit_time);
+		shipfx_alcubierre_record_solid_collision(heavy, hit_time, frame_time);
+		shipfx_alcubierre_record_solid_collision(lighter, hit_time, frame_time);
 	}
 
 	// restore mass in case of special cruiser / asteroid collision
@@ -1634,7 +1669,7 @@ int collide_ship_ship( obj_pair * pair ) {
 
 	if (collision_data.has_value()) {
 		const auto* hit = std::any_cast<collision_info_struct>(&collision_data);
-		if (!hit || obj_should_apply_solid_hit(*pair, hit->hit_time)) {
+		if (!hit || obj_should_apply_solid_hit(*pair, hit->hit_time, hit->warp_frame_prefix)) {
 			process_fnc(pair, collision_data);
 		}
 	}
