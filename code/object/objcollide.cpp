@@ -646,23 +646,51 @@ void obj_collide_obj_cache_stale(object* objp)
 	Collision_cache_stale_objects.insert(objp);
 }
 
+namespace
+{
+vec3d solid_position_at(const object* body, float frame_fraction, float body_prefix)
+{
+	return frame_fraction < body_prefix
+		? body->last_pos + (body->pos - body->last_pos) * alcubierre::sweep_sample_portion(frame_fraction, body_prefix)
+		: body->pos;
+}
+}
+
+SolidCollisionSweep obj_sample_solid_collision_sweep(const object* heavy, const object* lighter)
+{
+	SolidCollisionSweep sweep{heavy->pos, lighter->pos, heavy->orient, -1.0f, 1.0f};
+	if (!heavy->flags[Object::Object_Flags::Alcubierre_transit] && !lighter->flags[Object::Object_Flags::Alcubierre_transit]) {
+		return sweep;
+	}
+	sweep.heavy_prefix = shipfx_alcubierre_collision_prefix(heavy);
+	const float light_prefix = shipfx_alcubierre_collision_prefix(lighter);
+	sweep.frame_prefix = std::min(sweep.heavy_prefix, light_prefix);
+	sweep.heavy_end = solid_position_at(heavy, sweep.frame_prefix, sweep.heavy_prefix);
+	sweep.light_end = solid_position_at(lighter, sweep.frame_prefix, light_prefix);
+	if (sweep.frame_prefix < sweep.heavy_prefix) {
+		const float portion = alcubierre::sweep_sample_portion(sweep.frame_prefix, sweep.heavy_prefix);
+		vm_interpolate_matrices(&sweep.heavy_end_orient, &heavy->last_orient, &heavy->orient, portion);
+	}
+	return sweep;
+}
+
+vec3d SolidCollisionSweep::heavy_contact_position(const object* heavy, float hit_time) const
+{
+	return frame_prefix >= 0.0f
+		? solid_position_at(heavy, frame_prefix * hit_time, heavy_prefix)
+		: heavy->pos;
+}
+
 bool obj_alcubierre_swept_pair(const object* a, const object* b)
 {
 	if (!a->flags[Object::Object_Flags::Alcubierre_transit] && !b->flags[Object::Object_Flags::Alcubierre_transit]) {
 		return false;
 	}
+	const float first = shipfx_alcubierre_collision_prefix(a);
+	const float second = shipfx_alcubierre_collision_prefix(b);
+	const float prefix = std::min(first, second);
 	const auto start = a->last_pos - b->last_pos;
-	auto end = a->pos - b->pos;
-	if (a->type == OBJ_SHIP && b->type == OBJ_SHIP) {
-		const float first = shipfx_alcubierre_collision_prefix(a);
-		const float second = shipfx_alcubierre_collision_prefix(b);
-		const float prefix = std::min(first, second);
-		const auto a_end = prefix < first
-			? a->last_pos + (a->pos - a->last_pos) * alcubierre::sweep_sample_portion(prefix, first) : a->pos;
-		const auto b_end = prefix < second
-			? b->last_pos + (b->pos - b->last_pos) * alcubierre::sweep_sample_portion(prefix, second) : b->pos;
-		end = a_end - b_end;
-	}
+	const auto end = solid_position_at(a, prefix, first) - solid_position_at(b, prefix, second);
 	return alcubierre::swept_hulls_may_touch({start.xyz.x, start.xyz.y, start.xyz.z},
 		{end.xyz.x, end.xyz.y, end.xyz.z}, static_cast<double>(a->radius) + b->radius);
 }
@@ -1258,8 +1286,8 @@ bool obj_should_apply_solid_hit(const obj_pair& pair, float hit_time, float fram
         return true;
     }
     const bool frame_time = frame_prefix >= 0.0f;
-    // Ship/ship pairs report a common prefix. Other solid types still use
-    // the original chord; scale their queue time without changing their geometry.
+    // Native solid pairs report a common prefix. Keep a fallback for legacy
+    // call sites that still report the local fraction of a single chord.
     const float queue_prefix = frame_time ? frame_prefix : std::min(
         shipfx_alcubierre_collision_prefix(pair.a), shipfx_alcubierre_collision_prefix(pair.b));
     const float queue_time = hit_time * queue_prefix;

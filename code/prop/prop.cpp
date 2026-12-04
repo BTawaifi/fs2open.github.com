@@ -874,10 +874,13 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 	object* heavy_obj = prop_hit_info->heavy;
 	object* light_obj = prop_hit_info->light;
 
+	const auto sweep = obj_sample_solid_collision_sweep(heavy_obj, light_obj);
+	prop_hit_info->warp_frame_prefix = sweep.frame_prefix;
+
 	vec3d zero;
 	vm_vec_zero(&zero);
 	vec3d p0 = light_obj->last_pos - heavy_obj->last_pos;
-	vec3d p1 = light_obj->pos - heavy_obj->pos;
+	vec3d p1 = sweep.light_end - sweep.heavy_end;
 
 	mc.pos = &zero;								// The object's position
 	mc.p0 = &p0;									// Point 1 of ray to check
@@ -892,7 +895,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 		// collide_rotate calculate (1) start position and (2) relative velocity
 		prop_hit_info->collide_rotate = true;
 		vm_vec_rotate(&p0_temp, &p0, &heavy_obj->last_orient);
-		vm_vec_unrotate(&p0_rotated, &p0_temp, &heavy_obj->orient);
+		vm_vec_unrotate(&p0_rotated, &p0_temp, &sweep.heavy_end_orient);
 		mc.p0 = &p0_rotated;				// Point 1 of ray to check
 		vm_vec_sub(&prop_hit_info->light_rel_vel, &p1, &p0_rotated);
 		vm_vec_scale(&prop_hit_info->light_rel_vel, 1 / flFrametime);
@@ -907,7 +910,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 	if (prop_hit_info->heavy == other_obj && other_obj->type == OBJ_SHIP) {	// ship is heavier, so prop is sphere. Check sphere collision against ship poly model
 		mc.model_instance_num = Ships[other_obj->instance].model_instance_num;
 		mc.model_num = Ship_info[Ships[other_obj->instance].ship_info_index].model_num;	// Fill in the model to check
-		mc.orient = &other_obj->orient;								// The object's orient
+		mc.orient = &sweep.heavy_end_orient;								// The object's orient
 		mc.radius = model_get_core_radius(prinfo->model_num);
 		mc.flags = (MC_CHECK_MODEL | MC_CHECK_SPHERELINE);
 
@@ -953,7 +956,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 
 					// find the start and end positions of the sphere in submodel RF
 					model_instance_global_to_local_point(&p0, &light_obj->last_pos, pm, pmi, submodel, &heavy_obj->last_orient, &heavy_obj->last_pos, true);
-					model_instance_global_to_local_point(&p1, &light_obj->pos, pm, pmi, submodel, &heavy_obj->orient, &heavy_obj->pos);
+					model_instance_global_to_local_point(&p1, &sweep.light_end, pm, pmi, submodel, &sweep.heavy_end_orient, &sweep.heavy_end);
 
 					mc.p0 = &p0;
 					mc.p1 = &p1;
@@ -967,17 +970,17 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 
 							// set up debris_hit_info common
 							set_hit_struct_info(prop_hit_info, &mc, true);
-							model_instance_local_to_global_point(&prop_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
+							model_instance_local_to_global_point(&prop_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &sweep.heavy_end_orient, &zero);
 
 							// set up debris_hit_info for rotating submodel
 							if (!prop_hit_info->edge_hit) {
-								model_instance_local_to_global_dir(&prop_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_obj->orient);
+								model_instance_local_to_global_dir(&prop_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &sweep.heavy_end_orient);
 							}
 
 							// find position in submodel RF of light object at collison
 							vec3d diff = *mc.p1 - *mc.p0;
 							vec3d int_light_pos = *mc.p0 + diff * mc.hit_dist;
-							model_instance_local_to_global_point(&prop_hit_info->light_collision_cm_pos, &int_light_pos, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
+							model_instance_local_to_global_point(&prop_hit_info->light_collision_cm_pos, &int_light_pos, pm, pmi, mc.hit_submodel, &sweep.heavy_end_orient, &zero);
 						}
 					}
 
@@ -993,7 +996,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 			mc.flags = orig_flags;
 			mc.p0 = &orig_p0;
 			mc.p1 = &orig_p1;
-			mc.orient = &heavy_obj->orient;
+			mc.orient = &sweep.heavy_end_orient;
 
 			// usual ship_ship collision test
 			if (model_collide(&mc)) {
@@ -1005,7 +1008,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 
 					// get collision normal if not edge hit
 					if (!prop_hit_info->edge_hit) {
-						model_instance_local_to_global_dir(&prop_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_obj->orient);
+						model_instance_local_to_global_dir(&prop_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &sweep.heavy_end_orient);
 					}
 
 					// find position in submodel RF of light object at collison
@@ -1033,7 +1036,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 				mc.submodel_num = -1;
 			}
 
-			mc.orient = &heavy_obj->orient;				// The object's orient
+			mc.orient = &sweep.heavy_end_orient;				// The object's orient
 			mc.radius = model_get_core_radius(prinfo->model_num);
 
 			mc_ret_val = model_collide(&mc);
@@ -1043,7 +1046,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 
 				// set normal if not edge hit
 				if (!prop_hit_info->edge_hit) {
-					vm_vec_unrotate(&prop_hit_info->collision_normal, &mc.hit_normal, &heavy_obj->orient);
+					vm_vec_unrotate(&prop_hit_info->collision_normal, &mc.hit_normal, &sweep.heavy_end_orient);
 				}
 
 				// find position in submodel RF of light object at collison
@@ -1059,7 +1062,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 			mc.model_instance_num = propp->model_instance_num;
 			mc.model_num = prinfo->model_num;
 
-			mc.orient = &heavy_obj->orient;
+			mc.orient = &sweep.heavy_end_orient;
 
 			switch (light_obj->type) {
 			case OBJ_SHIP:
@@ -1080,7 +1083,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 
 				// set normal if not edge hit
 				if (!prop_hit_info->edge_hit) {
-					vm_vec_unrotate(&prop_hit_info->collision_normal, &mc.hit_normal, &heavy_obj->orient);
+					vm_vec_unrotate(&prop_hit_info->collision_normal, &mc.hit_normal, &sweep.heavy_end_orient);
 				}
 
 				// find position in submodel RF of light object at collison
@@ -1096,7 +1099,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 
 		// this is extremely confusing but mc.hit_point_world isn't actually in world coords
 		// everything above was calculated relative to the heavy's position
-		vec3d actual_world_hit_pos = mc.hit_point_world + heavy_obj->pos;
+		vec3d actual_world_hit_pos = mc.hit_point_world + sweep.heavy_contact_position(heavy_obj, prop_hit_info->hit_time);
 		if ((shipp->is_arriving()) && (shipp->warpin_effect != nullptr))
 			warp_effect = shipp->warpin_effect.get();
 		else if ((shipp->flags[Ship::Ship_Flags::Depart_warp]) && (shipp->warpout_effect != nullptr))
@@ -1122,7 +1125,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 		}
 
 		// get world hitpos
-		vm_vec_add(hitpos, &prop_hit_info->heavy->pos, &prop_hit_info->r_heavy);
+		*hitpos = sweep.heavy_contact_position(heavy_obj, prop_hit_info->hit_time) + prop_hit_info->r_heavy;
 
 		return 1;
 	}

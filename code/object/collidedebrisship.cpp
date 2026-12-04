@@ -74,7 +74,7 @@ int collide_debris_ship( obj_pair * pair )
 		hit = debris_check_collision(debris_objp, ship_objp, &hitpos, &debris_hit_info );
 		if ( hit )
 		{
-			if (!obj_should_apply_solid_hit(*pair, debris_hit_info.hit_time)) {
+			if (!obj_should_apply_solid_hit(*pair, debris_hit_info.hit_time, debris_hit_info.warp_frame_prefix)) {
 				return 0;
 			}
 			bool ship_override = false, debris_override = false;
@@ -273,7 +273,7 @@ int collide_asteroid_ship( obj_pair * pair )
 		hit = asteroid_check_collision(asteroid_objp, ship_objp, &hitpos, &asteroid_hit_info );
 		if ( hit )
 		{
-			if (!obj_should_apply_solid_hit(*pair, asteroid_hit_info.hit_time)) {
+			if (!obj_should_apply_solid_hit(*pair, asteroid_hit_info.hit_time, asteroid_hit_info.warp_frame_prefix)) {
 				return 0;
 			}
 			bool ship_override = false, asteroid_override = false;
