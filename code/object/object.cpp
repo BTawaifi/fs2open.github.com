@@ -1822,9 +1822,12 @@ void obj_move_all(float frametime)
 	beam_move_all_pre();
 
 	if ( Collisions_enabled ) {
+		shipfx_alcubierre_prepare_collisions();
 		TRACE_SCOPE(tracing::CollisionDetection);
 		obj_sort_and_collide();
 	}
+
+	shipfx_alcubierre_finish_collisions();
 
 	turret_swarm_check_validity();
 

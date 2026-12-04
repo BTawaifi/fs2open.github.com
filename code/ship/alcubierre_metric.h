@@ -146,6 +146,23 @@ inline double speed_fraction_rate(double u)
 	return 30.0 * u * u * om * om;
 }
 
+// Relative swept-sphere broad phase; the ordinary engine still decides if
+// there is an actual model surface hit.
+inline bool swept_hulls_may_touch(Vec3 start, Vec3 end, double radius)
+{
+	const Vec3 delta = end - start;
+	const double n = dot(delta, delta);
+	const double at = n > 0.0 ? std::clamp(-dot(start, delta) / n, 0.0, 1.0) : 0.0;
+	const Vec3 closest = start + delta * at;
+	return dot(closest, closest) <= radius * radius;
+}
+
+// Keep the existing manual-player corridor; hull contact is handled by the engine.
+inline double manual_departure_seconds(double authored_seconds)
+{
+	return std::max(authored_seconds, 2.0 * 12000.0 / (kDefaultBetaPeak * kGameLightSpeed));
+}
+
 enum class Leg { Departure, Arrival, Steady };
 
 struct Trajectory {

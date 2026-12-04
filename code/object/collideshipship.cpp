@@ -134,8 +134,10 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 	}
 
 	// Make ships that are warping in not get collision detection done
-	if ( heavy_shipp->is_arriving(ship::warpstage::STAGE1, false) ||
-		 light_shipp->is_arriving(ship::warpstage::STAGE1, false)) {
+	if ((heavy_shipp->is_arriving(ship::warpstage::STAGE1, false) &&
+		 !heavy_obj->flags[Object::Object_Flags::Alcubierre_transit]) ||
+		(light_shipp->is_arriving(ship::warpstage::STAGE1, false) &&
+		 !light_obj->flags[Object::Object_Flags::Alcubierre_transit])) {
 		return 0;
 	}
 
@@ -800,6 +802,14 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 		vm_vec_add2( &lighter->phys_info.rotvel, &landing_delta_rotvel );
 	}
 
+	// The stock response rewinds the lighter object relative to the heavy
+	// object's pose. A heavy warping ship also needs its swept contact pose.
+	if (should_collide && heavy->flags[Object::Object_Flags::Alcubierre_transit] &&
+		heavy->flags.none_of(Object::Object_Flags::Dont_change_position, Object::Object_Flags::Immobile) &&
+		ship_ship_hit_info->hit_time >= 0.0f && ship_ship_hit_info->hit_time <= 1.0f) {
+		heavy->pos = heavy->last_pos + (heavy->pos - heavy->last_pos) * ship_ship_hit_info->hit_time;
+	}
+
 	// Find final positions
 	// We will try not to worry about the left over time in the frame
 	// heavy's position unchanged by collision
@@ -844,6 +854,11 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 	} else if (lighter->flags.none_of(Object::Object_Flags::Dont_change_position, Object::Object_Flags::Immobile)) {
 		vm_vec_scale_add2(&lighter->pos, &direction_light, -0.2f * heavy_light_mass_ratio);
 		vm_vec_scale_add2(&lighter->pos, &ship_ship_hit_info->collision_normal,  0.1f * heavy_light_mass_ratio);
+	}
+
+	if (should_collide) {
+		shipfx_alcubierre_record_solid_collision(heavy);
+		shipfx_alcubierre_record_solid_collision(lighter);
 	}
 
 	// restore mass in case of special cruiser / asteroid collision
@@ -1204,6 +1219,9 @@ void collide_ship_ship_process(obj_pair * pair, const std::any& collision_data) 
 
 		// do physics
 		calculate_ship_ship_collision_physics(&ship_ship_hit_info);
+		if (heavy_obj->flags[Object::Object_Flags::Alcubierre_transit]) {
+			world_hit_pos = heavy_obj->pos + ship_ship_hit_info.hit_pos;
+		}
 
 		// Provide some separation for the case of same team
 		if (heavy_shipp->team == light_shipp->team) {
@@ -1256,7 +1274,7 @@ void collide_ship_ship_process(obj_pair * pair, const std::any& collision_data) 
 
 		float		damage;
 
-		if ( ship_ship_hit_info.player_involved && (Player->control_mode == PCM_WARPOUT_STAGE1 || shipfx_alcubierre_charging(Player_obj)) )	{
+		if ( ship_ship_hit_info.player_involved && (Player->control_mode == PCM_WARPOUT_STAGE1) )	{
 			gameseq_post_event( GS_EVENT_PLAYER_WARPOUT_STOP );
 			HUD_printf("%s", XSTR( "Warpout sequence aborted.", 466));
 		}
@@ -1479,7 +1497,8 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 	}
 
 	// Don't check collisions for warping out player if past stage 1.
-	if ( player_involved && (Player->control_mode > PCM_WARPOUT_STAGE1) )	{
+	if ( player_involved && (Player->control_mode > PCM_WARPOUT_STAGE1) &&
+		 !Player_obj->flags[Object::Object_Flags::Alcubierre_transit] )	{
 		return { false, std::any(), &collide_ship_ship_process };
 	}
 
@@ -1490,7 +1509,7 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 	if (planet_collision)
 		return { false, planet_collision_data, &mcp_1 };
 
-	if ( dist < A->radius + B->radius )	{
+	if ( dist < A->radius + B->radius || obj_alcubierre_swept_pair(A, B) )	{
 		int		hit;
 
 		object	*HeavyOne, *LightOne;
@@ -1619,14 +1638,15 @@ int collide_prop_ship(obj_pair* pair)
 	}
 
 	// Don't check collisions for warping out player if past stage 1.
-	if (ship_objp == Player_obj && (Player->control_mode > PCM_WARPOUT_STAGE1)) {
+	if (ship_objp == Player_obj && (Player->control_mode > PCM_WARPOUT_STAGE1) &&
+		!ship_objp->flags[Object::Object_Flags::Alcubierre_transit]) {
 		return 0;
 	}
 
 	ship* shipp = &Ships[ship_objp->instance];
 	dist = vm_vec_dist(&prop_objp->pos, &ship_objp->pos);
 
-	if (dist < prop_objp->radius + ship_objp->radius) {
+	if (dist < prop_objp->radius + ship_objp->radius || obj_alcubierre_swept_pair(prop_objp, ship_objp)) {
 		int		hit;
 
 		object* heavy_obj, * light_obj;
@@ -1738,7 +1758,7 @@ int collide_prop_ship(obj_pair* pair)
 
 				float		damage;
 
-				if (ship_objp == Player_obj && (Player->control_mode == PCM_WARPOUT_STAGE1 || shipfx_alcubierre_charging(Player_obj))) {
+				if (ship_objp == Player_obj && (Player->control_mode == PCM_WARPOUT_STAGE1)) {
 					gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_STOP);
 					HUD_printf("%s", XSTR("Warpout sequence aborted.", 466));
 				}

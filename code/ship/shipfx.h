@@ -92,6 +92,9 @@ bool shipfx_alcubierre_warpout_active(const object* objp);
 bool shipfx_alcubierre_charging(const object* objp);
 void shipfx_alcubierre_reset();
 void shipfx_alcubierre_process(float frametime);
+void shipfx_alcubierre_prepare_collisions();
+void shipfx_alcubierre_record_solid_collision(const object* member);
+void shipfx_alcubierre_finish_collisions();
 
 // Static metric buffer (tools/alcubierre/MODEL.md section 13). All of these do nothing in multiplayer.
 // True while the ship is braced or locked out after an overload: it must not warp.

@@ -34,6 +34,8 @@ namespace Object {
 		Attackable_if_no_collide,	// Cyborg - Allows the AI to attack this object, even if no-collide is set (Cue Admiral Ackbar)
 		Collision_cache_stale,	// This object has a stale collision cache, and will be recalculated this frame
 
+		Alcubierre_transit,	// Field-driven movement; normal collision remains enabled.
+
 		NUM_VALUES
 	};
 
