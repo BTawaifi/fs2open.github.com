@@ -1,0 +1,32 @@
+name: Direct3D 12 native smoke
+on:
+  push:
+    branches: [feat/directx12-alcubierre]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d3d12-native-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warp:
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build native D3D12 smoke executable
+        shell: pwsh
+        run: |
+          cmake -S tools/directx12 -B build-dx12-smoke -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-dx12-smoke --config Release --parallel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run native Windows D3D12 on WARP
+        shell: pwsh
+        run: |
+          & .\build-dx12-smoke\Release\fso_dx12_probe.exe --warp
+          exit $LASTEXITCODE
