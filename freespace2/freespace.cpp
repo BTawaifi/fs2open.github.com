@@ -5403,11 +5403,11 @@ void game_process_event( int current_state, int event )
 				const object_h departure(Player_obj);
 				const bool alcubierre = (Player_ship->warpout_effect && Player_ship->warpout_effect->isAlcubierre()) ||
 				    shipfx_alcubierre_owns_dock_member(Player_obj);
-				shipfx_warpout_start(Player_obj);
-				// The hook can change the class before starting the real effect. Check the live
-				// state, not the original effect type, to recognize a valid replacement.
+				const auto result = shipfx_warpout_start(Player_obj);
+				// Respect a script that owns departure even if it has not created an
+				// engine transit. For normal starts, check the live replacement effect.
 				if (!Player_obj || !Player_ship || departure.objp_or_null() != Player_obj ||
-				    (alcubierre && !game_has_live_player_warpout() &&
+				    (result != WarpoutStartResult::ScriptHandled && alcubierre && !game_has_live_player_warpout() &&
 				     !Player_obj->flags[Object::Object_Flags::Should_be_dead])) {
 					gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
 					break;

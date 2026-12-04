@@ -2940,7 +2940,16 @@ ADE_FUNC(setDocked, l_Ship, "ship dockee_ship, [string | number docker_point, st
 		return ADE_RETURN_FALSE;
 	}
 
-	if (!ai_do_objects_docked_stuff(docker_objh->objp(), docker_point, dockee_objh->objp(), dockee_point, true, true)) {
+	auto* docker = docker_objh->objp();
+	auto* dockee = dockee_objh->objp();
+	if (!shipfx_alcubierre_owns_dock_member(docker) && !shipfx_alcubierre_owns_dock_member(dockee) &&
+		dock_check_find_direct_docked_object(docker, dockee)) {
+		// A legacy repeat request at two free points realigns the already
+		// connected ships without adding a second link.
+		dock_orient_and_approach(docker, docker_point, dockee, dockee_point, DOA_DOCK_STAY);
+		return ADE_RETURN_TRUE;
+	}
+	if (!ai_do_objects_docked_stuff(docker, docker_point, dockee, dockee_point, true, true)) {
 		return ADE_RETURN_FALSE;
 	}
 	return ADE_RETURN_TRUE;

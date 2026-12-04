@@ -12057,19 +12057,20 @@ void ai_dock()
 			{
 				const bool already_attached = dock_find_object_at_dockpoint(Pl_objp, docker_index) == goal_objp &&
 					dock_find_object_at_dockpoint(goal_objp, dockee_index) == Pl_objp;
-				if (!already_attached) {
-					if (!ai_can_attach_to_dockpoint(Pl_objp, docker_index, goal_objp, dockee_index)) {
-						break;
-					}
-					// Align and reset motion before linking and broadcasting the attach, as in stock.
-					dist = dock_orient_and_approach(Pl_objp, docker_index, goal_objp, dockee_index, DOA_DOCK);
-					Assert(dist != UNINITIALIZED_VALUE);
+				if (!already_attached &&
+					!ai_can_attach_to_dockpoint(Pl_objp, docker_index, goal_objp, dockee_index)) {
+					break;
+				}
 
-					physics_ship_init(Pl_objp);
+				// Retain the conventional align/reset even if a script already linked
+				// the pair. The transit pause above still blocks an unsafe approach.
+				dist = dock_orient_and_approach(Pl_objp, docker_index, goal_objp, dockee_index, DOA_DOCK);
+				Assert(dist != UNINITIALIZED_VALUE);
+				physics_ship_init(Pl_objp);
 
-					if (!ai_do_objects_docked_stuff(Pl_objp, docker_index, goal_objp, dockee_index)) {
-						break;
-					}
+				if (!already_attached &&
+					!ai_do_objects_docked_stuff(Pl_objp, docker_index, goal_objp, dockee_index)) {
+					break;
 				}
 
 				if (aip->submode == AIS_DOCK_3) {
