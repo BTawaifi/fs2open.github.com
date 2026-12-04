@@ -92,7 +92,9 @@ class ConverterCliTest(unittest.TestCase):
             command = [sys.executable, generator.__file__, "--out", str(output), str(archive)]
             truncated = struct.pack("<4siii", b"VPVP", 2, 16, 1)
             for data, message in (
+                (b"VPVP", b"truncated header"),
                 (truncated, b"truncated directory"),
+                (truncated + struct.pack("<ii32si", -1, 0, b"empty-shp.tbm", 1), b"invalid data range"),
                 (truncated + struct.pack("<ii32si", 16, 1, b"ships.tbl", 1), b"invalid data range"),
             ):
                 with self.subTest(message=message):

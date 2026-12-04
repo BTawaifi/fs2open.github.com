@@ -76,9 +76,11 @@ def read_vp_tables(path):
     """Yields (name, text) for every ship table under data/tables in a VP file."""
     with open(path, "rb") as f:
         header = f.read(16)
-        if len(header) < 16 or header[:4] != b"VPVP":
+        if header[:4] != b"VPVP":
             print(f"warning: {path} is not a VP file, skipped", file=sys.stderr)
             return
+        if len(header) < 16:
+            sys.exit(f"error: malformed VP {path}: truncated header")
         _, dir_offset, count = struct.unpack("<iii", header[4:16])
         archive_size = os.fstat(f.fileno()).st_size
         entry = struct.Struct("<ii32si")
@@ -99,9 +101,12 @@ def read_vp_tables(path):
             if size == 0 and timestamp == 0:
                 folders.append(name.lower())
                 continue
-            if size < 0 or (size > 0 and not 16 <= offset <= dir_offset - size):
+            if size < 0 or offset < 0 or (size > 0 and not 16 <= offset <= dir_offset - size):
                 sys.exit(f"error: malformed VP {path}: invalid data range for {name!r}")
             if folders == ["data", "tables"] and is_ship_table(name):
+                if size == 0:
+                    yield name, ""
+                    continue
                 f.seek(offset)
                 data = f.read(size)
                 if len(data) != size:
