@@ -5200,53 +5200,83 @@ static bool alcubierre_field_in_view(const AlcubierreTransit& transit, int own_t
 	return transit.id != own_transit && !transit.culled && (transit.arriving || transit.clock > transit.field.trajectory.lead_time);
 }
 
-// Distance from the camera ray through world to the swept volume of the bubble, beyond which the ray cannot meet the field.
-static bool alcubierre_ray_may_meet_field(const AlcubierreTransit& transit, const vec3d& world, double margin)
+// Reuse the point-dependent ray and the field-dependent swept volume during classification.
+struct AlcubierreEmitterRay {
+	alc::Vec3 direction;
+	double distance;
+};
+
+struct AlcubierreEmitterSweep {
+	alc::Vec3 eye;
+	alc::Vec3 segment_start;
+	alc::Vec3 segment;
+	alc::Vec3 offset;
+	double segment_length2;
+	double segment_dot_offset;
+	double outer_radius;
+};
+
+static AlcubierreEmitterRay alcubierre_emitter_ray(const vec3d& world, const alc::Vec3& camera)
 {
-	const auto& trajectory = transit.field.trajectory;
 	const double distance = vm_vec_dist(&world, &Eye_position);
 	if (distance < 1.0e-3) {
-		return false;
+		return {{}, distance};
 	}
-	const alc::Vec3 drift_shift = alcubierre_drift_shift(transit);
-	const alc::Vec3 eye = alcubierre_to_vec(Eye_position) - drift_shift;
-	const alc::Vec3 direction = (alcubierre_to_vec(world) - alcubierre_to_vec(Eye_position)) / distance;
-	const alc::Vec3 segment_a = alc::center(trajectory, transit.clock);
-	const alc::Vec3 segment_b = alc::center(trajectory, transit.clock - alc::kHistoryWindow);
-	const alc::Vec3 segment = segment_b - segment_a;
-	const double segment_length2 = alc::dot(segment, segment);
-	const alc::Vec3 offset = eye - segment_a;
-	const double b = alc::dot(direction, segment);
-	const double denominator = segment_length2 - b * b;
-	double s = denominator > 1.0e-6 ? std::clamp((b * alc::dot(segment, offset) - alc::dot(direction, offset) * segment_length2) / denominator, 0.0, distance) : 0.0;
-	const double u = segment_length2 > 1.0e-6 ? std::clamp((b * s + alc::dot(segment, offset)) / segment_length2, 0.0, 1.0) : 0.0;
-	s = std::clamp(b * u - alc::dot(direction, offset), 0.0, distance);
-	return alc::length((eye + direction * s) - (segment_a + segment * u)) <= transit.field.shape.outer() + margin;
+	return {(alcubierre_to_vec(world) - camera) / distance, distance};
 }
 
-// True when the camera ray to the point reaches the outer sphere of the field before it reaches the point, within the
-// history window: the light from the point is bent by the field.
-static bool alcubierre_point_behind_field(const AlcubierreTransit& transit, const vec3d& world)
+static AlcubierreEmitterSweep alcubierre_emitter_sweep(const AlcubierreTransit& transit, const alc::Vec3& camera)
 {
-	if (!alcubierre_ray_may_meet_field(transit, world, 0.0)) {
+	const auto& trajectory = transit.field.trajectory;
+	const auto eye = camera - alcubierre_drift_shift(transit);
+	const auto segment_start = alc::center(trajectory, transit.clock);
+	const auto segment_end = alc::center(trajectory, transit.clock - alc::kHistoryWindow);
+	const auto segment = segment_end - segment_start;
+	const auto offset = eye - segment_start;
+	return {eye, segment_start, segment, offset, alc::dot(segment, segment), alc::dot(segment, offset), transit.field.shape.outer()};
+}
+
+// Distance from the camera ray through world to the swept volume of the bubble, beyond which the ray cannot meet the field.
+static bool alcubierre_ray_may_meet_field(const AlcubierreEmitterRay& ray, const AlcubierreEmitterSweep& sweep, double margin)
+{
+	if (ray.distance < 1.0e-3) {
 		return false;
 	}
-	const double distance = vm_vec_dist(&world, &Eye_position);
-	const alc::Vec3 eye = alcubierre_to_vec(Eye_position) - alcubierre_drift_shift(transit);
-	const alc::Vec3 direction = (alcubierre_to_vec(world) - alcubierre_to_vec(Eye_position)) / distance;
+	const double b = alc::dot(ray.direction, sweep.segment);
+	const double direction_dot_offset = alc::dot(ray.direction, sweep.offset);
+	const double denominator = sweep.segment_length2 - b * b;
+	double s = denominator > 1.0e-6
+		? std::clamp((b * sweep.segment_dot_offset - direction_dot_offset * sweep.segment_length2) / denominator, 0.0, ray.distance)
+		: 0.0;
+	const double u = sweep.segment_length2 > 1.0e-6
+		? std::clamp((b * s + sweep.segment_dot_offset) / sweep.segment_length2, 0.0, 1.0)
+		: 0.0;
+	s = std::clamp(b * u - direction_dot_offset, 0.0, ray.distance);
+	return alc::length((sweep.eye + ray.direction * s) - (sweep.segment_start + sweep.segment * u)) <= sweep.outer_radius + margin;
+}
+
+// True when the camera ray reaches the outer sphere of the field before it reaches the point, within the history window.
+static bool alcubierre_point_behind_field(const AlcubierreTransit& transit, const AlcubierreEmitterRay& emitter,
+	const AlcubierreEmitterSweep& sweep)
+{
+	if (!alcubierre_ray_may_meet_field(emitter, sweep, 0.0)) {
+		return false;
+	}
 	alc::detail::Ray ray;
 	ray.t = transit.clock;
-	ray.x = eye;
-	ray.p = -direction;
+	ray.x = sweep.eye;
+	ray.p = -emitter.direction;
 	double t_enter = 0.0;
-	const double t_min = std::max(transit.clock - alc::kHistoryWindow, transit.clock - distance / transit.field.c);
+	const double t_min = std::max(transit.clock - alc::kHistoryWindow, transit.clock - emitter.distance / transit.field.c);
 	return alc::detail::find_exterior_entry(transit.field, ray, t_min, t_enter);
 }
 
 bool shipfx_alcubierre_light_crosses_field(const vec3d& world, int own_transit)
 {
+	const auto camera = alcubierre_to_vec(Eye_position);
 	for (const auto& transit : Alcubierre_transits) {
-		if (alcubierre_field_in_view(*transit, own_transit) && alcubierre_point_behind_field(*transit, world)) {
+		if (alcubierre_field_in_view(*transit, own_transit) &&
+		    alcubierre_point_behind_field(*transit, alcubierre_emitter_ray(world, camera), alcubierre_emitter_sweep(*transit, camera))) {
 			return true;
 		}
 	}
@@ -5256,21 +5286,43 @@ bool shipfx_alcubierre_light_crosses_field(const vec3d& world, int own_transit)
 int shipfx_alcubierre_classify_points(const vec3d* points, int count, float radius, int own_transit, int* straddle_transit)
 {
 	*straddle_transit = -1;
+	if (count <= 0 || Alcubierre_transits.empty()) {
+		return 1;
+	}
+	const auto first = std::find_if(Alcubierre_transits.begin(), Alcubierre_transits.end(),
+		[own_transit](const auto& transit) { return alcubierre_field_in_view(*transit, own_transit); });
+	if (first == Alcubierre_transits.end()) {
+		return 1;
+	}
 	bool any_behind = false;
-	for (const auto& transit : Alcubierre_transits) {
+	const auto camera = alcubierre_to_vec(Eye_position);
+	// Sprites sample at most nine points; leave room for other callers without allocating for the batcher's usual cases.
+	std::array<AlcubierreEmitterRay, 9> local_rays;
+	SCP_vector<AlcubierreEmitterRay> extra_rays;
+	AlcubierreEmitterRay* rays = local_rays.data();
+	if (count > static_cast<int>(local_rays.size())) {
+		extra_rays.resize(count);
+		rays = extra_rays.data();
+	}
+	for (int i = 0; i < count; ++i) {
+		rays[i] = alcubierre_emitter_ray(points[i], camera);
+	}
+	for (auto it = first; it != Alcubierre_transits.end(); ++it) {
+		const auto& transit = *it;
 		if (!alcubierre_field_in_view(*transit, own_transit)) {
 			continue;
 		}
+		const auto sweep = alcubierre_emitter_sweep(*transit, camera);
 		bool near_field = false;
 		for (int i = 0; i < count && !near_field; ++i) {
-			near_field = alcubierre_ray_may_meet_field(*transit, points[i], radius);
+			near_field = alcubierre_ray_may_meet_field(rays[i], sweep, radius);
 		}
 		if (!near_field) {
 			continue;
 		}
 		int behind = 0;
 		for (int i = 0; i < count; ++i) {
-			behind += alcubierre_point_behind_field(*transit, points[i]) ? 1 : 0;
+			behind += alcubierre_point_behind_field(*transit, rays[i], sweep) ? 1 : 0;
 		}
 		if (behind == count) {
 			any_behind = true;

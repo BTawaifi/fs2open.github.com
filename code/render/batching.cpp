@@ -1871,7 +1871,9 @@ static void batching_render_bubble_items(primitive_batch_buffer* buffer)
 	std::sort(bubbles.begin(), bubbles.end(), batching_bubble_farther);
 	for (size_t i = 0; i < bubbles.size(); ++i) {
 		if (i > 0) {
+			const int copy_query = alcubierre_perf::gpu_begin();
 			gr_copy_effect_texture();
+			alcubierre_perf::gpu_end(alcubierre_perf::GPU_COPY, copy_query);
 		}
 		batching_render_batch_item(bubbles[i], &buffer->layout, buffer->prim_type, buffer->buffer_num);
 	}

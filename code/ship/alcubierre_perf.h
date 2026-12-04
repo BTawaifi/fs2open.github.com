@@ -42,7 +42,8 @@ enum CpuSection {
 	CPU_COUNT
 };
 
-// GPU_COPY is the copy of the scene for the effects, GPU_POST the post-processing at the end of the 3D scene and GPU_FRAME
+// GPU_COPY sums the initial scene copy for effects and all subsequent copies between lenses (including mip generation).
+// GPU_POST is the post-processing at the end of the 3D scene and GPU_FRAME is
 // everything from the start of the scene queue to the page flip, so that GPU_FRAME less the other sections is the rest.
 // GPU_PARTICLES covers trails, particles and beams, GPU_POOFS the nebula poofs and GPU_BATCH the batched effects drawn before
 // the scene copy. GPU_MID is the whole distortion phase of the batcher (batching_render_all(true): the bubble lenses and what is
