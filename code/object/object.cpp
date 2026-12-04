@@ -1827,7 +1827,9 @@ void obj_move_all(float frametime)
 		obj_sort_and_collide(nullptr, sweep_warp);
 	}
 
-	shipfx_alcubierre_process_tide();
+	if (frametime > 0.0f) {
+		shipfx_alcubierre_process_tide();
+	}
 	shipfx_alcubierre_finish_collisions();
 
 	turret_swarm_check_validity();
