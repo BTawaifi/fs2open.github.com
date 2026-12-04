@@ -1028,6 +1028,7 @@ enum : int {
 	OP_QUERY_ORDERS, // Karajorma
 	OP_NODE_TARGETED, // FUBAR
 	OP_IGNORE_KEY, // Karajorma
+	OP_ALCUBIERRE_BRACE,	// Alcubierre static metric buffer
 	
 	// this should come after every operator
 	First_available_operator_id

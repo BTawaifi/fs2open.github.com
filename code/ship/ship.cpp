@@ -8,6 +8,9 @@
  *
 */
 
+#include <cmath>
+#include <limits>
+
 #include <csetjmp>
 #include <algorithm>
 
@@ -1172,6 +1175,13 @@ ship_info::ship_info()
 	warpin_params_index = -1;
 	warpout_params_index = -1;
 
+	alcubierre_buffer = false;
+	alcubierre_buffer_capacity = 0.0f;
+	alcubierre_buffer_duration = 4.0f;
+	alcubierre_buffer_energy_drain = 0.0f;
+	alcubierre_buffer_lockout = 25.0f;
+	alcubierre_buffer_cooldown = 2.0f;
+
 	flags.reset();
 	ai_class = 0;
 	max_speed = 0.0f;
@@ -2242,6 +2252,23 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		params = *inherit_from;
 	params.direction = direction;
 
+	// Leave headroom for animation offsets and the engine's signed timestamp clock.
+	// Keep the legacy float multiply/truncation for ordinary, in-range table values.
+	constexpr int max_warp_time_ms = std::numeric_limits<int>::max() / 4;
+	const auto parse_time_ms = [&](int& value) {
+		float seconds = 0.0f;
+		stuff_float(&seconds);
+		if (std::isfinite(seconds) && seconds > 0.0f) {
+			const float millis = seconds * 1000.0f;
+			if (static_cast<double>(millis) <= max_warp_time_ms) {
+				value = static_cast<int>(millis);
+				return;
+			}
+		}
+		error_display(0, "%s is not a positive duration within the supported range on %s '%s'; value ignored",
+			str, info_type_name, info_name);
+	};
+
 	sprintf(str, "%s type:", prefix);
 	if (optional_string(str))
 	{
@@ -2265,6 +2292,17 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		}
 	}
 
+	sprintf(str, "%s native type:", prefix);
+	if (optional_string(str)) {
+		char buf[NAME_LENGTH];
+		stuff_string(buf, F_NAME, NAME_LENGTH);
+		if (!stricmp(buf, "Alcubierre")) {
+			params.warp_type = WT_ALCUBIERRE;
+		} else {
+			error_display(0, "Invalid %s '%s' specified for %s '%s'; value ignored", str, buf, info_type_name, info_name);
+		}
+	}
+
 	sprintf(str, "%s Start Sound:", prefix);
 	parse_game_sound(str, &params.snd_start);
 
@@ -2276,57 +2314,50 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		sprintf(str, "%s engage time:", prefix);
 		if (optional_string(str))
 		{
-			float t_time;
-			stuff_float(&t_time);
-			if (t_time > 0.0f)
-				params.warpout_engage_time = fl2i(t_time*1000.0f);
-			else
-				error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+			parse_time_ms(params.warpout_engage_time);
 		}
 	}
 
 	sprintf(str, "%s speed:", prefix);
 	if (optional_string(str))
 	{
-		float speed;
+		float speed = 0.0f;
 		stuff_float(&speed);
-		if (speed > 0.0f)
+		if (std::isfinite(speed) && speed > 0.0f)
 			params.speed = speed;
 		else
-			error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+			error_display(0, "%s is not finite and positive on %s '%s'; value ignored", str, info_type_name, info_name);
 	}
 
 	sprintf(str, "%s time:", prefix);
 	if (optional_string(str))
 	{
-		float t_time;
-		stuff_float(&t_time);
-		if (t_time > 0.0f)
-			params.time = fl2i(t_time*1000.0f);
-		else
-			error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+		parse_time_ms(params.time);
 	}
 
 	sprintf(str, "%s %s exp:", prefix, direction == WarpDirection::WARP_IN ? "decel" : "accel");
 	if (optional_string(str))
 	{
-		float accel_exp;
+		float accel_exp = 0.0f;
 		stuff_float(&accel_exp);
-		if (accel_exp >= 0.0f)
+		if (std::isfinite(accel_exp) && accel_exp >= 0.0f)
 			params.accel_exp = accel_exp;
 		else
-			error_display(0, "%s specified as less than 0 on %s '%s'; value ignored", str, info_type_name, info_name);
+			error_display(0, "%s is not finite and non-negative on %s '%s'; value ignored", str, info_type_name, info_name);
 	}
 
 	sprintf(str, "%s radius:", prefix);
 	if (optional_string(str))
 	{
-		float rad;
+		float rad = 0.0f;
 		stuff_float(&rad);
-		if (rad > 0.0f)
+		// Beyond the engine's normal scene scales: reject giant radii before they reach optical or collision math.
+		constexpr float max_warp_radius = 1.0e7f;
+		if (std::isfinite(rad) && rad > 0.0f && rad <= max_warp_radius)
 			params.radius = rad;
 		else
-			error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+			error_display(0, "%s is not a positive radius within the supported range on %s '%s'; value ignored",
+				str, info_type_name, info_name);
 	}
 
 	sprintf(str, "%s animation:", prefix);
@@ -2350,12 +2381,12 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		sprintf(str, "$Player warpout speed:");
 		if (optional_string(str))
 		{
-			float speed;
+			float speed = 0.0f;
 			stuff_float(&speed);
-			if (speed > 0.0f)
+			if (std::isfinite(speed) && speed > 0.0f)
 				params.warpout_player_speed = speed;
 			else
-				error_display(0, "%s specified as 0 or less on %s '%s'; value ignored", str, info_type_name, info_name);
+				error_display(0, "%s is not finite and positive on %s '%s'; value ignored", str, info_type_name, info_name);
 		}
 	}
 
@@ -3228,6 +3259,51 @@ static void parse_ship_values(ship_info* sip, const bool is_template, const bool
 	// if we are parsing a supercap for the first time, and this is a warpin, set the flag.
 	sip->warpin_params_index = parse_warp_params(sip->warpin_params_index >= 0 ? &Warp_params[sip->warpin_params_index] : nullptr, WarpDirection::WARP_IN, info_type_name, sip->name, first_time && is_supercap_for_warp_params);
 	sip->warpout_params_index = parse_warp_params(sip->warpout_params_index >= 0 ? &Warp_params[sip->warpout_params_index] : nullptr, WarpDirection::WARP_OUT, info_type_name, sip->name, false);
+
+	// Alcubierre static metric buffer (tools/alcubierre/MODEL.md section 13). Absent block: the ship has none.
+	if (optional_string("$Alcubierre Buffer:")) {
+		stuff_boolean(&sip->alcubierre_buffer);
+		const auto read_finite = [sip](const char* field, float& value, float fallback) {
+			stuff_float(&value);
+			if (!std::isfinite(value)) {
+				Warning(LOCATION, "Non-finite Alcubierre buffer %s for ship class %s; using %.2f.",
+					field, sip->name, static_cast<double>(fallback));
+				value = fallback;
+			}
+		};
+		if (optional_string("+Capacity:")) {
+			read_finite("capacity", sip->alcubierre_buffer_capacity, 0.0f);
+			if (sip->alcubierre_buffer_capacity < 0.0f) {
+				Warning(LOCATION, "Alcubierre buffer capacity of ship class %s must not be negative; using 0.", sip->name);
+				sip->alcubierre_buffer_capacity = 0.0f;
+			}
+		}
+		if (optional_string("+Duration:")) {
+			read_finite("duration", sip->alcubierre_buffer_duration, 4.0f);
+			if (sip->alcubierre_buffer_duration < 3.0f || sip->alcubierre_buffer_duration > 5.0f) {
+				Warning(LOCATION, "Alcubierre buffer duration of ship class %s must be between 3 and 5 seconds; clamping.", sip->name);
+				CLAMP(sip->alcubierre_buffer_duration, 3.0f, 5.0f);
+			}
+		}
+		if (optional_string("+Energy Drain:")) {
+			read_finite("energy drain", sip->alcubierre_buffer_energy_drain, 0.0f);
+			if (sip->alcubierre_buffer_energy_drain < 0.0f) {
+				sip->alcubierre_buffer_energy_drain = 0.0f;
+			}
+		}
+		if (optional_string("+Lockout:")) {
+			read_finite("lockout", sip->alcubierre_buffer_lockout, 25.0f);
+			if (sip->alcubierre_buffer_lockout < 0.0f) {
+				sip->alcubierre_buffer_lockout = 0.0f;
+			}
+		}
+		if (optional_string("+Cooldown:")) {
+			read_finite("cooldown", sip->alcubierre_buffer_cooldown, 2.0f);
+			if (sip->alcubierre_buffer_cooldown < 0.0f) {
+				sip->alcubierre_buffer_cooldown = 0.0f;
+			}
+		}
+	}
 
 	// get ship explosion info
 	shockwave_create_info *sci = &sip->shockwave;
@@ -6283,6 +6359,7 @@ void ship_level_close()
 	}
 
 	ship_close_cockpit_displays(Player_ship);
+	shipfx_alcubierre_reset();
 }
 
 /**
@@ -11506,6 +11583,15 @@ void change_ship_type(int n, int ship_type, int by_sexp)
 	float orig_sp_max_shield_strength = sp->ship_max_shield_strength;
 	objp = &Objects[objnum];
 	p_objp = ship_entry ? ship_entry->p_objp_or_null() : nullptr;
+	const int warpin_params_index = sp->warpin_params_index == sip_orig->warpin_params_index ?
+		sip->warpin_params_index : sp->warpin_params_index;
+	const int warpout_params_index = sp->warpout_params_index == sip_orig->warpout_params_index ?
+		sip->warpout_params_index : sp->warpout_params_index;
+	if (!Fred_running) {
+		// Release an old transit while its model and dock points still exist. Snapshot
+		// the released velocity, not the field's travel velocity, for the new class.
+		shipfx_prepare_warp_replacement(objp, warpin_params_index, warpout_params_index);
+	}
 	ph_inf = objp->phys_info;
 
 	// if this ship is the wing leader, update the ship info index that the wing keeps track of.
@@ -11751,12 +11837,8 @@ void change_ship_type(int n, int ship_type, int by_sexp)
 	auto pm_orig = model_get(sip_orig->model_num);
 
 	// if we have the same warp parameters as the ship class, we will need to update them to point to the new class
-	if (sp->warpin_params_index == sip_orig->warpin_params_index) {
-		sp->warpin_params_index = sip->warpin_params_index;
-	}
-	if (sp->warpout_params_index == sip_orig->warpout_params_index) {
-		sp->warpout_params_index = sip->warpout_params_index;
-	}
+	sp->warpin_params_index = warpin_params_index;
+	sp->warpout_params_index = warpout_params_index;
 
 	if (!Fred_running) {
 		//WMC - set warp effects
@@ -17145,6 +17227,15 @@ int ship_secondary_bank_has_ammo(int shipnum)
 // returns 1 if ship is able to warp, otherwise return 0
 int ship_engine_ok_to_warp(ship *sp)
 {
+	// a braced Alcubierre buffer, or its lockout after an overload, forbids warping
+	if (shipfx_alcubierre_buffer_blocks_warp(sp))
+		return 0;
+
+	return ship_engine_ok_to_warp_unbuffered(sp);
+}
+
+int ship_engine_ok_to_warp_unbuffered(ship *sp)
+{
 	if (sp->flags[Ship_Flags::Warp_broken] || sp->flags[Ship_Flags::Warp_never])
 		return 0;
 
@@ -21402,8 +21493,9 @@ void ship_set_thruster_info(mst_info *mst, object *obj, ship *shipp, ship_info *
 	mst->draw_distortion = sip->draw_distortion;
 }
 
-void ship_render_batch_thrusters(object *obj)
+void ship_render_batch_thrusters(object *obj, float intensity, const AlcubierreHullOptics* hull_optics)
 {
+	batching_emitter_scope hull_emitters(hull_optics ? hull_optics->transit_id : -1);
 	int num = obj->instance;
 	ship *shipp = &Ships[num];
 	ship_info *sip = &Ship_info[Ships[num].ship_info_index];
@@ -21414,7 +21506,7 @@ void ship_render_batch_thrusters(object *obj)
 		const auto& activity = shipp->rcs_activity[i];
 
 		TIMESTAMP start_time = std::get<0>(activity);
-		float render_amount = std::get<2>(activity);
+		float render_amount = std::get<2>(activity) * intensity;
 
 		if (!start_time.isValid())
 			continue;
@@ -21450,11 +21542,25 @@ void ship_render_batch_thrusters(object *obj)
 				int bmap_frame = mtp->tex_id;
 				if(mtp->tex_nframes > 0)
 					bmap_frame += bm_get_anim_frame(mtp->tex_id, i2fl(timestamp_since(start_time)) / MILLISECONDS_PER_SECOND, 0.0f, true);
+				if (!hull_optics) {
+					batching_add_beam(bmap_frame, &start, &end, rad, 1.0f);
+					continue;
+				}
 
-				//man_thruster_renderer *mtr = man_thruster_get_slot(bmap_frame);
-				//mtr->man_batcher.add_allocate(1);
-				//mtr->man_batcher.draw_beam(&start, &end, rad, 1.0f);
-				batching_add_beam(bmap_frame, &start, &end, rad, 1.0f);
+				float hull_image_brightness = 1.0f;
+				float end_brightness = 1.0f;
+				float start_tint[3];
+				float end_tint[3];
+				if (!model_alcubierre_follow_glow(hull_optics, start, hull_image_brightness, start_tint) ||
+					!model_alcubierre_follow_glow(hull_optics, end, end_brightness, end_tint)) {
+					continue;
+				}
+				batching_tint_scope hull_tint(0.5f * (start_tint[0] + end_tint[0]), 0.5f * (start_tint[1] + end_tint[1]),
+					0.5f * (start_tint[2] + end_tint[2]));
+
+
+
+				batching_add_beam(bmap_frame, &start, &end, rad, 0.5f * (hull_image_brightness + end_brightness));
 			}
 		}
 	}
@@ -21723,6 +21829,7 @@ void ship_render(object* obj, model_draw_list* scene)
 	ship *shipp = &Ships[num];
 	ship_info *sip = &Ship_info[Ships[num].ship_info_index];
 	ship *warp_shipp = nullptr;
+	WarpEffect* hull_warp = nullptr;
 	bool is_first_stage_arrival = false;
 	bool show_thrusters = (!shipp->flags[Ship_Flags::No_thrusters]);
 	dock_function_info dfi;
@@ -21747,7 +21854,19 @@ void ship_render(object* obj, model_draw_list* scene)
 		}
 	}
 
-	if ( is_first_stage_arrival ) {
+	if (warp_shipp) {
+		hull_warp = warp_shipp->is_arriving(ship::warpstage::BOTH, true) ?
+			warp_shipp->warpin_effect.get() : warp_shipp->warpout_effect.get();
+	}
+	const bool has_transits = shipfx_alcubierre_has_transits();
+	const AlcubierreHullOptics* hull_optics = has_transits ? shipfx_alcubierre_hull_optics(hull_warp) : nullptr;
+	if (has_transits && !hull_optics) {
+		hull_optics = shipfx_alcubierre_arrived_hull_optics(obj);
+	}
+	if (hull_optics && !hull_optics->any_image) {
+		return;
+	}
+	if (is_first_stage_arrival && !hull_optics) {
 		//WMC - Draw animated warp effect (ie BSG thingy)
 		//WMC - based on Bobb's secondary thruster stuff
 		//which was in turn based on the beam code.
@@ -21805,13 +21924,19 @@ void ship_render(object* obj, model_draw_list* scene)
 		return;
 	}
 		
-	ship_render_batch_thrusters(obj);
+	// The thruster plume follows thrust: it ramps down over the departure charge, is out while the field carries the
+	// ship and ramps up after arrival. Lights on the hull are not part of it.
+	const float plume_factor = has_transits ? shipfx_alcubierre_plume_factor(obj) : 1.0f;
+	if (plume_factor > 0.0f && (!has_transits || shipfx_alcubierre_image_set() == 0)) {
+		ship_render_batch_thrusters(obj, plume_factor, hull_optics);
+	}
 
-	
-	if ( !(shipp->flags[Ship_Flags::Disabled]) && !ship_subsys_disrupted(shipp, SUBSYSTEM_ENGINE) && show_thrusters) {
+	if ( plume_factor > 0.0f && !(shipp->flags[Ship_Flags::Disabled]) && !ship_subsys_disrupted(shipp, SUBSYSTEM_ENGINE) && show_thrusters) {
 		mst_info mst;
 
 		ship_set_thruster_info(&mst, obj, shipp, sip);
+		mst.length *= plume_factor;
+		mst.intensity = plume_factor;
 
 		render_info.set_thruster_info(mst);
 
@@ -21837,6 +21962,10 @@ void ship_render(object* obj, model_draw_list* scene)
 
 	// Valathil - maybe do a scripting hook here to do some scriptable effects?
 	ship_render_set_animated_effect(&render_info, shipp, &render_flags);
+	if (hull_optics) {
+		render_info.set_hull_optics(hull_optics);
+		render_flags |= MR_FULL_DETAIL;
+	}
 
 	if ( sip->uses_team_colors && !shipp->flags[Ship_Flags::Render_without_miscmap] ) {
 		team_color model_team_color;

@@ -93,6 +93,7 @@ extern SCP_vector<fireball_info> Fireball_info;
 #define	FBF_WARP_CRUISER_SIZE			(1<<2)
 #define FBF_WARP_3D						(1<<3)	// Goober5000
 #define FBF_WARP_VIA_SEXP				(1<<4)	// Goober5000
+#define FBF_WARP_ALCUBIERRE				(1<<5)
 
 typedef struct fireball {
 	int		objnum;					// If -1 this object is unused
@@ -110,6 +111,8 @@ typedef struct fireball {
 	gamesnd_id warp_close_sound_index;
 	float	warp_open_duration;
 	float	warp_close_duration;
+	sound_handle alcubierre_open_sound = sound_handle::invalid();
+	int		alcubierre_transit = -1;	// FBF_WARP_ALCUBIERRE: which transit this bubble renders
 
 	// the sound multiplier is based on the ship class, but we lose that while the warp is closing
 	float	warp_sound_range_multiplier;
@@ -145,6 +148,11 @@ int fireball_is_warp(object * obj);
 
 // Returns life left of a fireball in seconds
 float fireball_lifeleft( object *obj );
+// Alcubierre bubbles render the field of a transit (shipfx.cpp) and live until the transit releases them.
+void fireball_set_alcubierre_transit(const object* obj, int transit_id);
+bool fireball_is_alcubierre(const object* obj);
+void fireball_alcubierre_leg_end(const object* obj);
+void fireball_alcubierre_release(const object* obj);
 
 // Returns life left of a fireball in percent
 float fireball_lifeleft_percent( object *obj );

@@ -3498,6 +3498,9 @@ int Fred_mission_save::save_warp_params(WarpDirection direction, ship* shipp)
 			fout("\n%s type: %s", prefix, Fireball_info[shipp_params->warp_type & WT_FLAG_MASK].unique_id);
 		}
 		// probably a warp type
+		else if (shipp_params->warp_type == WT_ALCUBIERRE) {
+			fout("\n%s native type: Alcubierre", prefix);
+		}
 		else if (shipp_params->warp_type >= 0 && shipp_params->warp_type < Num_warp_types) {
 			fout("\n%s type: %s", prefix, Warp_types[shipp_params->warp_type]);
 		}

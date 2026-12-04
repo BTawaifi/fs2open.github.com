@@ -6,6 +6,7 @@
 
  
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 
@@ -30,6 +31,7 @@
 #include "localization/localize.h"
 #include "mission/missionmessage.h"
 #include "mission/missiontraining.h"
+#include "mod_table/mod_table.h"
 #include "options/Option.h"
 #include "options/OptionsManager.h"
 #include "parse/parselo.h"
@@ -302,7 +304,8 @@ flag_def_list Hud_gauge_types[] = {
 	{ "Hardpoints",			HUD_OBJECT_HARDPOINTS,			0},		// Not in legacy list
 	{ "Primary weapons",	HUD_OBJECT_PRIMARY_WEAPONS,		0},		// Not in legacy list
 	{ "Secondary weapons",	HUD_OBJECT_SECONDARY_WEAPONS,	0},		// Not in legacy list
-	{ "Scripting",			HUD_OBJECT_SCRIPTING,			0}		// Not in legacy list
+	{ "Scripting",			HUD_OBJECT_SCRIPTING,			0},		// Not in legacy list
+	{ "Metric buffer",		HUD_OBJECT_ALCUBIERRE_BUFFER,	0}		// Not in legacy list
 };
 int Num_hud_gauge_types = sizeof(Hud_gauge_types)/sizeof(flag_def_list);
 
@@ -998,6 +1001,33 @@ void load_missing_retail_gauges()
 			}
 		}
 	}
+
+	// Append the mod-only gauge after the legacy supplementary gauges (including radar).
+	if (Enable_alcubierre_interfaces) {
+		const auto contains_buffer_gauge = [](const auto& gauges) {
+			return std::any_of(gauges.begin(), gauges.end(), [](const auto& gauge) {
+				return gauge->getObjectType() == HUD_OBJECT_ALCUBIERRE_BUFFER;
+			});
+		};
+		const auto has_buffer = [](const ship_info& info) {
+			return info.alcubierre_buffer && info.alcubierre_buffer_capacity > 0.0f;
+		};
+		if (Hud_retail && std::any_of(Ship_info.cbegin(), Ship_info.cend(), has_buffer) &&
+			!contains_buffer_gauge(default_hud_gauges)) {
+			gauge_settings settings;
+			load_gauge(HUD_OBJECT_ALCUBIERRE_BUFFER, &settings);
+		}
+		for (size_t i = 0; i < Ship_info.size(); ++i) {
+			const auto& info = Ship_info[i];
+			if (info.hud_enabled && info.hud_retail && has_buffer(info) &&
+				!contains_buffer_gauge(info.hud_gauges)) {
+				SCP_vector<int> ship_indices{ static_cast<int>(i) };
+				gauge_settings settings;
+				settings.ship_idx = &ship_indices;
+				load_gauge(HUD_OBJECT_ALCUBIERRE_BUFFER, &settings);
+			}
+		}
+	}
 }
 
 // Called once after mission load is complete. Sets initial gauge activity states.
@@ -1292,6 +1322,9 @@ int parse_gauge_type()
 
 	if ( optional_string("+Scripted Gauge:") )
 		return HUD_OBJECT_SCRIPTING;
+
+	if ( optional_string("+Metric Buffer:") )
+		return HUD_OBJECT_ALCUBIERRE_BUFFER;
 	
 	return -1;
 }
@@ -1469,6 +1502,9 @@ void load_gauge(int gauge, gauge_settings* settings)
 		break;
 	case HUD_OBJECT_SCRIPTING:
 		load_gauge_scripting(settings);
+		break;
+	case HUD_OBJECT_ALCUBIERRE_BUFFER:
+		load_gauge_alcubierre_buffer(settings);
 		break;
 	default:
 		// It's either -1, indicating we're ignoring a parse error, or it's a coding error.
@@ -5590,6 +5626,25 @@ void load_gauge_warhead_count(gauge_settings* settings)
 	hud_gauge->initMaxSymbols(max_icons);
 	hud_gauge->initMaxColumns(max_columns);
 	hud_gauge->initTextAlign(alignment);
+
+	gauge_assign_common(settings, std::move(hud_gauge));
+}
+
+// The static metric buffer gauge (MODEL.md section 13): two lines of text, drawn only for a ship class with a buffer.
+void load_gauge_alcubierre_buffer(gauge_settings* settings)
+{
+	settings->origin[0] = 0.5f;
+	settings->origin[1] = 0.0f;
+
+	if (gr_screen.res == GR_640) {
+		settings->offset[0] = -85;
+		settings->offset[1] = 70;
+	} else {
+		settings->offset[0] = -105;
+		settings->offset[1] = 112;
+	}
+
+	auto hud_gauge = gauge_load_common<HudGaugeAlcubierreBuffer>(settings);
 
 	gauge_assign_common(settings, std::move(hud_gauge));
 }

@@ -11,6 +11,7 @@
 
 #include "globalincs/linklist.h"
 
+#include "ai/ai.h"
 #include "asteroid/asteroid.h"
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
@@ -19,11 +20,14 @@
 #include "fireball/fireballs.h"
 #include "gamesequence/gamesequence.h"
 #include "gamesnd/gamesnd.h"
+#include "graphics/matrix.h"
 #include "graphics/shadows.h"
+#include "hud/hud.h"
 #include "hud/hudmessage.h"
 #include "io/timer.h"
 #include "lighting/lighting.h"
 #include "math/fvi.h"
+#include "missionui/missionpause.h"
 #include "mod_table/mod_table.h"
 #include "model/model.h"
 #include "network/multi.h"
@@ -38,12 +42,35 @@
 #include "render/3d.h" // needed for View_position, which is used when playing a 3D sound
 #include "render/batching.h"
 #include "scripting/hook_api.h"
+#include "ship/alcubierre_metric.h"
+#include "ship/alcubierre_perf.h"
+#include "ship/alcubierre_workers.h"
 #include "ship/ship.h"
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include "options/Option.h"
 #include "ship/shiphit.h"
 #include "utils/Random.h"
 #include "weapon/muzzleflash.h"
 #include "weapon/shockwave.h"
 #include "weapon/weapon.h"
+
+#include <array>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdlib>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#include <memory>
 
 #ifndef NDEBUG
 extern float flFrametime;
@@ -68,6 +95,11 @@ const auto OnWarpOutHook = scripting::OverridableHook<scripting::hooks::ShipSour
 
 const auto OnWarpInHook = scripting::OverridableHook<scripting::hooks::ShipSourceConditions>::Factory(
 	"On Warp In", "Called when a ship warps in.", {{"Self", "ship", "The object that is warping in."}});
+
+static const auto OnAlcubierreWarpPulse = scripting::Hook<scripting::hooks::ShipSourceConditions>::Factory(
+	"On Alcubierre Warp Pulse", "Called at the start or end of an Alcubierre transit.",
+	{{"Self", "ship", "The warping ship."}, {"Arriving", "boolean", "True for arrival."},
+	 {"Forming", "boolean", "True for formation, false for collapse."}});
 
 static void shipfx_remove_submodel_ship_sparks(ship* shipp, int submodel_num)
 {
@@ -524,6 +556,10 @@ void shipfx_warpin_start( object *objp )
 {
 	ship *shipp = &Ships[objp->instance];
 
+	if (shipfx_alcubierre_owns_dock_member(objp)) {
+		return;
+	}
+
 	if (shipp->is_arriving())
 	{
 		mprintf(( "Ship '%s' is already arriving!\n", shipp->ship_name ));
@@ -573,12 +609,16 @@ void shipfx_warpin_frame( object *objp, float frametime )
 
 	shipp = &Ships[objp->instance];
 
-	if ( shipp->flags[Ship::Ship_Flags::Dying] ) return;
+	if (shipp->flags[Ship::Ship_Flags::Dying]) {
+		shipp->warpin_effect->warpAbort();
+		return;
+	}
 
 	// for ships with no warp effect, skip to the end
-	if (shipp->flags[Ship::Ship_Flags::No_arrival_warp])
+	if (shipp->flags[Ship::Ship_Flags::No_arrival_warp]) {
+		shipp->warpin_effect->warpAbort();
 		shipfx_actually_warpin(shipp, objp);
-	else
+	} else
 		shipp->warpin_effect->warpFrame(frametime);
 }
 
@@ -692,14 +732,22 @@ void WE_Default::compute_warpout_stuff(float *ship_move_time, vec3d *warp_pos)
 // where it flies forward for a set time period at a set
 // velocity, then disappears when that time is reached.  This
 // also starts the animating 3d effect playing.
-void shipfx_warpout_start( object *objp )
+WarpoutStartResult shipfx_warpout_start(object* objp)
 {
-	ship* shipp;
-	shipp = &Ships[objp->instance];
+	if (!objp || objp->type != OBJ_SHIP) {
+		return WarpoutStartResult::Rejected;
+	}
+	const object_h departing(objp);
+	auto* shipp = &Ships[objp->instance];
 
 	if (shipp->flags[Ship::Ship_Flags::Depart_warp]) {
 		mprintf(("Ship is already departing!\n"));
-		return;
+		return WarpoutStartResult::Started;
+	}
+
+	// Refuse a second departure before running any script or modifying the assembly.
+	if (shipfx_alcubierre_owns_dock_member(objp)) {
+		return WarpoutStartResult::Rejected;
 	}
 
 	if (OnWarpOutHook->isActive()) {
@@ -707,23 +755,34 @@ void shipfx_warpout_start( object *objp )
 		auto conditions = scripting::hooks::ShipSourceConditions{ shipp };
 		if (OnWarpOutHook->isOverride(conditions, params)) {
 			OnWarpOutHook->run(conditions, std::move(params));
-			return;
+			return WarpoutStartResult::ScriptHandled;
 		}
+	}
+
+	// Evaluating a script override may have moved, replaced, or deleted the ship.
+	if (departing.objp_or_null() != objp || objp->flags[Object::Object_Flags::Should_be_dead] ||
+	    shipfx_alcubierre_owns_dock_member(objp) || shipp->flags[Ship::Ship_Flags::Depart_warp]) {
+		return WarpoutStartResult::Rejected;
 	}
 
 	// if we're dying return
 	if (shipp->flags[Ship::Ship_Flags::Dying]) {
-		return;
+		return WarpoutStartResult::Rejected;
 	}
 
 	// return if disabled
 	if (shipp->flags[Ship::Ship_Flags::Disabled]) {
-		return;
+		return WarpoutStartResult::Rejected;
 	}
 
-	// if we're HUGE, keep alive - set guardian
-	if (Ship_info[shipp->ship_info_index].is_huge_ship()) {
-		shipp->ship_guardian_threshold = SHIP_GUARDIAN_THRESHOLD_DEFAULT;
+	const bool alcubierre = shipp->warpout_effect && shipp->warpout_effect->isAlcubierre() &&
+	    !shipp->flags[Ship::Ship_Flags::No_departure_warp];
+	const bool huge = Ship_info[shipp->ship_info_index].is_huge_ship();
+	if (!alcubierre) {
+		if (huge) {
+			shipp->ship_guardian_threshold = SHIP_GUARDIAN_THRESHOLD_DEFAULT;
+		}
+		shipfx_alcubierre_buffer_own_warp(objp);
 	}
 
 	// don't send ship depart packets for player ships
@@ -738,18 +797,63 @@ void shipfx_warpout_start( object *objp )
 		// NOTE: It also causes shipfx_warpout_frame to be run in ship_process_post
 		//   which will make the ship actually depart
 		shipp->flags.set(Ship::Ship_Flags::Depart_warp);
-		return;
+		return WarpoutStartResult::Started;
 	}
 
 	Assertion(shipp->warpout_effect != nullptr,
 			  "shipfx_warpout_start() was fed a ship with an uninitialized warpout_effect.");
-	shipp->warpout_effect->warpStart();
+	if (!shipp->warpout_effect) {
+		return WarpoutStartResult::Rejected;
+	}
+	const bool started = shipp->warpout_effect->warpStart() != 0;
+	if (departing.objp_or_null() != objp) {
+		return WarpoutStartResult::Rejected;
+	}
+	if (alcubierre) {
+		if (!started || !shipp->flags[Ship::Ship_Flags::Depart_warp]) {
+			return WarpoutStartResult::Rejected;
+		}
+		if (huge) {
+			shipp->ship_guardian_threshold = SHIP_GUARDIAN_THRESHOLD_DEFAULT;
+		}
+		shipfx_alcubierre_buffer_own_warp(objp);
+	}
 
+	const auto result = started || shipp->flags[Ship::Ship_Flags::Depart_warp] ||
+	    objp->flags[Object::Object_Flags::Should_be_dead] ? WarpoutStartResult::Started : WarpoutStartResult::Rejected;
 	if (OnWarpOutHook->isActive()) {
 		auto params = scripting::hook_param_list(scripting::hook_param("Self", 'o', objp));
 		auto conditions = scripting::hooks::ShipSourceConditions{ shipp };
 		OnWarpOutHook->run(conditions, std::move(params));
 	}
+	return result;
+}
+
+enum class AlcubierreInterruption { Failed, MetricBuffer };
+
+// Recovery must leave neither player controls nor the NPC waiting for a vanished effect.
+static void shipfx_recover_interrupted_alcubierre_departure(object* objp, AlcubierreInterruption reason)
+{
+	if (objp == Player_obj && Player && Player->control_mode != PCM_NORMAL) {
+		gameseq_post_event(reason == AlcubierreInterruption::MetricBuffer ?
+			GS_EVENT_PLAYER_WARPOUT_INTERCEPTED : GS_EVENT_PLAYER_WARPOUT_FAILED);
+	} else if (objp != Player_obj) {
+		const auto ai_index = Ships[objp->instance].ai_index;
+		if (ai_index >= 0) {
+			auto& ai = Ai_info[ai_index];
+			// A non-override warp hook can interrupt before the caller enters stage 5.
+			if (ai.mode == AIM_WARP_OUT && (ai.submode == AIS_WARP_4 || ai.submode == AIS_WARP_5)) {
+				ai.submode = AIS_WARP_1;
+				ai.submode_start_time = Missiontime;
+			}
+		}
+	}
+}
+static void shipfx_interrupt_alcubierre_warpout(object* objp,
+	AlcubierreInterruption reason = AlcubierreInterruption::Failed)
+{
+	shipfx_abort_warpout(objp);
+	shipfx_recover_interrupted_alcubierre_departure(objp, reason);
 }
 
 void shipfx_warpout_frame( object *objp, float frametime )
@@ -757,21 +861,42 @@ void shipfx_warpout_frame( object *objp, float frametime )
 	ship *shipp;
 	shipp = &Ships[objp->instance];
 
-	if ( shipp->flags[Ship::Ship_Flags::Dying] ) return;
+	if (shipp->flags[Ship::Ship_Flags::Dying]) {
+		shipp->warpout_effect->warpAbort();
+		return;
+	}
 
 	//disabled ships should stay on the battlefield if they were disabled during warpout
 	//phreak 5/22/03
 	if (shipp->flags[Ship::Ship_Flags::Disabled]){
+		if (shipp->warpout_effect->isAlcubierre()) {
+			shipfx_interrupt_alcubierre_warpout(objp);
+		} else {
+			shipp->warpout_effect->warpAbort();
+		}
         shipp->flags.remove(Ship::Ship_Flags::Depart_dockbay);
         shipp->flags.remove(Ship::Ship_Flags::Depart_warp);
 		return;
 	}
 
 	// for ships with no warp effect, skip to the end
-	if (shipp->flags[Ship::Ship_Flags::No_departure_warp])
+	if (shipp->flags[Ship::Ship_Flags::No_departure_warp]) {
+		shipp->warpout_effect->warpAbort();
 		shipfx_actually_warpout(shipp, objp);
-	else
+	} else
 		shipp->warpout_effect->warpFrame(frametime);
+}
+
+void shipfx_abort_warpout(object* objp)
+{
+	if (!objp || objp->type != OBJ_SHIP) {
+		return;
+	}
+	auto& ship = Ships[objp->instance];
+	if (ship.warpout_effect && ship.warpout_effect->isAlcubierre()) {
+		ship.warpout_effect->warpAbort();
+		ship.flags.remove(Ship::Ship_Flags::Depart_warp);
+	}
 }
 
 
@@ -2922,12 +3047,18 @@ const char *Warp_types[] = {
 	"Galactica",
 	"Homeworld",
 	"Hyperspace",
+	"FSO::Alcubierre",
 };
 
 int Num_warp_types = sizeof(Warp_types) / sizeof(char*);
 
 int warptype_match(const char *p)
 {
+	// Existing effect IDs win for either historical alias. The explicit "native type" field
+	// selects the built-in warp even when a mod has registered a fireball with either name.
+	if (!stricmp(p, "Alcubierre") || !stricmp(p, "FSO::Alcubierre")) {
+		return fireball_info_lookup(p) < 0 ? WT_ALCUBIERRE : -1;
+	}
 	int i;
 	for (i = 0; i < Num_warp_types; i++)
 	{
@@ -2938,17 +3069,86 @@ int warptype_match(const char *p)
 	return -1;
 }
 
+struct AlcubierreTransit;
+
+class WE_Alcubierre final : public WarpEffect
+{
+	struct TransitMember {
+		object_h handle;
+		bool physics;
+		vec3d pre_collision_pose{};
+		vec3d sweep_start{};
+		matrix sweep_orientation{};
+		bool has_sweep = false;
+	};
+
+	SCP_vector<TransitMember> members;
+	vec3d center_offset = vmd_zero_vector; // assembly centre minus object position, world axes
+	int transit_id = 0;
+	double elapsed = 0.0;
+	bool active = false;
+	bool moving = false;
+
+	bool captureMembers(object* objp);
+	void releaseMembers();
+	bool membersStillDocked(const object* root) const;
+	void applyPose(AlcubierreTransit& transit, double time, bool record_sweep = false);
+	vec3d center() const;
+
+public:
+	using WarpEffect::WarpEffect;
+	int warpStart() override;
+	int warpFrame(float frametime) override;
+	int warpEnd() override;
+	void warpAbort() override;
+	bool isAlcubierre() const override { return true; }
+	bool clipsAtPortal() const override { return false; }
+	int getWarpPosition(vec3d* output) const override;
+	int transitId() const { return transit_id; }
+	void setInterceptPose(AlcubierreTransit& transit, double time);
+	void snapshotCollisionPoses();
+	void clearSweep();
+	void preserveCollisionResponse(const object* impacted);
+};
+
+static int shipfx_warp_effect_type(int params_index)
+{
+	const int type = Warp_params[params_index].warp_type;
+	if ((type & WT_DEFAULT_WITH_FIREBALL) || ((Game_mode & GM_MULTIPLAYER) && type == WT_ALCUBIERRE)) {
+		return WT_DEFAULT;
+	}
+	return type;
+}
+
+void shipfx_prepare_warp_replacement(object* objp, int warpin_params_index, int warpout_params_index)
+{
+	auto& shipp = Ships[objp->instance];
+	// Stock-to-stock swaps keep their historical behavior. For either direction of an
+	// Alcubierre swap, don't leave flags that would drive an as-yet unstarted effect.
+	if (shipp.warpin_effect && shipp.is_arriving(ship::warpstage::BOTH, true) &&
+		(!shipp.flags[Ship::Ship_Flags::No_arrival_warp] || shipfx_alcubierre_owns_dock_member(objp)) &&
+		(shipp.warpin_effect->isAlcubierre() || shipfx_warp_effect_type(warpin_params_index) == WT_ALCUBIERRE)) {
+		shipp.warpin_effect->warpAbort();
+		shipfx_actually_warpin(&shipp, objp);
+		objp->phys_info.flags &= ~PF_SUPERCAP_WARP_IN;
+	}
+	if (shipp.warpout_effect && shipp.flags[Ship::Ship_Flags::Depart_warp] &&
+		(!shipp.flags[Ship::Ship_Flags::No_departure_warp] || shipfx_alcubierre_warpout_active(objp)) &&
+		(shipp.warpout_effect->isAlcubierre() || shipfx_warp_effect_type(warpout_params_index) == WT_ALCUBIERRE)) {
+		shipp.warpout_effect->warpAbort();
+		shipp.flags.remove(Ship::Ship_Flags::Depart_warp);
+		objp->phys_info.flags &= ~(PF_WARP_OUT | PF_SUPERCAP_WARP_OUT);
+		shipfx_recover_interrupted_alcubierre_departure(objp, AlcubierreInterruption::Failed);
+	}
+}
+
 void ship_set_warp_effects(object *objp)
 {
 	int objnum = OBJ_INDEX(objp);
 	ship *shipp = &Ships[objp->instance];
-	int warpin_type = Warp_params[shipp->warpin_params_index].warp_type;
-	int warpout_type = Warp_params[shipp->warpout_params_index].warp_type;
-
-	if (warpin_type & WT_DEFAULT_WITH_FIREBALL)
-		warpin_type = WT_DEFAULT;
-	if (warpout_type & WT_DEFAULT_WITH_FIREBALL)
-		warpout_type = WT_DEFAULT;
+	shipfx_prepare_warp_replacement(objp, shipp->warpin_params_index, shipp->warpout_params_index);
+	const int warpin_type = shipfx_warp_effect_type(shipp->warpin_params_index);
+	const int warpout_type = shipfx_warp_effect_type(shipp->warpout_params_index);
 
 	switch (warpin_type)
 	{
@@ -2956,6 +3156,9 @@ void ship_set_warp_effects(object *objp)
 		case WT_KNOSSOS:
 		case WT_DEFAULT_THEN_KNOSSOS:
 			shipp->warpin_effect = std::make_unique<WE_Default>(objnum, WarpDirection::WARP_IN);
+			break;
+		case WT_ALCUBIERRE:
+			shipp->warpin_effect = std::make_unique<WE_Alcubierre>(objnum, WarpDirection::WARP_IN);
 			break;
 		case WT_IN_PLACE_ANIM:
 			shipp->warpin_effect = std::make_unique<WE_BSG>(objnum, WarpDirection::WARP_IN);
@@ -2977,6 +3180,9 @@ void ship_set_warp_effects(object *objp)
 		case WT_DEFAULT_THEN_KNOSSOS:
 			shipp->warpout_effect = std::make_unique<WE_Default>(objnum, WarpDirection::WARP_OUT);
 			break;
+		case WT_ALCUBIERRE:
+			shipp->warpout_effect = std::make_unique<WE_Alcubierre>(objnum, WarpDirection::WARP_OUT);
+			break;
 		case WT_IN_PLACE_ANIM:
 			shipp->warpout_effect = std::make_unique<WE_BSG>(objnum, WarpDirection::WARP_OUT);
 			break;
@@ -2989,11 +3195,12 @@ void ship_set_warp_effects(object *objp)
 		default:
 			shipp->warpout_effect = std::make_unique<WarpEffect>();
 	}
+
 }
 
 // returns true if a point is on the "wrong side" of a portal effect i.e. the unrendered side
 bool point_is_clipped_by_warp(const vec3d* point, WarpEffect* warp_effect) {
-	if (warp_effect == nullptr)
+	if (warp_effect == nullptr || !warp_effect->clipsAtPortal())
 		return false;
 
 	vec3d warp_pnt, relative_direction;
@@ -3103,6 +3310,4635 @@ int WarpEffect::getWarpOrientation(matrix* output) const
 WE_Default::WE_Default(int objnum, WarpDirection direction)
 	: WarpEffect(objnum, direction)
 {}
+
+// ---------------------------------------------------------------------------------------------
+// Alcubierre transits. The contract is tools/alcubierre/MODEL.md; alcubierre_metric.h holds the
+// metric, trajectory and optics shared with the CPU reference solver.
+// ---------------------------------------------------------------------------------------------
+
+namespace alc = alcubierre;
+
+// Sound/transition timing handed to the bubble fireball, and the margin added to the light tail (seconds).
+static constexpr float ALCUBIERRE_TRANSITION_TIME = 1.4f;
+static constexpr float ALCUBIERRE_TAIL_MARGIN = 0.25f;
+static constexpr double ALCUBIERRE_ENGINE_RAMP = 1.4;
+// Time constant of the nozzle afterglow once thrust has stopped (an assumption, MODEL.md section 12).
+static constexpr double ALCUBIERRE_NOZZLE_COOLING = 2.0;
+static constexpr double ALCUBIERRE_CULL_MARGIN = 100.0;
+static constexpr int ALCUBIERRE_RESEED_PERIOD = 8;
+static constexpr int ALCUBIERRE_SECOND_IMAGE_RESEED_PERIOD = 16;
+// A single lattice point solve stops after this many integration steps (a ray trapped near the horizon).
+static constexpr int ALCUBIERRE_LATTICE_MAX_STEPS = 20000;
+// A lattice sample is carried forward along the rate of change between its last two solves, for at most this many
+// field seconds since the later one, and only while that change is small against the image's distance.
+static constexpr double ALCUBIERRE_MAX_EXTRAPOLATION = 0.5;
+static constexpr double ALCUBIERRE_MAX_EXTRAPOLATION_JUMP = 0.2;
+static constexpr bool ALCUBIERRE_TIMING_LOG = true;
+static constexpr int ALCUBIERRE_TIMING_PERIOD = 120;
+static constexpr int ALCUBIERRE_LIGHT_SOURCES_MAX = 4;
+static constexpr int ALCUBIERRE_AMBIENT_DIRECTIONS = 64;
+static constexpr int ALCUBIERRE_LIGHT_ITERATIONS = 10;
+static constexpr int ALCUBIERRE_LIGHT_BACKTRACKS = 5;
+static constexpr int ALCUBIERRE_LIGHT_MAX_STEPS = 300;
+static constexpr int ALCUBIERRE_LIGHT_SEARCH_PERIOD = 4;
+static constexpr int ALCUBIERRE_AMBIENT_PER_FRAME = 16;
+static constexpr double ALCUBIERRE_LIGHT_TOLERANCE = 1.0e-4;
+static constexpr double ALCUBIERRE_LIGHT_WALL_STEP = 0.1;
+static constexpr double ALCUBIERRE_BRANCH_MERGE_ANGLE = 1.0e-4;
+static constexpr double ALCUBIERRE_MAGNIFICATION_MAX = 64.0;
+static constexpr double ALCUBIERRE_IMAGE_WALL_STEP = 0.1;
+// Structural alloy assumption for the damage mapping (MODEL.md section 8).
+
+static alc::Vec3 alcubierre_to_vec(const vec3d& v)
+{
+	return {v.xyz.x, v.xyz.y, v.xyz.z};
+}
+
+static vec3d alcubierre_to_vec3d(const alc::Vec3& v)
+{
+	vec3d out;
+	out.xyz.x = static_cast<float>(v.x);
+	out.xyz.y = static_cast<float>(v.y);
+	out.xyz.z = static_cast<float>(v.z);
+	return out;
+}
+
+static alc::Frame alcubierre_to_frame(const matrix& m)
+{
+	return {alcubierre_to_vec(m.vec.rvec), alcubierre_to_vec(m.vec.uvec), alcubierre_to_vec(m.vec.fvec)};
+}
+
+// Render-only copy of one ship of a departed transit assembly.
+// Diagnostics for the transit code go to the file named by the environment variable ALCUBIERRE_TRACE_FILE.
+static void alcubierre_trace(const char* format, ...)
+{
+	static FILE* file = nullptr;
+	static bool opened = false;
+	if (!opened) {
+		opened = true;
+		if (const char* path = std::getenv("ALCUBIERRE_TRACE_FILE")) {
+			file = fopen(path, "a");
+		}
+	}
+	if (!file) {
+		return;
+	}
+	fprintf(file, "[%.3f] ", f2fl(Missiontime));
+	va_list args;
+	va_start(args, format);
+	vfprintf(file, format, args);
+	va_end(args);
+	fflush(file);
+}
+
+struct AlcubierreProxyPart {
+	int model_num = -1;
+	int model_instance_num = -1;
+	matrix orient = vmd_identity_matrix;
+	vec3d offset = vmd_zero_vector; // from the bubble centre, world axes
+	int insignia_bitmap = -1;
+	bool no_lighting = false;
+	bool uses_team_colors = false;
+	SCP_string team_name;
+	SCP_string secondary_team_name;
+	fix team_change_timestamp = 0;
+	int team_change_time = 0;
+};
+
+// One cell of the hull for the tide (MODEL.md section 8): a box of the hull with a free-fall cloud of its own, integrated
+// only while a wall reaches the box. The cloud sits at the point of the box nearest the wall path of the crossing.
+struct AlcubierreTideCell {
+	alc::Vec3 offset;        // centre of the cell's box from the object's position, in the object's axes
+	alc::Vec3 half;          // half-extents of the box; for a ball (an object without a model) the radius in every component
+	bool ball = false;       // the cell is a ball of radius half.x about offset and not a box
+	double weight = 0.0;     // volume fraction of the hull; the weights of a crossing add to 1
+	double extent = 0.0;     // cloud extent e = min(0.5 * object radius / n, 0.12 R_wall), n the largest cell count along an axis
+	bool anchored = false;   // anchor is set (the wall has reached the cell at least once in this crossing)
+	alc::Vec3 anchor;        // the cloud's centre from the object's position, in the object's axes: kept for the crossing
+	bool active = false;     // the cloud exists (the cell was integrated in an earlier frame of the crossing)
+	alc::CrossingCloud cloud;
+	// Time the wall reached the cell that the cloud has not been integrated over yet (the frame budget skipped it): the cloud is
+	// integrated over [pending_from, pending_to] when the budget allows, at most ALCUBIERRE_TIDE_CATCHUP_MAX seconds back from
+	// pending_to. pending_time is the sum of the frames' lengths in that span, which is longer by the gaps between them.
+	double pending_from = 0.0;
+	double pending_to = 0.0;
+	double pending_time = 0.0;
+	double reach_time = 0.0;       // seconds the wall reached the cell in this crossing (frame by frame)
+	double gap_time = 0.0;         // seconds inside a pending span in which it did not
+	double integrated_time = 0.0;  // seconds the cloud has been integrated over
+	double dropped_time = 0.0;     // reach time beyond the catch-up cap, which is not integrated
+};
+
+struct AlcubierreCrossing {
+	int signature = -1;
+	std::uint64_t subsystem_generation = 0;
+	char name[NAME_LENGTH] = "";
+	bool seen = false;
+	bool is_ship = false;
+	int transit_id = 0;
+	SCP_vector<AlcubierreTideCell> cells;
+	bool begun = false;
+	double peak_strain = 0.0;   // largest cloud strain of any cell
+	double damage_paid = 0.0;   // hull fraction charged so far: the sum over the cells of weight * Phi(peak strain of the cell)
+	double hull_reference = 1.0; // hull points that damage_paid = 1 stands for: the hull maximum when the crossing began
+	double hull_charged = 0.0;  // hull points charged so far; the next hit is hull_reference * damage_paid minus this
+	bool lethal_sent = false;   // the hit that kills the target (damage_paid reached 1) has been sent
+	int deferred_cells = 0;     // cell-frames whose integration the frame budget skipped
+	// Static metric buffer record of this crossing (MODEL.md section 13), logged when the crossing ends.
+	bool braced = false;
+	double s_min = 1.0;
+	double demand_peak = 0.0;
+	double capacity = 0.0;
+	double hull_damage = 0.0;
+	alc::Vec3 shove;                  // displacement against the Newtonian step, summed over the crossing
+	double orbital_applied_peak = 0.0;   // largest |orbital impulse| given to the hull in a frame while braced (hull radii x speed)
+	double orbital_anchor_peak = 0.0;    // the same sum with every cell taking the hull's change at its anchor, for comparison
+};
+
+// The interior directions that carried a light to the hull on the previous frame (warm start of the next solve).
+struct AlcubierreLightTrack {
+	alc::Vec3 root[2];
+	bool have[2] = {false, false};
+	bool searched = false;
+	int next_seed = 0;
+};
+
+// ---- Worker jobs ---------------------------------------------------------------------------------
+// The lattice and the interior lighting are solved on worker threads from a snapshot of plain data. A job owns its
+// input, its warm-start state and its output. The main thread touches a job only while its batch is not in flight
+// (it fills the input and submits), or after the batch is done (it reads the output). The workers use only
+// alcubierre:: math and the job's own members.
+
+namespace aw = alcubierre_workers;
+
+// Result age bound: the displayed result is never older than this many frames.
+static constexpr int ALCUBIERRE_MAX_RESULT_AGE = 2;
+// A job that has run this long without finishing is waited for: the shown results would otherwise keep ageing.
+static constexpr std::uint64_t ALCUBIERRE_JOB_STALL_US = 250000;
+static constexpr int ALCUBIERRE_FIRST_SOLVE_PASSES = 8;
+
+struct AlcubierreImageState {
+	bool have = false;
+	alc::Vec3 dir;
+	alc::Vec3 displacement;  // apparent position minus true position at the solve
+	alc::Vec3 rate;          // displacement change per field second between the last two solves
+	double clock = 0.0;      // field clock of the solve
+	double g = 1.0;
+	double apparent_distance = 0.0;
+};
+
+struct AlcubierreLatticeJob {
+	// Input.
+	alc::Field field;
+	alc::Frame body;
+	double clock = 0.0;
+	alc::Vec3 observer;
+	alc::Vec3 drift_shift;
+	alc::Vec3 box_min;
+	alc::Vec3 box_max;
+	alc::Vec3 right;
+	alc::Vec3 up;
+	alc::Vec3 forward;
+	alc::Vec3 center_lab;
+	double hull_exist_min = -1.0e9;
+	int frame = 0;
+	bool cold = false;   // no earlier solve to warm-start from: every point searches for its images now
+	alc::TraceOptions options;
+	// Results of the last harvested job (read by the workers as warm starts) and of the running one.
+	std::array<AlcubierreImageState, ALCUBIERRE_LATTICE_MAX> previous[ALCUBIERRE_IMAGE_SETS];
+	std::array<AlcubierreImageState, ALCUBIERRE_LATTICE_MAX> next[ALCUBIERRE_IMAGE_SETS];
+	std::atomic<std::uint64_t> work_us{0};
+	aw::Batch batch;
+	bool in_flight = false;
+	bool have_results = false;   // previous holds a solve that may be shown
+	bool ever_solved = false;
+	int submitted_frame = 0;
+	std::uint64_t submitted_us = 0;
+};
+
+struct AlcubierreLightSource {
+	alc::Vec3 direction;   // from the bubble centre toward the light, world axes
+	alc::Vec3 color;       // colour times intensity, as the engine hands it to a shader
+};
+
+struct AlcubierreLightRoot {
+	alc::Vec3 direction;   // interior direction the light reaches the hull from
+	double g = 1.0;        // frequency ratio of that light at the hull
+	double magnification = 1.0;
+	bool found = false;
+};
+
+struct AlcubierreLightJob {
+	// Input.
+	alc::Field field;
+	double clock = 0.0;
+	alc::Vec3 centre;
+	alc::TraceOptions options;
+	int source_count = 0;
+	AlcubierreLightSource sources[ALCUBIERRE_LIGHT_SOURCES_MAX];
+	int held_source_count = 0;
+	AlcubierreLightSource held_sources[ALCUBIERRE_LIGHT_SOURCES_MAX];
+	bool search[ALCUBIERRE_LIGHT_SOURCES_MAX] = {};
+	int ambient_first = 0;
+	int ambient_count = 0;
+	// Warm-start state, worker-owned while the job is in flight.
+	AlcubierreLightTrack tracks[ALCUBIERRE_LIGHT_SOURCES_MAX];
+	// Output.
+	AlcubierreLightRoot roots[ALCUBIERRE_LIGHT_SOURCES_MAX][2];
+	int root_count[ALCUBIERRE_LIGHT_SOURCES_MAX] = {};
+	std::array<float, ALCUBIERRE_AMBIENT_DIRECTIONS> ambient_luminance{};
+	std::atomic<int> traces{0};
+	aw::Batch batch;
+	bool in_flight = false;
+	bool have_results = false;
+	int submitted_frame = 0;
+	std::uint64_t submitted_us = 0;
+	// Harvested copy used to compose the hull lights.
+	AlcubierreLightRoot held_roots[ALCUBIERRE_LIGHT_SOURCES_MAX][2];
+	int held_count[ALCUBIERRE_LIGHT_SOURCES_MAX] = {};
+	int ambient_cursor = 0;
+	bool ambient_seeded = false;
+};
+
+struct AlcubierreTransit {
+	int id = 0;
+	alc::Field field;                 // field frame: the frame moving with the pre-transit drift
+	alc::Frame body;
+	matrix heading = vmd_identity_matrix;
+	vec3d drift = vmd_zero_vector;
+	bool finish_after_mechanics = false; // the endpoint has been reached; interception and tide still have priority
+	double ref_time = 0;              // lab position = field position + drift * (clock - ref_time)
+	double clock = 0;
+	double previous_clock = 0;        // field clock of the previous frame, the start of the current interval
+	double leg_end = 0;               // clock at which the gameplay leg completes
+	double despawn_clock = 0;
+	double tail_cap = 0;              // departure: render cap after despawn
+	bool arriving = false;
+	object_h solid_contact; // assigned by ordinary collision processing, consumed after it
+	bool ship_active = true;
+	float hull_radius = 0.0f;
+	double hull_exist_min = -1.0e9;   // arrivals: the hull does not exist before the transit starts
+	SCP_vector<object_h> members;
+	object_h bubble;
+	SCP_vector<AlcubierreProxyPart> proxies;
+	SCP_vector<AlcubierreCrossing> crossings;
+	AlcubierreHullOptics optics[ALCUBIERRE_IMAGE_SETS];     // one lattice per image branch
+	std::unique_ptr<AlcubierreLatticeJob> lattice_job;
+	std::unique_ptr<AlcubierreLightJob> light_job;
+	float ambient_scale = 1.0f;       // mean luminance of M(g) over the interior directions
+	double apparent_distance = 1.0e30;
+	int dark_frames = 0;
+	bool optics_solved = false;
+	bool culled = false;
+	double plume_heat = -1.0;         // remaining nozzle heat, 0 to 1; negative until first read
+	double plume_clock = 0;
+	bool dropout_logged = false;      // the dropout of an arrival that has no Alcubierre warp-in to abort was logged
+};
+
+static SCP_vector<std::unique_ptr<AlcubierreTransit>> Alcubierre_transits;
+// An early dropout still has a real swept prefix for this collision pass.
+static SCP_vector<object_h> Alcubierre_released_this_frame;
+static int Alcubierre_next_id = 1;
+
+// Static metric buffer state (MODEL.md section 13).
+constexpr double ALCUBIERRE_BUFFER_NEVER = 1.0e9;
+
+struct AlcubierreBufferSample {
+	double time = 0.0;
+	vec3d position = vmd_zero_vector;
+};
+
+struct AlcubierreBufferState {
+	object_h object;
+	std::uint64_t subsystem_generation = 0;
+	std::uint64_t brace_epoch = 0;
+	bool braced = false;
+	bool auto_brace = true;
+	bool auto_explicit = false;                // set through the sexp: the ship's own choice overrides the player option
+	double t_on = ALCUBIERRE_BUFFER_NEVER;     // mission seconds of the brace (never: not braced yet)
+	double t_off = ALCUBIERRE_BUFFER_NEVER;    // mission seconds of the release
+	double lockout_until = -ALCUBIERRE_BUFFER_NEVER;
+	double cooldown_until = -ALCUBIERRE_BUFFER_NEVER;   // no new brace before this (+Cooldown after every end)
+	SCP_vector<int> blocked_transits;          // transits whose wall was on the hull when the last brace ended
+	bool nonfinite_logged = false;
+	SCP_vector<int> refusals_logged;           // 4 * transit id + reason of the predicted walls whose refused brace was logged
+	double strength = 1.0;                     // s of the last frame, before the ramp
+	double demand = 0.0;                       // total demand of the last frame at strength 1
+	double demand_peak = 0.0;
+	double flow_peak = 0.0;                    // largest matched flow |u| / c over the brace
+	bool overloaded = false;
+	double overload_paid = 0.0;                // fraction of the engine subsystem already damaged
+	SCP_vector<AlcubierreBufferSample> history;
+};
+
+static SCP_vector<AlcubierreBufferState> Alcubierre_buffers;
+static SCP_vector<int> Alcubierre_engineless_logged;   // signatures of the ships whose refused brace was logged
+static double Alcubierre_next_prediction = 0.0;
+static int Alcubierre_tide_cells_used = 0;             // cells integrated in this frame
+static int Alcubierre_tide_deferred = 0;               // cells the budget skipped in this frame
+static int Alcubierre_tide_first_deferred = -1;        // signature of the first object with a skipped cell in this frame
+static int Alcubierre_tide_resume = -1;                // the object that starts the budget in this frame (the one skipped first before)
+static int Alcubierre_tide_transit_used = 0;           // cells integrated for the transit being processed
+static int Alcubierre_tide_transit_limit = 0;          // most cells that transit may integrate in this frame
+static int Alcubierre_tide_transit_deferred = 0;       // cells of that transit the budget skipped
+static unsigned Alcubierre_tide_rotation = 0;          // frames of a short budget so far: the order of the transits is turned by it
+static bool Alcubierre_tide_pressure = false;          // the budget skipped cells in the last frame
+static double Alcubierre_catchup_dropped = 0.0;        // seconds of reach beyond the catch-up cap in this frame
+static double Alcubierre_fixed_clock = 0.0;            // ALCUBIERRE_FIXED_DT: the clock of the buffer, one step per frame
+
+// ALCUBIERRE_FIXED_DT (alcubierre_render.h): the step of the transit clocks, the mechanics and the buffer clock in a frame,
+// instead of the frame time. Single player only.
+static double alcubierre_active_fixed_step()
+{
+	return (Game_mode & GM_MULTIPLAYER) ? 0.0 : alcubierre_fixed_step();
+}
+
+static float alcubierre_step_for(float frametime)
+{
+	const double fixed = alcubierre_active_fixed_step();
+	return (fixed > 0.0 && frametime > 0.0f) ? static_cast<float>(fixed) : frametime;
+}
+
+std::uint64_t alcubierre_thread_cycles()
+{
+#ifdef _WIN32
+	ULONG64 cycles = 0;
+	return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? static_cast<std::uint64_t>(cycles) : 0;
+#else
+	return 0;
+#endif
+}
+
+static AlcubierreTransit* alcubierre_find(int id)
+{
+	for (auto& transit : Alcubierre_transits) {
+		if (transit->id == id) {
+			return transit.get();
+		}
+	}
+	return nullptr;
+}
+
+static alc::Vec3 alcubierre_drift_shift(const AlcubierreTransit& transit)
+{
+	return alcubierre_to_vec(transit.drift) * (transit.clock - transit.ref_time);
+}
+
+static vec3d alcubierre_lab_center(const AlcubierreTransit& transit)
+{
+	return alcubierre_to_vec3d(alc::center(transit.field.trajectory, transit.clock) + alcubierre_drift_shift(transit));
+}
+
+static void alcubierre_notify_transition(object* source, bool arriving, bool forming)
+{
+	if (OnAlcubierreWarpPulse->isActive()) {
+		OnAlcubierreWarpPulse->run(scripting::hooks::ShipSourceConditions{&Ships[source->instance]},
+			scripting::hook_param_list(scripting::hook_param("Self", 'o', source),
+				scripting::hook_param("Arriving", 'b', arriving), scripting::hook_param("Forming", 'b', forming)));
+	}
+}
+
+static void alcubierre_clear_proxies(AlcubierreTransit& transit)
+{
+	for (auto& part : transit.proxies) {
+		if (part.model_instance_num >= 0) {
+			model_delete_instance(part.model_instance_num);
+		}
+	}
+	transit.proxies.clear();
+}
+
+static std::unique_ptr<aw::Pool> Alcubierre_pool;
+
+// Workers run below normal priority so a solve never takes a core from the render thread; ALCUBIERRE_WORKER_PRIORITY=0
+// keeps normal priority.
+static void alcubierre_worker_init()
+{
+#ifdef _WIN32
+	const char* text = std::getenv("ALCUBIERRE_WORKER_PRIORITY");
+	if (text == nullptr || std::atoi(text) != 0) {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	}
+#endif
+}
+
+// Half of hardware_concurrency() workers, at least one; ALCUBIERRE_WORKERS overrides it (0 solves on the calling thread).
+static aw::Pool& alcubierre_pool()
+{
+	if (!Alcubierre_pool) {
+		constexpr long max_workers = 64;
+		int workers = static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 2, 1u,
+			static_cast<unsigned>(max_workers)));
+		if (const char* text = std::getenv("ALCUBIERRE_WORKERS")) {
+			char* end = nullptr;
+			const long requested = std::strtol(text, &end, 10);
+			if (end != text && *end == '\0') {
+				workers = static_cast<int>(std::clamp(requested, 0L, max_workers));
+			}
+		}
+		Alcubierre_pool = std::make_unique<aw::Pool>(workers, alcubierre_worker_init);
+	}
+	return *Alcubierre_pool;
+}
+
+// Waits until no batch of this transit is running.
+static void alcubierre_finish_jobs(AlcubierreTransit& transit)
+{
+	if (transit.lattice_job && transit.lattice_job->in_flight) {
+		alcubierre_pool().wait(transit.lattice_job->batch);
+		transit.lattice_job->in_flight = false;
+	}
+	if (transit.light_job && transit.light_job->in_flight) {
+		alcubierre_pool().wait(transit.light_job->batch);
+		transit.light_job->in_flight = false;
+	}
+}
+
+static void alcubierre_log_crossing(const AlcubierreCrossing& crossing);
+
+static void alcubierre_remove_transit(int id)
+{
+	for (auto it = Alcubierre_transits.begin(); it != Alcubierre_transits.end(); ++it) {
+		if ((*it)->id != id) {
+			continue;
+		}
+		for (const auto& crossing : (*it)->crossings) {
+			alcubierre_log_crossing(crossing);
+		}
+		alcubierre_finish_jobs(**it);
+		alcubierre_clear_proxies(**it);
+		if (auto* bubble = (*it)->bubble.objp_or_null()) {
+			fireball_alcubierre_release(bubble);
+		}
+		Alcubierre_transits.erase(it);
+		return;
+	}
+}
+
+void shipfx_alcubierre_reset()
+{
+	for (auto& transit : Alcubierre_transits) {
+		alcubierre_finish_jobs(*transit);
+		alcubierre_clear_proxies(*transit);
+	}
+	Alcubierre_transits.clear();
+	Alcubierre_released_this_frame.clear();
+	Alcubierre_pool.reset();
+	Alcubierre_buffers.clear();
+	Alcubierre_engineless_logged.clear();
+	Alcubierre_next_prediction = 0.0;
+	Alcubierre_fixed_clock = 0.0;
+	Alcubierre_tide_resume = -1;
+	Alcubierre_tide_rotation = 0;
+	Alcubierre_tide_pressure = false;
+}
+
+// ---- Hull image (MODEL.md section 6) ---------------------------------------------------------
+
+// Half-extents of the view frustum at unit depth, read from the projection matrix the scene is drawn with (the
+// projection takes the field of view as the vertical one and widens it by the aspect ratio).
+static void alcubierre_view_tangents(double& tan_x, double& tan_y)
+{
+	const float* projection = gr_projection_matrix.a1d;
+	tan_x = (1.0 + std::fabs(projection[8])) / std::max(1.0e-6, static_cast<double>(std::fabs(projection[0])));
+	tan_y = (1.0 + std::fabs(projection[9])) / std::max(1.0e-6, static_cast<double>(std::fabs(projection[5])));
+}
+
+struct AlcubierreFrustum {
+	vec3d eye;
+	matrix orient;
+	double tan_x;
+	double tan_y;
+};
+
+static AlcubierreFrustum alcubierre_camera_frustum()
+{
+	AlcubierreFrustum frustum;
+	frustum.eye = Eye_position;
+	frustum.orient = Eye_matrix;
+	alcubierre_view_tangents(frustum.tan_x, frustum.tan_y);
+	return frustum;
+}
+
+// True when a sphere around the point is beyond one of the frustum planes.
+static bool alcubierre_sphere_outside(const AlcubierreFrustum& frustum, const vec3d& point, double radius)
+{
+	vec3d rel;
+	vm_vec_sub(&rel, &point, &frustum.eye);
+	const double x = vm_vec_dot(&rel, &frustum.orient.vec.rvec);
+	const double y = vm_vec_dot(&rel, &frustum.orient.vec.uvec);
+	const double z = vm_vec_dot(&rel, &frustum.orient.vec.fvec);
+	const double slack_x = radius * std::sqrt(1.0 + frustum.tan_x * frustum.tan_x);
+	const double slack_y = radius * std::sqrt(1.0 + frustum.tan_y * frustum.tan_y);
+	return z < -radius || x - frustum.tan_x * z > slack_x || -x - frustum.tan_x * z > slack_x ||
+		y - frustum.tan_y * z > slack_y || -y - frustum.tan_y * z > slack_y;
+}
+
+// Conservative: true only when the swept bubble (now and over the history window) is outside the view. The
+// margin covers the hull image being displaced from the true position by retardation.
+static bool alcubierre_swept_bubble_outside(const AlcubierreTransit& transit, const AlcubierreFrustum& frustum)
+{
+	const double r_out = transit.field.shape.outer();
+	const vec3d now = alcubierre_to_vec3d(alc::center(transit.field.trajectory, transit.clock) + alcubierre_drift_shift(transit));
+	const double t_old = transit.clock - alc::kHistoryWindow;
+	const vec3d old = alcubierre_to_vec3d(alc::center(transit.field.trajectory, t_old) +
+		alcubierre_to_vec(transit.drift) * (t_old - transit.ref_time));
+	vec3d mid;
+	vm_vec_avg(&mid, &now, &old);
+	const double reach = std::max(vm_vec_dist(&frustum.eye, &now), vm_vec_dist(&frustum.eye, &old));
+	const double margin = r_out + ALCUBIERRE_CULL_MARGIN + 0.1 * reach + 0.5 * vm_vec_dist(&now, &old);
+	// The segment is outside when its midpoint is beyond a plane by more than half its length; all three
+	// spheres are then beyond that plane and so is every point between them.
+	return alcubierre_sphere_outside(frustum, now, margin) && alcubierre_sphere_outside(frustum, old, margin) &&
+		alcubierre_sphere_outside(frustum, mid, margin);
+}
+
+// A rootless lattice point retries the full seed search only on a stagger.
+static bool alcubierre_reseed_due(int index, int frame)
+{
+	return (frame + index) % ALCUBIERRE_RESEED_PERIOD == 0;
+}
+
+// The lattice samples are displacements from the true body points, so a stale lattice still follows the hull.
+static void alcubierre_update_optics_pose(AlcubierreTransit& transit)
+{
+	for (auto& optics : transit.optics) {
+		optics.transit_id = transit.id;
+		optics.center = alcubierre_lab_center(transit);
+		optics.right = transit.heading.vec.rvec;
+		optics.up = transit.heading.vec.uvec;
+		optics.forward = transit.heading.vec.fvec;
+	}
+}
+
+// Body-frame position of lattice point `index`.
+static alc::Vec3 alcubierre_lattice_body_point(const AlcubierreLatticeJob& job, int index)
+{
+	const int iz = index % ALCUBIERRE_LATTICE_Z;
+	const int iy = (index / ALCUBIERRE_LATTICE_Z) % ALCUBIERRE_LATTICE_Y;
+	const int ix = index / (ALCUBIERRE_LATTICE_Z * ALCUBIERRE_LATTICE_Y);
+	const double fx = static_cast<double>(ix) / (ALCUBIERRE_LATTICE_X - 1);
+	const double fy = static_cast<double>(iy) / (ALCUBIERRE_LATTICE_Y - 1);
+	const double fz = static_cast<double>(iz) / (ALCUBIERRE_LATTICE_Z - 1);
+	return {job.box_min.x + (job.box_max.x - job.box_min.x) * fx,
+		job.box_min.y + (job.box_max.y - job.box_min.y) * fy,
+		job.box_min.z + (job.box_max.z - job.box_min.z) * fz};
+}
+
+static int Alcubierre_two_image_points = 0;            // lattice points that had both images, since the last log
+static int Alcubierre_solved_points = 0;               // lattice points solved, since the last log
+
+// True when two solutions are the same image of the point.
+static bool alcubierre_same_image(const alc::ImageSolution& a, const alc::ImageSolution& b)
+{
+	return a.found && b.found &&
+		std::acos(std::clamp(alc::dot(a.view_dir, b.view_dir), -1.0, 1.0)) < ALCUBIERRE_BRANCH_MERGE_ANGLE;
+}
+
+// Direction of an adjacent lattice point's image on this branch from the previous solve, or false when none of the
+// adjacent points had one.
+static bool alcubierre_neighbour_direction(const AlcubierreLatticeJob& job, int set, int index, alc::Vec3& direction)
+{
+	const int iz = index % ALCUBIERRE_LATTICE_Z;
+	const int iy = (index / ALCUBIERRE_LATTICE_Z) % ALCUBIERRE_LATTICE_Y;
+	const int ix = index / (ALCUBIERRE_LATTICE_Z * ALCUBIERRE_LATTICE_Y);
+	const int stride[3] = {ALCUBIERRE_LATTICE_Z * ALCUBIERRE_LATTICE_Y, ALCUBIERRE_LATTICE_Z, 1};
+	const int at[3] = {ix, iy, iz};
+	const int size[3] = {ALCUBIERRE_LATTICE_X, ALCUBIERRE_LATTICE_Y, ALCUBIERRE_LATTICE_Z};
+	for (int axis = 2; axis >= 0; --axis) {
+		for (int side = -1; side <= 1; side += 2) {
+			const int moved = at[axis] + side;
+			if (moved < 0 || moved >= size[axis]) {
+				continue;
+			}
+			const AlcubierreImageState& state = job.previous[set][index + side * stride[axis]];
+			if (state.have) {
+				direction = state.dir;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Each lattice point follows up to two image branches. A branch continues from its last direction; a branch
+// that stops converging is gone (a pair meeting at a fold), and a root that appears is picked up by the
+// neighbour direction or the periodic seed search (a pair born at a fold). Nothing fades.
+static void alcubierre_find_point_images(const AlcubierreLatticeJob& job, int index, const alc::Vec3& y,
+	alc::ImageSolution (&image)[ALCUBIERRE_IMAGE_SETS])
+{
+	const double t = job.clock;
+	for (int set = 0; set < ALCUBIERRE_IMAGE_SETS; ++set) {
+		if (!job.previous[set][index].have) {
+			continue;
+		}
+		image[set] = alc::solve_image(job.field, job.body, t, job.observer, y, job.previous[set][index].dir, job.options);
+	}
+	if (alcubierre_same_image(image[0], image[1])) {
+		image[1] = alc::ImageSolution();
+	}
+	for (int set = 0; set < ALCUBIERRE_IMAGE_SETS; ++set) {
+		alc::Vec3 neighbour;
+		if (image[set].found || !alcubierre_neighbour_direction(job, set, index, neighbour)) {
+			continue;
+		}
+		const alc::ImageSolution trial = alc::solve_image(job.field, job.body, t, job.observer, y, neighbour, job.options);
+		if (trial.found && !alcubierre_same_image(trial, image[1 - set])) {
+			image[set] = trial;
+		}
+	}
+	const bool has_image = image[0].found || image[1].found;
+	const bool search_due = job.cold || (has_image ? (job.frame + index) % ALCUBIERRE_SECOND_IMAGE_RESEED_PERIOD == 0 :
+		alcubierre_reseed_due(index, job.frame));
+	if ((!image[0].found || !image[1].found) && search_due) {
+		const alc::Vec3* hint = job.previous[0][index].have ? &job.previous[0][index].dir :
+			(job.previous[1][index].have ? &job.previous[1][index].dir : nullptr);
+		const std::vector<alc::ImageSolution> all = alc::solve_images(job.field, job.body, t, job.observer, y, hint,
+			ALCUBIERRE_IMAGE_SETS, job.options);
+		for (const auto& root : all) {
+			if (alcubierre_same_image(root, image[0]) || alcubierre_same_image(root, image[1])) {
+				continue;
+			}
+			const int set = image[0].found ? 1 : 0;
+			if (!image[set].found) {
+				image[set] = root;
+			}
+		}
+	}
+}
+
+static void alcubierre_store_point_image(AlcubierreLatticeJob& job, int set, int index, const alc::Vec3& y,
+	const alc::ImageSolution& image)
+{
+	AlcubierreImageState& out = job.next[set][index];
+	const AlcubierreImageState& before = job.previous[set][index];
+	out = AlcubierreImageState();
+	if (!(image.found && image.t_emit >= job.hull_exist_min && std::isfinite(image.apparent_distance))) {
+		return;
+	}
+	const alc::Vec3 apparent = job.observer + image.view_dir * image.apparent_distance + job.drift_shift;
+	const alc::Vec3 truth = job.center_lab + job.right * y.x + job.up * y.y + job.forward * y.z;
+	const alc::Vec3 displacement = apparent - truth;
+	const double interval = job.clock - before.clock;
+	const alc::Vec3 change = displacement - before.displacement;
+	const bool smooth = before.have && interval > 1.0e-4 && interval < ALCUBIERRE_MAX_EXTRAPOLATION &&
+		alc::length(change) < ALCUBIERRE_MAX_EXTRAPOLATION_JUMP * image.apparent_distance;
+	out.have = true;
+	out.dir = image.view_dir;
+	out.displacement = displacement;
+	out.rate = smooth ? change * (1.0 / interval) : alc::Vec3{0.0, 0.0, 0.0};
+	out.clock = job.clock;
+	out.g = std::clamp(image.g, 1.0 / 64.0, 64.0);
+	out.apparent_distance = image.apparent_distance;
+}
+
+// Worker item: both image branches of one lattice point.
+static void alcubierre_lattice_item(void* context, int index)
+{
+	auto& job = *static_cast<AlcubierreLatticeJob*>(context);
+	const auto start = std::chrono::steady_clock::now();
+	const alc::Vec3 y = alcubierre_lattice_body_point(job, index);
+	alc::ImageSolution image[ALCUBIERRE_IMAGE_SETS];
+	alcubierre_find_point_images(job, index, y, image);
+	for (int set = 0; set < ALCUBIERRE_IMAGE_SETS; ++set) {
+		alcubierre_store_point_image(job, set, index, y, image[set]);
+	}
+	const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+	job.work_us.fetch_add(static_cast<std::uint64_t>(elapsed.count()), std::memory_order_relaxed);
+}
+
+static AlcubierreLatticeJob& alcubierre_lattice_job(AlcubierreTransit& transit)
+{
+	if (!transit.lattice_job) {
+		transit.lattice_job = std::make_unique<AlcubierreLatticeJob>();
+	}
+	return *transit.lattice_job;
+}
+
+static bool alcubierre_prev_have(const AlcubierreTransit& transit, int set, int index)
+{
+	return transit.lattice_job && transit.lattice_job->previous[set][index].have;
+}
+
+static alc::Vec3 alcubierre_prev_dir(const AlcubierreTransit& transit, int set, int index)
+{
+	return transit.lattice_job->previous[set][index].dir;
+}
+
+// A point that was not re-solved this frame is shown at its last solved displacement carried forward along the rate
+// at which that displacement was changing, so that a result that is a frame or two old does not lag the hull.
+static void alcubierre_extrapolate_samples(AlcubierreTransit& transit)
+{
+	if (!transit.lattice_job) {
+		return;
+	}
+	const AlcubierreLatticeJob& job = *transit.lattice_job;
+	if (job.in_flight && !job.have_results) {
+		// The first solve is still writing the directions on a worker.
+		for (auto& set : transit.optics) {
+			for (vec4& sample : set.samples) {
+				sample.xyzw.x = sample.xyzw.y = sample.xyzw.z = sample.xyzw.w = 0.0f;
+			}
+		}
+		return;
+	}
+	for (int set = 0; set < ALCUBIERRE_IMAGE_SETS; ++set) {
+		for (int index = 0; index < ALCUBIERRE_LATTICE_MAX; ++index) {
+			vec4& sample = transit.optics[set].samples[index];
+			const AlcubierreImageState& state = job.previous[set][index];
+			if (!state.have) {
+				sample.xyzw.x = sample.xyzw.y = sample.xyzw.z = sample.xyzw.w = 0.0f;
+				continue;
+			}
+			const double age = std::clamp(transit.clock - state.clock, 0.0, ALCUBIERRE_MAX_EXTRAPOLATION);
+			const alc::Vec3 shown = state.displacement + state.rate * age;
+			sample.xyzw.x = static_cast<float>(shown.x);
+			sample.xyzw.y = static_cast<float>(shown.y);
+			sample.xyzw.z = static_cast<float>(shown.z);
+			sample.xyzw.w = static_cast<float>(state.g);
+		}
+	}
+}
+
+static std::uint64_t Alcubierre_job_latency_us = 0;   // submit to harvest, summed since the last log
+static std::uint64_t Alcubierre_job_work_us = 0;      // worker CPU time, summed since the last log
+static int Alcubierre_job_count = 0;
+
+// The results of a finished lattice job become the shown lattice.
+static void alcubierre_harvest_lattice(AlcubierreTransit& transit)
+{
+	AlcubierreLatticeJob& job = *transit.lattice_job;
+	job.in_flight = false;
+	job.previous[0] = job.next[0];
+	job.previous[1] = job.next[1];
+	job.have_results = true;
+	job.ever_solved = true;
+	Alcubierre_job_latency_us += timer_get_microseconds() - job.submitted_us;
+	Alcubierre_job_work_us += job.work_us.exchange(0, std::memory_order_relaxed);
+	++Alcubierre_job_count;
+
+	for (int index = 0; index < ALCUBIERRE_LATTICE_MAX; ++index) {
+		++Alcubierre_solved_points;
+		Alcubierre_two_image_points += (job.previous[0][index].have && job.previous[1][index].have) ? 1 : 0;
+	}
+	const int centre = ALCUBIERRE_LATTICE_MAX / 2;
+	const int set = job.previous[0][centre].have ? 0 : 1;
+	transit.apparent_distance = job.previous[set][centre].have ? job.previous[set][centre].apparent_distance : 1.0e30;
+}
+
+static void alcubierre_fill_lattice_job(AlcubierreTransit& transit, AlcubierreLatticeJob& job, const vec3d& eye, int frame)
+{
+	job.drift_shift = alcubierre_drift_shift(transit);
+	job.observer = alcubierre_to_vec(eye) - job.drift_shift;
+	job.options.wall_step = ALCUBIERRE_IMAGE_WALL_STEP;
+	job.options.max_steps = ALCUBIERRE_LATTICE_MAX_STEPS;
+	job.frame = frame;
+	job.cold = !job.have_results;
+	job.field = transit.field;
+	job.body = transit.body;
+	job.clock = transit.clock;
+	job.hull_exist_min = transit.hull_exist_min;
+	const auto& optics = transit.optics[0];
+	job.box_min = alcubierre_to_vec(optics.box_min);
+	job.box_max = alcubierre_to_vec(optics.box_max);
+	job.right = alcubierre_to_vec(transit.heading.vec.rvec);
+	job.up = alcubierre_to_vec(transit.heading.vec.uvec);
+	job.forward = alcubierre_to_vec(transit.heading.vec.fvec);
+	job.center_lab = alcubierre_to_vec(optics.center);
+}
+
+// Lattice points that have an image on either branch.
+static int alcubierre_covered_points(const AlcubierreLatticeJob& job)
+{
+	int covered = 0;
+	for (int index = 0; index < ALCUBIERRE_LATTICE_MAX; ++index) {
+		covered += (job.previous[0][index].have || job.previous[1][index].have) ? 1 : 0;
+	}
+	return covered;
+}
+
+// One pass over the whole lattice on the calling thread: each point searches from what the last pass found for it
+// and its neighbours, and the pass becomes the directions the next one starts from.
+static void alcubierre_lattice_pass(AlcubierreLatticeJob& job)
+{
+	for (int index = 0; index < ALCUBIERRE_LATTICE_MAX; ++index) {
+		alcubierre_lattice_item(&job, index);
+	}
+	job.previous[0] = job.next[0];
+	job.previous[1] = job.next[1];
+}
+
+// The first solve of a transit has no earlier directions to start from. It runs on one worker as a single item: a
+// cold pass, then further passes over the whole lattice, each starting from the directions the last one found for
+// the point and its neighbours, until a pass finds no more points. The main thread does not wait for it; the hull
+// is first shown when the item has finished.
+static void alcubierre_settle_item(void* context, int /*index*/)
+{
+	auto& job = *static_cast<AlcubierreLatticeJob*>(context);
+	alcubierre_lattice_pass(job);
+	job.cold = false;
+	for (int pass = 0; pass < ALCUBIERRE_FIRST_SOLVE_PASSES; ++pass) {
+		const int covered = alcubierre_covered_points(job);
+		alcubierre_lattice_pass(job);
+		if (alcubierre_covered_points(job) <= covered) {
+			break;
+		}
+	}
+}
+
+static void alcubierre_submit_lattice(AlcubierreTransit& transit, AlcubierreLatticeJob& job, const vec3d& eye, int frame)
+{
+	alcubierre_fill_lattice_job(transit, job, eye, frame);
+	job.submitted_frame = frame;
+	job.submitted_us = timer_get_microseconds();
+	job.in_flight = true;
+	job.batch.run = job.cold ? alcubierre_settle_item : alcubierre_lattice_item;
+	job.batch.context = &job;
+	job.batch.count = job.cold ? 1 : ALCUBIERRE_LATTICE_MAX;
+	alcubierre_pool().submit(job.batch);
+}
+
+static int Alcubierre_paused_frames = 0;        // lattice solves called while the game was paused
+static int Alcubierre_paused_submissions = 0;   // jobs submitted during those frames (a first solve is the only reason)
+
+static void alcubierre_note_paused_frame()
+{
+	++Alcubierre_paused_frames;
+	if (Alcubierre_paused_frames % 60 == 0) {
+		alcubierre_trace("paused: %d frames, %d lattice jobs submitted while paused\n", Alcubierre_paused_frames, Alcubierre_paused_submissions);
+	}
+}
+
+static bool alcubierre_job_stalled(std::uint64_t submitted_us)
+{
+	return timer_get_microseconds() - submitted_us >= ALCUBIERRE_JOB_STALL_US;
+}
+
+// Takes the lattice job if it has finished and starts the next one from the current camera and clock; it does not wait
+// for a job that is still running unless that job has stalled.
+// `force_fresh` drops the old results (the transit was out of view) so the hull is drawn only from a new solve.
+static void alcubierre_solve_lattice(AlcubierreTransit& transit, const vec3d& eye, int frame, bool force_fresh)
+{
+	AlcubierreLatticeJob& job = alcubierre_lattice_job(transit);
+	alcubierre_update_optics_pose(transit);
+	aw::Pool& pool = alcubierre_pool();
+	if (force_fresh) {
+		if (job.in_flight) {
+			pool.wait(job.batch);
+			job.in_flight = false;
+		}
+		job.have_results = false;
+	}
+	if (job.in_flight) {
+		// The first solve runs on a worker and the hull stays hidden until it is done. Later jobs are not waited for:
+		// the hull is drawn from the last results carried forward along their rate until the job is harvested, and the
+		// main thread blocks only on a job that has stalled.
+		if (job.have_results && alcubierre_job_stalled(job.submitted_us)) {
+			pool.wait(job.batch);
+		}
+		if (job.batch.done()) {
+			alcubierre_harvest_lattice(transit);
+		}
+	}
+	// A paused game keeps drawing the same frame: the lattice it has is the one for that frame.
+	if (!job.in_flight && !(Paused && job.have_results)) {
+		if (Paused) {
+			++Alcubierre_paused_submissions;
+		}
+		alcubierre_submit_lattice(transit, job, eye, frame);
+	}
+	if (Paused) {
+		alcubierre_note_paused_frame();
+	}
+	alcubierre_extrapolate_samples(transit);
+
+	bool any_image = false;
+	for (auto& set : transit.optics) {
+		set.any_image = false;
+		for (const vec4& sample : set.samples) {
+			set.any_image |= sample.xyzw.w > 0.0f;
+		}
+		any_image |= set.any_image;
+	}
+	transit.optics_solved = job.have_results;
+	transit.dark_frames = any_image ? 0 : transit.dark_frames + 1;
+}
+
+// Diagnostics, ALCUBIERRE_MEASURE set: how far the trilinear lattice puts a hull point from where an exact solve of
+// that point puts it, in pixels at the render resolution. Every fifth frame, 40 points spread through the hull box
+// are solved exactly and compared with the lattice (all of it, and every second plane along the long axis, which
+// is the lattice the hull used before it was refined). Points without an image on either side are not counted.
+static bool alcubierre_measure_enabled()
+{
+	static const bool enabled = std::getenv("ALCUBIERRE_MEASURE") != nullptr;
+	return enabled;
+}
+
+static double alcubierre_fraction(double value)
+{
+	return value - std::floor(value);
+}
+
+static constexpr int ALCUBIERRE_MEASURE_SHAPES = 7;
+static const int Alcubierre_measure_nodes[ALCUBIERRE_MEASURE_SHAPES][3] = {{3, 3, 9}, {5, 3, 9}, {3, 5, 9}, {3, 3, 17}, {5, 5, 9}, {5, 5, 17}, {7, 7, 9}};
+
+struct AlcubierreMeasureFrame {
+	alc::Vec3 eye;
+	alc::Vec3 observer;
+	alc::Vec3 box_min;
+	alc::Vec3 box_max;
+	alc::Vec3 center;
+	alc::Vec3 right;
+	alc::Vec3 up;
+	alc::Vec3 forward;
+	alc::TraceOptions options;
+	double pixel = 1.0;
+};
+
+// Error in pixels of a trilinear lattice of nx x ny x nz nodes, every node solved exactly now, at the box fractions
+// (fx, fy, fz). Returns a negative value when a node or the test point has no image.
+static double alcubierre_fresh_lattice_error(const AlcubierreTransit& transit, const AlcubierreMeasureFrame& frame,
+	const alc::Vec3& seed, const alc::Vec3& truth, const alc::Vec3& exact_dir, const double (&fraction)[3],
+	const int (&nodes)[3])
+{
+	int cell[3];
+	double along[3];
+	for (int axis = 0; axis < 3; ++axis) {
+		const double scaled = fraction[axis] * (nodes[axis] - 1);
+		cell[axis] = std::min(static_cast<int>(std::floor(scaled)), nodes[axis] - 2);
+		along[axis] = scaled - cell[axis];
+	}
+	alc::Vec3 shown{0.0, 0.0, 0.0};
+	for (int corner = 0; corner < 8; ++corner) {
+		const int offset[3] = {corner & 1, (corner >> 1) & 1, (corner >> 2) & 1};
+		double weight = 1.0;
+		double node_fraction[3];
+		for (int axis = 0; axis < 3; ++axis) {
+			weight *= offset[axis] ? along[axis] : 1.0 - along[axis];
+			node_fraction[axis] = static_cast<double>(cell[axis] + offset[axis]) / (nodes[axis] - 1);
+		}
+		const alc::Vec3 y{frame.box_min.x + (frame.box_max.x - frame.box_min.x) * node_fraction[0],
+			frame.box_min.y + (frame.box_max.y - frame.box_min.y) * node_fraction[1],
+			frame.box_min.z + (frame.box_max.z - frame.box_min.z) * node_fraction[2]};
+		const alc::ImageSolution node = alc::solve_image(transit.field, transit.body, transit.clock, frame.observer, y,
+			seed, frame.options);
+		if (!node.found || !std::isfinite(node.apparent_distance)) {
+			return -1.0;
+		}
+		const alc::Vec3 node_truth = frame.center + frame.right * y.x + frame.up * y.y + frame.forward * y.z;
+		shown += (frame.eye + node.view_dir * node.apparent_distance - node_truth) * weight;
+	}
+	const alc::Vec3 direction = alc::normalized(truth + shown - frame.eye);
+	return std::acos(std::clamp(alc::dot(direction, exact_dir), -1.0, 1.0)) / frame.pixel;
+}
+
+static void alcubierre_measure_interpolation(AlcubierreTransit& transit, const vec3d& eye)
+{
+	const auto& optics = transit.optics[0];
+	if (!optics.any_image) {
+		return;
+	}
+	const alc::Vec3 drift_shift = alcubierre_drift_shift(transit);
+	const alc::Vec3 observer = alcubierre_to_vec(eye) - drift_shift;
+	const alc::Vec3 box_min = alcubierre_to_vec(optics.box_min);
+	const alc::Vec3 box_max = alcubierre_to_vec(optics.box_max);
+	const alc::Vec3 right = alcubierre_to_vec(optics.right);
+	const alc::Vec3 up = alcubierre_to_vec(optics.up);
+	const alc::Vec3 forward = alcubierre_to_vec(optics.forward);
+	const alc::Vec3 center = alcubierre_to_vec(optics.center);
+	alc::TraceOptions options;
+	options.wall_step = ALCUBIERRE_IMAGE_WALL_STEP;
+	options.max_steps = ALCUBIERRE_LATTICE_MAX_STEPS;
+	const double pixel = g3_get_hfov(Proj_fov) / std::max(1, gr_screen.max_w);
+	const int steps[2] = {1, 2};
+	double total[2] = {0.0, 0.0};
+	double worst[2] = {0.0, 0.0};
+	int counted[2] = {0, 0};
+	int skipped = 0;
+	double stale_total = 0.0;
+	double shape_total[ALCUBIERRE_MEASURE_SHAPES] = {};
+	double shape_worst[ALCUBIERRE_MEASURE_SHAPES] = {};
+	int shape_counted[ALCUBIERRE_MEASURE_SHAPES] = {};
+	double stale_worst = 0.0;
+	int stale_counted = 0;
+	for (int k = 0; k < 40; ++k) {
+		const double fx = alcubierre_fraction(0.1 + k * 0.6180339887);
+		const double fy = alcubierre_fraction(0.3 + k * 0.7548776662);
+		const double fz = alcubierre_fraction(0.7 + k * 0.5698402910);
+		const alc::Vec3 y{box_min.x + (box_max.x - box_min.x) * fx, box_min.y + (box_max.y - box_min.y) * fy,
+			box_min.z + (box_max.z - box_min.z) * fz};
+		const int nearest = (static_cast<int>(std::lround(fx * (ALCUBIERRE_LATTICE_X - 1))) * ALCUBIERRE_LATTICE_Y +
+			static_cast<int>(std::lround(fy * (ALCUBIERRE_LATTICE_Y - 1)))) * ALCUBIERRE_LATTICE_Z +
+			static_cast<int>(std::lround(fz * (ALCUBIERRE_LATTICE_Z - 1)));
+		if (!alcubierre_prev_have(transit, 0, nearest)) {
+			++skipped;
+			continue;
+		}
+		const alc::ImageSolution exact = alc::solve_image(transit.field, transit.body, transit.clock, observer, y,
+			alcubierre_prev_dir(transit, 0, nearest), options);
+		if (!exact.found || !std::isfinite(exact.apparent_distance)) {
+			++skipped;
+			continue;
+		}
+		const alc::Vec3 truth = center + right * y.x + up * y.y + forward * y.z;
+		const int node_x = static_cast<int>(std::lround(fx * (ALCUBIERRE_LATTICE_X - 1)));
+		const int node_y = static_cast<int>(std::lround(fy * (ALCUBIERRE_LATTICE_Y - 1)));
+		const int node_z = static_cast<int>(std::lround(fz * (ALCUBIERRE_LATTICE_Z - 1)));
+		const alc::Vec3 node{box_min.x + (box_max.x - box_min.x) * node_x / (ALCUBIERRE_LATTICE_X - 1),
+			box_min.y + (box_max.y - box_min.y) * node_y / (ALCUBIERRE_LATTICE_Y - 1),
+			box_min.z + (box_max.z - box_min.z) * node_z / (ALCUBIERRE_LATTICE_Z - 1)};
+		const alc::ImageSolution node_exact = alc::solve_image(transit.field, transit.body, transit.clock, observer, node,
+			alcubierre_prev_dir(transit, 0, nearest), options);
+		vec3d node_apparent;
+		float node_g;
+		const alc::Vec3 node_truth = center + right * node.x + up * node.y + forward * node.z;
+		if (node_exact.found && std::isfinite(node_exact.apparent_distance) &&
+			alcubierre_displace_point(optics, alcubierre_to_vec3d(node_truth), node_apparent, node_g, 1)) {
+			const alc::Vec3 node_direction = alc::normalized(alcubierre_to_vec(node_apparent) - alcubierre_to_vec(eye));
+			const double stale_error = std::acos(std::clamp(alc::dot(node_direction, node_exact.view_dir), -1.0, 1.0)) / pixel;
+			stale_total += stale_error;
+			stale_worst = std::max(stale_worst, stale_error);
+			++stale_counted;
+		}
+		if (k % 2 == 0) {
+			AlcubierreMeasureFrame frame;
+			frame.eye = alcubierre_to_vec(eye);
+			frame.observer = observer;
+			frame.box_min = box_min;
+			frame.box_max = box_max;
+			frame.center = center;
+			frame.right = right;
+			frame.up = up;
+			frame.forward = forward;
+			frame.options = options;
+			frame.pixel = pixel;
+			const double fraction[3] = {fx, fy, fz};
+			for (int shape = 0; shape < ALCUBIERRE_MEASURE_SHAPES; ++shape) {
+				const double error = alcubierre_fresh_lattice_error(transit, frame, alcubierre_prev_dir(transit, 0, nearest), truth,
+					exact.view_dir, fraction, Alcubierre_measure_nodes[shape]);
+				if (error >= 0.0) {
+					shape_total[shape] += error;
+					shape_worst[shape] = std::max(shape_worst[shape], error);
+					++shape_counted[shape];
+				}
+			}
+		}
+		for (int variant = 0; variant < 2; ++variant) {
+			vec3d apparent;
+			float g;
+			if (!alcubierre_displace_point(optics, alcubierre_to_vec3d(truth), apparent, g, steps[variant])) {
+				continue;
+			}
+			const alc::Vec3 direction = alc::normalized(alcubierre_to_vec(apparent) - alcubierre_to_vec(eye));
+			const double error = std::acos(std::clamp(alc::dot(direction, exact.view_dir), -1.0, 1.0)) / pixel;
+			total[variant] += error;
+			worst[variant] = std::max(worst[variant], error);
+			++counted[variant];
+		}
+	}
+	alcubierre_trace("interpolation error, pixels: lattice %dx%dx%d mean %.3f worst %.3f (%d points) | every second plane (%dx%dx%d) mean %.3f worst %.3f (%d points) | lattice nodes against a fresh solve (age only) mean %.3f worst %.3f (%d nodes) | %d points had no image\n",
+		ALCUBIERRE_LATTICE_X, ALCUBIERRE_LATTICE_Y, ALCUBIERRE_LATTICE_Z, counted[0] ? total[0] / counted[0] : 0.0, worst[0],
+		counted[0], ALCUBIERRE_LATTICE_X, ALCUBIERRE_LATTICE_Y, (ALCUBIERRE_LATTICE_Z - 1) / 2 + 1,
+		counted[1] ? total[1] / counted[1] : 0.0, worst[1], counted[1], stale_counted ? stale_total / stale_counted : 0.0, stale_worst,
+		stale_counted, skipped);
+	for (int shape = 0; shape < ALCUBIERRE_MEASURE_SHAPES; ++shape) {
+		alcubierre_trace("fresh lattice %dx%dx%d mean %.3f worst %.3f (%d points)\n", Alcubierre_measure_nodes[shape][0],
+			Alcubierre_measure_nodes[shape][1], Alcubierre_measure_nodes[shape][2],
+			shape_counted[shape] ? shape_total[shape] / shape_counted[shape] : 0.0, shape_worst[shape], shape_counted[shape]);
+	}
+}
+
+// Diagnostics, ALCUBIERRE_NODE_ERROR set: every fifth frame each lattice node that has an image is solved exactly for
+// the current camera and clock and compared with the sample the hull would be drawn with. Reported as the angle
+// at the camera between the two apparent positions in pixels at the render resolution, and as the difference of g.
+// The trace line is written every 20 measured frames and holds the worst and the mean over those frames.
+struct AlcubierreNodeError {
+	double worst_px = 0.0;
+	double total_px = 0.0;
+	double worst_g = 0.0;
+	long count = 0;
+	int frames = 0;
+};
+
+static AlcubierreNodeError Alcubierre_node_error;
+
+static bool alcubierre_node_error_enabled()
+{
+	static const bool enabled = std::getenv("ALCUBIERRE_NODE_ERROR") != nullptr;
+	return enabled;
+}
+
+static void alcubierre_measure_nodes(AlcubierreTransit& transit, const vec3d& eye)
+{
+	const alc::Vec3 drift_shift = alcubierre_drift_shift(transit);
+	const alc::Vec3 observer = alcubierre_to_vec(eye) - drift_shift;
+	const alc::Vec3 eye_lab = alcubierre_to_vec(eye);
+	alc::TraceOptions options;
+	options.wall_step = ALCUBIERRE_IMAGE_WALL_STEP;
+	options.max_steps = ALCUBIERRE_LATTICE_MAX_STEPS;
+	const double pixel = g3_get_hfov(Proj_fov) / std::max(1, gr_screen.max_w);
+	const alc::Vec3 centre = alcubierre_to_vec(transit.optics[0].center);
+	const alc::Vec3 right = alcubierre_to_vec(transit.optics[0].right);
+	const alc::Vec3 up = alcubierre_to_vec(transit.optics[0].up);
+	const alc::Vec3 forward = alcubierre_to_vec(transit.optics[0].forward);
+	const alc::Vec3 box_min = alcubierre_to_vec(transit.optics[0].box_min);
+	const alc::Vec3 box_max = alcubierre_to_vec(transit.optics[0].box_max);
+	for (int set = 0; set < ALCUBIERRE_IMAGE_SETS; ++set) {
+		for (int index = 0; index < ALCUBIERRE_LATTICE_MAX; ++index) {
+			if (!alcubierre_prev_have(transit, set, index)) {
+				continue;
+			}
+			const int iz = index % ALCUBIERRE_LATTICE_Z;
+			const int iy = (index / ALCUBIERRE_LATTICE_Z) % ALCUBIERRE_LATTICE_Y;
+			const int ix = index / (ALCUBIERRE_LATTICE_Z * ALCUBIERRE_LATTICE_Y);
+			const alc::Vec3 y{box_min.x + (box_max.x - box_min.x) * ix / (ALCUBIERRE_LATTICE_X - 1),
+				box_min.y + (box_max.y - box_min.y) * iy / (ALCUBIERRE_LATTICE_Y - 1),
+				box_min.z + (box_max.z - box_min.z) * iz / (ALCUBIERRE_LATTICE_Z - 1)};
+			const alc::ImageSolution exact = alc::solve_image(transit.field, transit.body, transit.clock, observer, y,
+				alcubierre_prev_dir(transit, set, index), options);
+			if (!exact.found || !std::isfinite(exact.apparent_distance)) {
+				continue;
+			}
+			const alc::Vec3 truth = centre + right * y.x + up * y.y + forward * y.z;
+			const alc::Vec3 exact_point = observer + exact.view_dir * exact.apparent_distance + drift_shift;
+			const vec4& sample = transit.optics[set].samples[index];
+			const alc::Vec3 shown_point = truth + alc::Vec3{sample.xyzw.x, sample.xyzw.y, sample.xyzw.z};
+			const double angle = std::acos(std::clamp(alc::dot(alc::normalized(shown_point - eye_lab),
+				alc::normalized(exact_point - eye_lab)), -1.0, 1.0));
+			const double px = angle / pixel;
+			const double dg = std::fabs(static_cast<double>(sample.xyzw.w) - std::clamp(exact.g, 1.0 / 64.0, 64.0));
+			auto& e = Alcubierre_node_error;
+			e.worst_px = std::max(e.worst_px, px);
+			e.total_px += px;
+			e.worst_g = std::max(e.worst_g, dg);
+			++e.count;
+		}
+	}
+	auto& e = Alcubierre_node_error;
+	if (++e.frames >= 20) {
+		alcubierre_trace("node error: worst %.4f px mean %.4f px worst dg %.5f over %ld nodes\n", e.worst_px,
+			e.count ? e.total_px / e.count : 0.0, e.worst_g, e.count);
+		e = AlcubierreNodeError();
+	}
+}
+
+struct AlcubierreTiming {
+	double total_us = 0.0;
+	double worst_us = 0.0;
+	int frames = 0;
+};
+
+static void alcubierre_record_timing(AlcubierreTiming& timing, const char* label, double elapsed_us)
+{
+	if (!ALCUBIERRE_TIMING_LOG) {
+		return;
+	}
+	timing.total_us += elapsed_us;
+	timing.worst_us = std::max(timing.worst_us, elapsed_us);
+	if (++timing.frames >= ALCUBIERRE_TIMING_PERIOD) {
+		alcubierre_trace("timing %s mean %.3f ms worst %.3f ms over %d frames\n", label,
+			timing.total_us / timing.frames / 1000.0, timing.worst_us / 1000.0, timing.frames);
+		timing = AlcubierreTiming();
+	}
+}
+
+static AlcubierreTiming Alcubierre_lattice_timing;
+static AlcubierreTiming Alcubierre_process_timing;
+static AlcubierreTiming Alcubierre_frame_timing;
+static std::uint64_t Alcubierre_previous_frame_us = 0;
+
+static bool alcubierre_field_quiet(const AlcubierreTransit& transit);
+static bool alcubierre_uses_normal_pipeline(const AlcubierreTransit& transit);
+
+// ALCUBIERRE_PASS_LOG: one trace line per transit and frame with the pass its ship is drawn in and its interior lighting.
+static const bool Alcubierre_pass_log = std::getenv("ALCUBIERRE_PASS_LOG") != nullptr;
+
+void shipfx_alcubierre_prepare_frame()
+{
+	if (Alcubierre_transits.empty()) {
+		Alcubierre_previous_frame_us = 0;
+		return;
+	}
+	static int frame = 0;
+	++frame;
+	const std::uint64_t start = timer_get_microseconds();
+	const std::uint64_t cycles_start = alcubierre_perf::cycles_now();
+	if (Alcubierre_previous_frame_us != 0) {
+		alcubierre_record_timing(Alcubierre_frame_timing, "frame interval", static_cast<double>(start - Alcubierre_previous_frame_us));
+	}
+	Alcubierre_previous_frame_us = start;
+	const AlcubierreFrustum frustum = alcubierre_camera_frustum();
+
+	for (auto& transit_ptr : Alcubierre_transits) {
+		auto& transit = *transit_ptr;
+		const bool was_culled = transit.culled;
+		transit.culled = alcubierre_swept_bubble_outside(transit, frustum);
+		alcubierre_update_optics_pose(transit);
+		if (transit.culled) {
+			for (auto& set : transit.optics) {
+				set.any_image = false;
+			}
+			transit.optics_solved = transit.lattice_job && transit.lattice_job->ever_solved;
+			continue;
+		}
+		alcubierre_solve_lattice(transit, Eye_position, frame, was_culled);
+		if (Alcubierre_pass_log) {
+			alcubierre_trace("pass transit %d mission %.3f clock %.3f field %s pipeline %s interior lights %d ambient %.3f ship active %d\n",
+				transit.id, f2fl(Missiontime), transit.clock, alcubierre_field_quiet(transit) ? "flat" : "moving",
+				alcubierre_uses_normal_pipeline(transit) ? "deferred" : "transit", transit.optics[0].interior_light_count,
+				static_cast<double>(transit.optics[0].ambient_scale), transit.ship_active ? 1 : 0);
+		}
+		if (alcubierre_measure_enabled() && transit.optics_solved && frame % 5 == 0) {
+			alcubierre_measure_interpolation(transit, Eye_position);
+		}
+		if (alcubierre_node_error_enabled() && transit.optics_solved && frame % 5 == 0) {
+			alcubierre_measure_nodes(transit, Eye_position);
+		}
+	}
+	alcubierre_record_timing(Alcubierre_lattice_timing, "lattice", static_cast<double>(timer_get_microseconds() - start));
+	alcubierre_perf::add_cpu(alcubierre_perf::CPU_LATTICE, static_cast<double>(timer_get_microseconds() - start),
+		cycles_start != 0 ? alcubierre_perf::cycles_now() - cycles_start : 0);
+	if (ALCUBIERRE_TIMING_LOG && frame % ALCUBIERRE_TIMING_PERIOD == 0) {
+		if (Alcubierre_job_count > 0) {
+			alcubierre_trace("lattice jobs %d: mean latency %.3f ms, mean worker time %.3f ms, %d workers\n", Alcubierre_job_count,
+				static_cast<double>(Alcubierre_job_latency_us) / Alcubierre_job_count / 1000.0,
+				static_cast<double>(Alcubierre_job_work_us) / Alcubierre_job_count / 1000.0, alcubierre_pool().worker_count());
+		}
+		Alcubierre_job_latency_us = 0;
+		Alcubierre_job_work_us = 0;
+		Alcubierre_job_count = 0;
+		if (Alcubierre_solved_points > 0) {
+			alcubierre_trace("images: %d of %d solved lattice points had two images\n", Alcubierre_two_image_points,
+				Alcubierre_solved_points);
+		}
+		Alcubierre_two_image_points = 0;
+		Alcubierre_solved_points = 0;
+	}
+}
+// ---- Hull illumination inside the bubble (MODEL.md section 7a, item 5) ---------------------------
+
+extern SCP_vector<light> Lights;
+
+struct AlcubierreSkyHit {
+	alc::Vec3 sky;
+	double g = 1.0;
+	bool escaped = false;
+};
+
+static double alcubierre_luminance(const alc::Vec3& rgb)
+{
+	return 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
+}
+
+static bool alcubierre_brighter_light(const AlcubierreLightSource& a, const AlcubierreLightSource& b)
+{
+	return alcubierre_luminance(a.color) > alcubierre_luminance(b.color);
+}
+
+// Lights outside the bubble as directions from its centre: directional lights first, then the brightest point
+// lights treated as directional from their position, dimmed by the engine's point light falloff over the
+// distance to the centre. Lights inside the bubble are not collected; the engine's own lights stay for them.
+static int alcubierre_collect_lights(const alc::Vec3& centre, double r_in,
+	AlcubierreLightSource (&out)[ALCUBIERRE_LIGHT_SOURCES_MAX])
+{
+	SCP_vector<AlcubierreLightSource> directional;
+	SCP_vector<AlcubierreLightSource> points;
+	for (const auto& source : Lights) {
+		const alc::Vec3 color = alc::Vec3{source.r, source.g, source.b} * static_cast<double>(source.intensity);
+		if (alcubierre_luminance(color) < 1.0e-4) {
+			continue;
+		}
+		if (source.type == Light_Type::Directional) {
+			directional.push_back({alc::normalized(alcubierre_to_vec(source.vec) * -1.0), color});
+		} else if (source.type == Light_Type::Point) {
+			const alc::Vec3 offset = alcubierre_to_vec(source.vec) - centre;
+			const double distance = alc::length(offset);
+			if (distance < r_in || distance < 1.0e-6) {
+				continue;
+			}
+			const double reach = std::max(source.rada, source.radb);
+			const double attenuation = reach > 0.0 ? 1.0 / (1.0 + 1.25 / reach * distance) : 1.0;
+			points.push_back({offset / distance, color * attenuation});
+		}
+	}
+	std::stable_sort(points.begin(), points.end(), alcubierre_brighter_light);
+	int count = 0;
+	for (const auto& source : directional) {
+		if (count < ALCUBIERRE_LIGHT_SOURCES_MAX) {
+			out[count++] = source;
+		}
+	}
+	for (const auto& source : points) {
+		if (count < ALCUBIERRE_LIGHT_SOURCES_MAX) {
+			out[count++] = source;
+		}
+	}
+	return count;
+}
+
+// Where the light that reaches the bubble centre from interior direction `direction` came from.
+static AlcubierreSkyHit alcubierre_trace_sky(AlcubierreLightJob& job, const alc::Vec3& direction)
+{
+	job.traces.fetch_add(1, std::memory_order_relaxed);
+	AlcubierreSkyHit hit;
+	const alc::RayResult ray = alc::trace_backward(job.field, nullptr, job.clock, job.centre, direction, job.options);
+	hit.escaped = ray.cls == alc::RayClass::Sky;
+	hit.sky = ray.sky_dir;
+	hit.g = std::clamp(ray.g, 1.0 / 64.0, 64.0);
+	return hit;
+}
+
+// Finite-difference derivatives of the escape direction with respect to the interior direction, in the
+// tangent plane of `direction`.
+static bool alcubierre_sky_jacobian(AlcubierreLightJob& job, const alc::Vec3& direction, const AlcubierreSkyHit& here,
+	alc::Vec3& j1, alc::Vec3& j2)
+{
+	const double step = 1.0e-4;
+	alc::Vec3 e1, e2;
+	alc::detail::tangent_basis(direction, e1, e2);
+	const AlcubierreSkyHit a = alcubierre_trace_sky(job, alc::normalized(direction + e1 * step));
+	const AlcubierreSkyHit b = alcubierre_trace_sky(job, alc::normalized(direction + e2 * step));
+	if (!a.escaped || !b.escaped) {
+		return false;
+	}
+	j1 = (a.sky - here.sky) / step;
+	j2 = (b.sky - here.sky) / step;
+	return true;
+}
+
+// Gauss-Newton on the interior direction whose backward ray escapes toward `target`.
+static AlcubierreLightRoot alcubierre_solve_light_root(AlcubierreLightJob& job, const alc::Vec3& target, const alc::Vec3& seed)
+{
+	AlcubierreLightRoot root;
+	alc::Vec3 direction = alc::normalized(seed);
+	AlcubierreSkyHit here = alcubierre_trace_sky(job, direction);
+	if (!here.escaped) {
+		return root;
+	}
+	double miss = alc::length(here.sky - target);
+	for (int iteration = 0; iteration < ALCUBIERRE_LIGHT_ITERATIONS && miss >= ALCUBIERRE_LIGHT_TOLERANCE; ++iteration) {
+		alc::Vec3 j1, j2;
+		if (!alcubierre_sky_jacobian(job, direction, here, j1, j2)) {
+			return root;
+		}
+		const double a11 = alc::dot(j1, j1), a12 = alc::dot(j1, j2), a22 = alc::dot(j2, j2);
+		const double det = a11 * a22 - a12 * a12;
+		if (std::fabs(det) < 1.0e-24) {
+			return root;
+		}
+		const alc::Vec3 residual = here.sky - target;
+		const double b1 = -alc::dot(j1, residual), b2 = -alc::dot(j2, residual);
+		double du1 = (b1 * a22 - b2 * a12) / det;
+		double du2 = (a11 * b2 - a12 * b1) / det;
+		const double length = std::sqrt(du1 * du1 + du2 * du2);
+		if (length > 0.3) {
+			du1 *= 0.3 / length;
+			du2 *= 0.3 / length;
+		}
+		alc::Vec3 e1, e2;
+		alc::detail::tangent_basis(direction, e1, e2);
+		bool improved = false;
+		double scale = 1.0;
+		for (int backtrack = 0; backtrack < ALCUBIERRE_LIGHT_BACKTRACKS; ++backtrack) {
+			const alc::Vec3 trial = alc::normalized(direction + e1 * (du1 * scale) + e2 * (du2 * scale));
+			const AlcubierreSkyHit hit = alcubierre_trace_sky(job, trial);
+			if (hit.escaped && alc::length(hit.sky - target) < miss) {
+				direction = trial;
+				here = hit;
+				miss = alc::length(hit.sky - target);
+				improved = true;
+				break;
+			}
+			scale *= 0.5;
+		}
+		if (!improved) {
+			break;
+		}
+	}
+	if (miss >= ALCUBIERRE_LIGHT_TOLERANCE) {
+		return root;
+	}
+	alc::Vec3 j1, j2;
+	if (!alcubierre_sky_jacobian(job, direction, here, j1, j2)) {
+		return root;
+	}
+	const double area = alc::length(alc::cross(j1, j2));
+	root.found = true;
+	root.direction = direction;
+	root.g = here.g;
+	root.magnification = area > 1.0 / ALCUBIERRE_MAGNIFICATION_MAX ? 1.0 / area : ALCUBIERRE_MAGNIFICATION_MAX;
+	return root;
+}
+
+static bool alcubierre_same_direction(const alc::Vec3& a, const alc::Vec3& b)
+{
+	return std::acos(std::clamp(alc::dot(a, b), -1.0, 1.0)) < ALCUBIERRE_BRANCH_MERGE_ANGLE;
+}
+
+// Up to two interior directions for one light: the roots of the last job first (warm start), then, when a search is
+// due, seeds at the light's own direction, its mirror image through the plane of the heading, and the heading axis.
+static void alcubierre_solve_source(AlcubierreLightJob& job, int slot)
+{
+	const AlcubierreLightSource& source = job.sources[slot];
+	AlcubierreLightTrack& track = job.tracks[slot];
+	AlcubierreLightRoot (&roots)[2] = job.roots[slot];
+	int count = 0;
+	for (int k = 0; k < 2; ++k) {
+		if (!track.have[k]) {
+			continue;
+		}
+		const AlcubierreLightRoot root = alcubierre_solve_light_root(job, source.direction, track.root[k]);
+		if (root.found && (count == 0 || !alcubierre_same_direction(root.direction, roots[0].direction))) {
+			roots[count++] = root;
+		}
+	}
+	if (count < 2 && (job.search[slot] || !track.searched)) {
+		const alc::Vec3 heading = job.field.trajectory.heading;
+		alc::Vec3 normal = alc::cross(heading, source.direction);
+		if (alc::length(normal) < 1.0e-9) {
+			alc::Vec3 e1, e2;
+			alc::detail::tangent_basis(heading, e1, e2);
+			normal = e1;
+		}
+		normal = alc::normalized(normal);
+		const alc::Vec3 seeds[4] = {source.direction, source.direction - normal * (2.0 * alc::dot(source.direction, normal)),
+			heading * -1.0, heading};
+		// The first search tries every seed; later searches try the next one, so the cost per frame stays small.
+		const int attempts = track.searched ? 1 : 4;
+		track.searched = true;
+		for (int attempt = 0; attempt < attempts && count < 2; ++attempt) {
+			const alc::Vec3& seed = seeds[track.next_seed++ % 4];
+			const AlcubierreLightRoot root = alcubierre_solve_light_root(job, source.direction, seed);
+			if (root.found && (count == 0 || !alcubierre_same_direction(root.direction, roots[0].direction))) {
+				roots[count++] = root;
+			}
+		}
+	}
+	for (int k = 0; k < 2; ++k) {
+		track.have[k] = k < count;
+		if (k < count) {
+			track.root[k] = roots[k].direction;
+		}
+	}
+	job.root_count[slot] = count;
+}
+
+// Luminance of M(g) times white for the light that arrives at the bubble centre from direction i of 64 spread
+// evenly on the sphere; 0 when the ray does not escape to the sky.
+static float alcubierre_ambient_direction(AlcubierreLightJob& job, int i)
+{
+	const double golden_angle = 2.399963229728653;
+	const double y = 1.0 - 2.0 * (static_cast<double>(i) + 0.5) / ALCUBIERRE_AMBIENT_DIRECTIONS;
+	const double ring = std::sqrt(std::max(0.0, 1.0 - y * y));
+	const alc::Vec3 direction{std::cos(golden_angle * i) * ring, y, std::sin(golden_angle * i) * ring};
+	const AlcubierreSkyHit hit = alcubierre_trace_sky(job, direction);
+	if (!hit.escaped) {
+		return 0.0f;
+	}
+	const std::array<double, 9> m = alc::spectral_matrix(hit.g);
+	const alc::Vec3 rgb{std::max(0.0, m[0] + m[1] + m[2]), std::max(0.0, m[3] + m[4] + m[5]),
+		std::max(0.0, m[6] + m[7] + m[8])};
+	return static_cast<float>(alcubierre_luminance(rgb));
+}
+
+// Worker item: one light source (items below ALCUBIERRE_LIGHT_SOURCES_MAX) or one ambient direction.
+static void alcubierre_light_item(void* context, int item)
+{
+	auto& job = *static_cast<AlcubierreLightJob*>(context);
+	if (item < ALCUBIERRE_LIGHT_SOURCES_MAX) {
+		if (item < job.source_count) {
+			alcubierre_solve_source(job, item);
+		} else {
+			job.tracks[item] = AlcubierreLightTrack();
+			job.root_count[item] = 0;
+		}
+		return;
+	}
+	const int i = item - ALCUBIERRE_LIGHT_SOURCES_MAX;
+	const int offset = (i - job.ambient_first + ALCUBIERRE_AMBIENT_DIRECTIONS) % ALCUBIERRE_AMBIENT_DIRECTIONS;
+	if (offset < job.ambient_count) {
+		job.ambient_luminance[i] = alcubierre_ambient_direction(job, i);
+	}
+}
+
+// The field is flat over the whole history window: light arrives unchanged and the engine's lights apply.
+static bool alcubierre_field_quiet(const AlcubierreTransit& transit)
+{
+	if (transit.arriving) {
+		return transit.clock >= transit.leg_end + alc::kHistoryWindow;
+	}
+	return transit.clock <= transit.field.trajectory.lead_time;
+}
+
+static vec3d alcubierre_light_color(const alc::Vec3& color, double g, double magnification)
+{
+	const std::array<double, 9> m = alc::spectral_matrix(g);
+	vec3d out;
+	out.xyz.x = static_cast<float>(std::max(0.0, (m[0] * color.x + m[1] * color.y + m[2] * color.z) * magnification));
+	out.xyz.y = static_cast<float>(std::max(0.0, (m[3] * color.x + m[4] * color.y + m[5] * color.z) * magnification));
+	out.xyz.z = static_cast<float>(std::max(0.0, (m[6] * color.x + m[7] * color.y + m[8] * color.z) * magnification));
+	return out;
+}
+
+static AlcubierreTiming Alcubierre_light_timing;
+static int Alcubierre_light_traces = 0;         // backward traces made for interior lighting since the last log
+static int Alcubierre_light_sources_seen = 0;   // exterior lights taken, summed over transit-frames since the last log
+static int Alcubierre_light_roots_found = 0;    // interior directions found for them
+static int Alcubierre_light_transit_frames = 0;
+
+static AlcubierreLightJob& alcubierre_light_job(AlcubierreTransit& transit)
+{
+	if (!transit.light_job) {
+		transit.light_job = std::make_unique<AlcubierreLightJob>();
+	}
+	return *transit.light_job;
+}
+
+// The results of a finished lighting job: roots per light slot and the mean luminance of M(g) over the interior.
+static void alcubierre_harvest_lights(AlcubierreTransit& transit)
+{
+	AlcubierreLightJob& job = *transit.light_job;
+	job.in_flight = false;
+	job.held_source_count = job.source_count;
+	for (int slot = 0; slot < ALCUBIERRE_LIGHT_SOURCES_MAX; ++slot) {
+		job.held_sources[slot] = job.sources[slot];
+		job.held_count[slot] = job.root_count[slot];
+		for (int k = 0; k < 2; ++k) {
+			job.held_roots[slot][k] = job.roots[slot][k];
+		}
+	}
+	double total = 0.0;
+	for (const float luminance : job.ambient_luminance) {
+		total += luminance;
+	}
+	transit.ambient_scale = static_cast<float>(std::min(total / ALCUBIERRE_AMBIENT_DIRECTIONS, ALCUBIERRE_MAGNIFICATION_MAX));
+	job.have_results = true;
+	Alcubierre_light_traces += job.traces.exchange(0, std::memory_order_relaxed);
+}
+
+static void alcubierre_fill_light_job(AlcubierreTransit& transit, AlcubierreLightJob& job, const AlcubierreLightSource (&sources)[ALCUBIERRE_LIGHT_SOURCES_MAX],
+	int source_count, int frame)
+{
+	job.field = transit.field;
+	job.clock = transit.clock;
+	job.centre = alc::center(transit.field.trajectory, transit.clock);
+	job.options.wall_step = ALCUBIERRE_LIGHT_WALL_STEP;
+	job.options.max_steps = ALCUBIERRE_LIGHT_MAX_STEPS;
+	for (int slot = 0; slot < ALCUBIERRE_LIGHT_SOURCES_MAX; ++slot) {
+		// The engine has no stable identity for all point emitters. Only reuse a seed when the
+		// previous direction at this slot is close; a newly ranked light otherwise starts fresh.
+		if (slot >= job.source_count || slot >= source_count ||
+		    alc::dot(job.sources[slot].direction, sources[slot].direction) < 0.98) {
+			job.tracks[slot] = AlcubierreLightTrack();
+		}
+		job.sources[slot] = sources[slot];
+		job.search[slot] = (frame + slot) % ALCUBIERRE_LIGHT_SEARCH_PERIOD == 0;
+	}
+	job.source_count = source_count;
+	job.ambient_count = job.ambient_seeded ? ALCUBIERRE_AMBIENT_PER_FRAME : ALCUBIERRE_AMBIENT_DIRECTIONS;
+	job.ambient_first = job.ambient_cursor;
+	job.ambient_cursor = (job.ambient_cursor + job.ambient_count) % ALCUBIERRE_AMBIENT_DIRECTIONS;
+	job.ambient_seeded = true;
+}
+
+// Flat field: every light reaches the hull unchanged (g = 1, no lensing), so the engine's lights are the interior
+// lights. The hull is drawn in the transit pass, which does not carry the frame's light list.
+static void alcubierre_apply_quiet_lights(AlcubierreTransit& transit, double r_in)
+{
+	const alc::Vec3 quiet_centre = alcubierre_to_vec(alcubierre_lab_center(transit));
+	AlcubierreLightSource quiet_sources[ALCUBIERRE_LIGHT_SOURCES_MAX];
+	const int quiet_count = std::min(alcubierre_collect_lights(quiet_centre, r_in, quiet_sources), ALCUBIERRE_INTERIOR_LIGHTS_MAX);
+	for (auto& set : transit.optics) {
+		set.interior_lit = true;
+		set.interior_radius = static_cast<float>(r_in);
+		set.ambient_scale = 1.0f;
+		set.interior_light_count = quiet_count;
+		for (int i = 0; i < quiet_count; ++i) {
+			set.interior_lights[i].direction = alcubierre_to_vec3d(quiet_sources[i].direction);
+			set.interior_lights[i].color = alcubierre_light_color(quiet_sources[i].color, 1.0, 1.0);
+		}
+	}
+	transit.ambient_scale = 1.0f;
+}
+
+static void alcubierre_solve_interior_lighting(AlcubierreTransit& transit, int frame)
+{
+	const double r_in = transit.field.shape.inner();
+	aw::Pool& pool = alcubierre_pool();
+	if (alcubierre_field_quiet(transit)) {
+		if (transit.light_job) {
+			if (transit.light_job->in_flight) {
+				pool.wait(transit.light_job->batch);
+				transit.light_job->in_flight = false;
+			}
+			for (auto& track : transit.light_job->tracks) {
+				track = AlcubierreLightTrack();
+			}
+			transit.light_job->have_results = false;
+			transit.light_job->ambient_seeded = false;
+		}
+		alcubierre_apply_quiet_lights(transit, r_in);
+		transit.ambient_scale = 1.0f;
+		return;
+	}
+
+	AlcubierreLightJob& job = alcubierre_light_job(transit);
+	if (job.in_flight) {
+		if (job.have_results && alcubierre_job_stalled(job.submitted_us)) {
+			pool.wait(job.batch);
+		}
+		if (job.batch.done()) {
+			alcubierre_harvest_lights(transit);
+		}
+	}
+
+	const alc::Vec3 centre_lab = alcubierre_to_vec(alcubierre_lab_center(transit));
+	AlcubierreLightSource sources[ALCUBIERRE_LIGHT_SOURCES_MAX];
+	const int source_count = alcubierre_collect_lights(centre_lab, r_in, sources);
+
+	if (!job.in_flight && !(Paused && job.have_results)) {
+		if (Paused) {
+			++Alcubierre_paused_submissions;
+		}
+		alcubierre_fill_light_job(transit, job, sources, source_count, frame);
+		job.submitted_frame = frame;
+		job.submitted_us = timer_get_microseconds();
+		job.in_flight = true;
+		job.batch.run = alcubierre_light_item;
+		job.batch.context = &job;
+		job.batch.count = ALCUBIERRE_LIGHT_SOURCES_MAX + ALCUBIERRE_AMBIENT_DIRECTIONS;
+		pool.submit(job.batch);
+	}
+	if (!job.have_results) {
+		// Until the first solve is harvested the hull takes the engine's lights as if the field were flat.
+		alcubierre_apply_quiet_lights(transit, r_in);
+		return;
+	}
+
+	AlcubierreInteriorLight lights[ALCUBIERRE_INTERIOR_LIGHTS_MAX];
+	int light_count = 0;
+	for (int slot = 0; slot < job.held_source_count; ++slot) {
+		for (int k = 0; k < job.held_count[slot] && light_count < ALCUBIERRE_INTERIOR_LIGHTS_MAX; ++k) {
+			const AlcubierreLightRoot& root = job.held_roots[slot][k];
+			lights[light_count].direction = alcubierre_to_vec3d(root.direction);
+			lights[light_count].color = alcubierre_light_color(job.held_sources[slot].color, root.g, root.magnification);
+			++light_count;
+		}
+	}
+	Alcubierre_light_sources_seen += job.held_source_count;
+	Alcubierre_light_roots_found += light_count;
+	++Alcubierre_light_transit_frames;
+
+	for (auto& set : transit.optics) {
+		set.interior_lit = true;
+		set.interior_radius = static_cast<float>(r_in);
+		set.ambient_scale = transit.ambient_scale;
+		set.interior_light_count = light_count;
+		for (int i = 0; i < light_count; ++i) {
+			set.interior_lights[i] = lights[i];
+		}
+	}
+}
+
+void shipfx_alcubierre_prepare_hull_lighting()
+{
+	if (Alcubierre_transits.empty()) {
+		return;
+	}
+	static int frame = 0;
+	++frame;
+	const std::uint64_t start = timer_get_microseconds();
+	const std::uint64_t cycles_start = alcubierre_perf::cycles_now();
+	for (auto& transit : Alcubierre_transits) {
+		if (transit->culled || !transit->optics_solved) {
+			continue;
+		}
+		alcubierre_solve_interior_lighting(*transit, frame);
+	}
+	const double elapsed_us = static_cast<double>(timer_get_microseconds() - start);
+	alcubierre_perf::add_cpu(alcubierre_perf::CPU_LIGHTING, elapsed_us, cycles_start != 0 ? alcubierre_perf::cycles_now() - cycles_start : 0);
+	const int frames_before = Alcubierre_light_timing.frames;
+	alcubierre_record_timing(Alcubierre_light_timing, "interior lighting", elapsed_us);
+	if (ALCUBIERRE_TIMING_LOG && Alcubierre_light_timing.frames < frames_before && Alcubierre_light_transit_frames > 0) {
+		alcubierre_trace("interior lighting: %.1f traces, %.2f exterior lights and %.2f interior directions per transit-frame\n",
+			static_cast<double>(Alcubierre_light_traces) / Alcubierre_light_transit_frames,
+			static_cast<double>(Alcubierre_light_sources_seen) / Alcubierre_light_transit_frames,
+			static_cast<double>(Alcubierre_light_roots_found) / Alcubierre_light_transit_frames);
+		Alcubierre_light_traces = 0;
+		Alcubierre_light_sources_seen = 0;
+		Alcubierre_light_roots_found = 0;
+		Alcubierre_light_transit_frames = 0;
+	}
+}
+
+// The hull is drawn once per image set; the set being queued is chosen here.
+static int Alcubierre_image_set = 0;
+
+void shipfx_alcubierre_set_image_set(int set)
+{
+	Alcubierre_image_set = std::clamp(set, 0, ALCUBIERRE_IMAGE_SETS - 1);
+}
+
+int shipfx_alcubierre_image_set()
+{
+	return Alcubierre_image_set;
+}
+
+void shipfx_alcubierre_tint(float g, float& red, float& green, float& blue)
+{
+	const alc::Vec3 shifted = alc::apply_spectrum(static_cast<double>(g), {red, green, blue});
+	red = static_cast<float>(std::clamp(shifted.x, 0.0, 64.0));
+	green = static_cast<float>(std::clamp(shifted.y, 0.0, 64.0));
+	blue = static_cast<float>(std::clamp(shifted.z, 0.0, 64.0));
+}
+
+// While the field is flat (the departure charge, and the time after an arrival has completed) light reaches the
+// ship unchanged, so it is drawn by the normal deferred pipeline with the frame's own lights, shadows and
+// reflections and has no hull image. It is diverted to the transit pass once the field moves. The environment
+// variable ALCUBIERRE_QUIET_FORWARD keeps the transit pass for a flat field.
+static bool alcubierre_uses_normal_pipeline(const AlcubierreTransit& transit)
+{
+	static const bool keep_forward = std::getenv("ALCUBIERRE_QUIET_FORWARD") != nullptr;
+	return !keep_forward && alcubierre_field_quiet(transit);
+}
+
+const AlcubierreHullOptics* shipfx_alcubierre_hull_optics(const WarpEffect* effect)
+{
+	if (!effect || !effect->isAlcubierre()) {
+		return nullptr;
+	}
+	const int id = static_cast<const WE_Alcubierre*>(effect)->transitId();
+	const auto* transit = alcubierre_find(id);
+	return transit && transit->optics_solved && !alcubierre_uses_normal_pipeline(*transit) ? &transit->optics[Alcubierre_image_set] : nullptr;
+}
+
+const AlcubierreHullOptics* shipfx_alcubierre_arrived_hull_optics(const object* objp)
+{
+	for (const auto& transit : Alcubierre_transits) {
+		if (transit->ship_active || !transit->arriving || !transit->optics_solved || alcubierre_uses_normal_pipeline(*transit)) {
+			continue;
+		}
+		for (const auto& member : transit->members) {
+			if (member.sig == objp->signature) {
+				return &transit->optics[Alcubierre_image_set];
+			}
+		}
+	}
+	return nullptr;
+}
+
+bool shipfx_alcubierre_optics_active(const object* objp)
+{
+	if (Alcubierre_transits.empty() || objp->type != OBJ_SHIP) {
+		return false;
+	}
+	for (const auto& transit : Alcubierre_transits) {
+		if ((!transit->ship_active && !transit->arriving) || !transit->optics_solved || alcubierre_uses_normal_pipeline(*transit)) {
+			continue;
+		}
+		for (const auto& member : transit->members) {
+			if (member.sig == objp->signature) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Thruster plume of a ship in a transit (MODEL.md section 7a). The plume follows thrust: the throttle ramps to zero
+// over the departure charge, stays at zero while the field carries the ship (it is in free fall at rest in the
+// bubble interior), and ramps back up after an arrival completes. The hot nozzle cools behind the throttle with an
+// exponential time constant, so the plume is the larger of the throttle and the remaining heat. Lights on the hull
+// (glow points, running lights, windows) are not part of the plume and are not scaled by it.
+static double alcubierre_plume_throttle(const AlcubierreTransit& transit)
+{
+	if (transit.ship_active) {
+		if (transit.arriving) {
+			return 0.0;
+		}
+		const double u = std::clamp(transit.clock / ALCUBIERRE_ENGINE_RAMP, 0.0, 1.0);
+		return 1.0 - alc::speed_fraction(u);
+	}
+	if (!transit.arriving) {
+		return 0.0;
+	}
+	const double u = std::clamp((transit.clock - transit.leg_end) / ALCUBIERRE_ENGINE_RAMP, 0.0, 1.0);
+	return alc::speed_fraction(u);
+}
+
+// 1 for a ship outside any transit.
+float shipfx_alcubierre_plume_factor(const object* objp)
+{
+	if (Alcubierre_transits.empty()) {
+		return 1.0f;
+	}
+	// A ship can sit in two transits at once (a finished arrival still ramping its engines, then a departure): the one
+	// that carries it now wins, else the most recent.
+	AlcubierreTransit* chosen = nullptr;
+	for (auto& candidate : Alcubierre_transits) {
+		bool member = false;
+		for (const auto& handle : candidate->members) {
+			member |= handle.sig == objp->signature;
+		}
+		if (member && (!chosen || candidate->ship_active || (!chosen->ship_active && candidate->id > chosen->id))) {
+			chosen = candidate.get();
+		}
+	}
+	if (chosen) {
+		auto* transit = chosen;
+		static SCP_unordered_map<int, int> traced_transit;
+		auto& traced = traced_transit.try_emplace(objp->signature, -1).first->second;
+		if (traced != transit->id) {
+			traced = transit->id;
+			alcubierre_trace("plume of signature %d follows transit %d (%s, ship active %d)\n", objp->signature, transit->id,
+				transit->arriving ? "arrival" : "departure", transit->ship_active ? 1 : 0);
+		}
+		const double throttle = alcubierre_plume_throttle(*transit);
+		if (transit->plume_heat < 0.0) {
+			// A departing ship has been firing; an arriving one has been coasting inside the field.
+			transit->plume_heat = transit->arriving ? 0.0 : 1.0;
+			transit->plume_clock = transit->clock;
+		}
+		const double elapsed = std::clamp(transit->clock - transit->plume_clock, 0.0, 1.0);
+		transit->plume_clock = std::max(transit->plume_clock, transit->clock);
+		transit->plume_heat = std::max(throttle, transit->plume_heat * std::exp(-elapsed / ALCUBIERRE_NOZZLE_COOLING));
+		return static_cast<float>(transit->plume_heat);
+	}
+	return 1.0f;
+}
+
+// Emitter layering against the fields in view (MODEL.md section 12). A point is behind a field when the camera ray to it
+// enters the outer sphere of the field (section 6, step 1) before it reaches the point, within the history window; its
+// light is then bent by that field. A point nearer than the entry is seen as it is.
+static bool alcubierre_field_in_view(const AlcubierreTransit& transit, int own_transit)
+{
+	return transit.id != own_transit && !transit.culled && (transit.arriving || transit.clock > transit.field.trajectory.lead_time);
+}
+
+// Distance from the camera ray through world to the swept volume of the bubble, beyond which the ray cannot meet the field.
+static bool alcubierre_ray_may_meet_field(const AlcubierreTransit& transit, const vec3d& world, double margin)
+{
+	const auto& trajectory = transit.field.trajectory;
+	const double distance = vm_vec_dist(&world, &Eye_position);
+	if (distance < 1.0e-3) {
+		return false;
+	}
+	const alc::Vec3 drift_shift = alcubierre_drift_shift(transit);
+	const alc::Vec3 eye = alcubierre_to_vec(Eye_position) - drift_shift;
+	const alc::Vec3 direction = (alcubierre_to_vec(world) - alcubierre_to_vec(Eye_position)) / distance;
+	const alc::Vec3 segment_a = alc::center(trajectory, transit.clock);
+	const alc::Vec3 segment_b = alc::center(trajectory, transit.clock - alc::kHistoryWindow);
+	const alc::Vec3 segment = segment_b - segment_a;
+	const double segment_length2 = alc::dot(segment, segment);
+	const alc::Vec3 offset = eye - segment_a;
+	const double b = alc::dot(direction, segment);
+	const double denominator = segment_length2 - b * b;
+	double s = denominator > 1.0e-6 ? std::clamp((b * alc::dot(segment, offset) - alc::dot(direction, offset) * segment_length2) / denominator, 0.0, distance) : 0.0;
+	const double u = segment_length2 > 1.0e-6 ? std::clamp((b * s + alc::dot(segment, offset)) / segment_length2, 0.0, 1.0) : 0.0;
+	s = std::clamp(b * u - alc::dot(direction, offset), 0.0, distance);
+	return alc::length((eye + direction * s) - (segment_a + segment * u)) <= transit.field.shape.outer() + margin;
+}
+
+// True when the camera ray to the point reaches the outer sphere of the field before it reaches the point, within the
+// history window: the light from the point is bent by the field.
+static bool alcubierre_point_behind_field(const AlcubierreTransit& transit, const vec3d& world)
+{
+	if (!alcubierre_ray_may_meet_field(transit, world, 0.0)) {
+		return false;
+	}
+	const double distance = vm_vec_dist(&world, &Eye_position);
+	const alc::Vec3 eye = alcubierre_to_vec(Eye_position) - alcubierre_drift_shift(transit);
+	const alc::Vec3 direction = (alcubierre_to_vec(world) - alcubierre_to_vec(Eye_position)) / distance;
+	alc::detail::Ray ray;
+	ray.t = transit.clock;
+	ray.x = eye;
+	ray.p = -direction;
+	double t_enter = 0.0;
+	const double t_min = std::max(transit.clock - alc::kHistoryWindow, transit.clock - distance / transit.field.c);
+	return alc::detail::find_exterior_entry(transit.field, ray, t_min, t_enter);
+}
+
+bool shipfx_alcubierre_light_crosses_field(const vec3d& world, int own_transit)
+{
+	for (const auto& transit : Alcubierre_transits) {
+		if (alcubierre_field_in_view(*transit, own_transit) && alcubierre_point_behind_field(*transit, world)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+int shipfx_alcubierre_classify_points(const vec3d* points, int count, float radius, int own_transit, int* straddle_transit)
+{
+	*straddle_transit = -1;
+	bool any_behind = false;
+	for (const auto& transit : Alcubierre_transits) {
+		if (!alcubierre_field_in_view(*transit, own_transit)) {
+			continue;
+		}
+		bool near_field = false;
+		for (int i = 0; i < count && !near_field; ++i) {
+			near_field = alcubierre_ray_may_meet_field(*transit, points[i], radius);
+		}
+		if (!near_field) {
+			continue;
+		}
+		int behind = 0;
+		for (int i = 0; i < count; ++i) {
+			behind += alcubierre_point_behind_field(*transit, points[i]) ? 1 : 0;
+		}
+		if (behind == count) {
+			any_behind = true;
+		} else if (behind > 0) {
+			*straddle_transit = transit->id;
+			return 2;
+		}
+	}
+	return any_behind ? 0 : 1;
+}
+
+int shipfx_alcubierre_visible_sprite_points(const vec3d& centre, float radius, vec3d* points)
+{
+	vec3d rel;
+	vm_vec_sub(&rel, &centre, &Eye_position);
+	const float x = vm_vec_dot(&rel, &Eye_matrix.vec.rvec);
+	const float y = vm_vec_dot(&rel, &Eye_matrix.vec.uvec);
+	const float z = vm_vec_dot(&rel, &Eye_matrix.vec.fvec);
+	if (z <= 0.0f) {
+		return 0;
+	}
+	double tan_x;
+	double tan_y;
+	alcubierre_view_tangents(tan_x, tan_y);
+	const float half_x = static_cast<float>(tan_x) * z * 1.03f;
+	const float half_y = static_cast<float>(tan_y) * z * 1.03f;
+	const float x0 = std::max(x - radius, -half_x);
+	const float x1 = std::min(x + radius, half_x);
+	const float y0 = std::max(y - radius, -half_y);
+	const float y1 = std::min(y + radius, half_y);
+	if (x0 >= x1 || y0 >= y1) {
+		return 0;
+	}
+	if (x0 == x - radius && x1 == x + radius && y0 == y - radius && y1 == y + radius) {
+		return 0;
+	}
+	int count = 0;
+	for (int row = 0; row < 3; ++row) {
+		for (int column = 0; column < 3; ++column) {
+			const float px = x0 + (x1 - x0) * 0.5f * static_cast<float>(column);
+			const float py = y0 + (y1 - y0) * 0.5f * static_cast<float>(row);
+			vec3d& point = points[count++];
+			point = Eye_position;
+			vm_vec_scale_add2(&point, &Eye_matrix.vec.rvec, px);
+			vm_vec_scale_add2(&point, &Eye_matrix.vec.uvec, py);
+			vm_vec_scale_add2(&point, &Eye_matrix.vec.fvec, z);
+		}
+	}
+	return count;
+}
+
+static const AlcubierreTransit* alcubierre_departing_transit(const object* objp)
+{
+	if (!objp || objp->type != OBJ_SHIP) {
+		return nullptr;
+	}
+	const auto& ship = Ships[objp->instance];
+	const auto* effect = ship.warpout_effect.get();
+	if (!effect || !effect->isAlcubierre() || !ship.flags[Ship::Ship_Flags::Depart_warp]) {
+		return nullptr;
+	}
+	const auto* transit = alcubierre_find(static_cast<const WE_Alcubierre*>(effect)->transitId());
+	return transit && transit->ship_active && !transit->arriving ? transit : nullptr;
+}
+
+bool shipfx_alcubierre_warpout_active(const object* objp)
+{
+	return alcubierre_departing_transit(objp) != nullptr;
+}
+
+bool shipfx_alcubierre_charging(const object* objp)
+{
+	const auto* transit = alcubierre_departing_transit(objp);
+	return transit && transit->clock < transit->field.trajectory.lead_time;
+}
+
+void shipfx_alcubierre_trace_event(const char* text)
+{
+	alcubierre_trace("%s\n", text);
+}
+
+bool shipfx_alcubierre_has_transits()
+{
+	return !Alcubierre_transits.empty();
+}
+
+bool shipfx_alcubierre_has_fields()
+{
+	for (const auto& transit : Alcubierre_transits) {
+		if (!transit->culled && (transit->arriving || transit->clock > transit->field.trajectory.lead_time)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+// ---- Departed assembly: render-only proxy -------------------------------------------------------
+
+static void alcubierre_snapshot_proxy(AlcubierreTransit& transit)
+{
+	const vec3d center = alcubierre_lab_center(transit);
+	for (const auto& handle : transit.members) {
+		auto* objp = handle.objp_or_null();
+		if (!objp || objp->type != OBJ_SHIP) {
+			continue;
+		}
+		auto& member_ship = Ships[objp->instance];
+		const auto& ship_class = Ship_info[member_ship.ship_info_index];
+		if (member_ship.model_instance_num < 0 || ship_class.model_num < 0) {
+			continue;
+		}
+		AlcubierreProxyPart part;
+		part.model_num = ship_class.model_num;
+		part.orient = objp->orient;
+		vm_vec_sub(&part.offset, &objp->pos, &center);
+		part.insignia_bitmap = ship_render_get_insignia(objp, &member_ship);
+		part.no_lighting = ship_class.flags[Ship::Info_Flags::No_lighting] || member_ship.flags[Ship::Ship_Flags::Render_without_light];
+		part.uses_team_colors = ship_class.uses_team_colors && !member_ship.flags[Ship::Ship_Flags::Render_without_miscmap];
+		part.team_name = member_ship.team_name;
+		part.secondary_team_name = member_ship.secondary_team_name;
+		part.team_change_timestamp = member_ship.team_change_timestamp;
+		part.team_change_time = member_ship.team_change_time;
+
+		part.model_instance_num = model_create_instance(-1, part.model_num);
+		auto* source = model_get_instance(member_ship.model_instance_num);
+		auto* copy = model_get_instance(part.model_instance_num);
+		const auto* pm = model_get(part.model_num);
+		if (source && copy && pm) {
+			copy->texture_replace = source->texture_replace;
+			for (int i = 0; i < pm->n_models; ++i) {
+				copy->submodel[i] = source->submodel[i];
+			}
+		}
+		transit.proxies.push_back(std::move(part));
+	}
+}
+
+bool shipfx_alcubierre_has_proxies()
+{
+	for (const auto& transit : Alcubierre_transits) {
+		if (!transit->ship_active && !transit->proxies.empty() && transit->optics_solved) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void shipfx_alcubierre_queue_proxies(model_draw_list* scene)
+{
+	for (auto& transit : Alcubierre_transits) {
+		const auto& optics = transit->optics[Alcubierre_image_set];
+		if (transit->ship_active || transit->proxies.empty() || !transit->optics_solved || !optics.any_image) {
+			continue;
+		}
+		for (const auto& part : transit->proxies) {
+			vec3d position;
+			vm_vec_add(&position, &optics.center, &part.offset);
+
+			model_render_params render_info;
+			uint64_t render_flags = MR_NORMAL | MR_FULL_DETAIL;
+			if (part.no_lighting) {
+				render_flags |= MR_NO_LIGHTING;
+			}
+			render_info.set_flags(render_flags);
+			render_info.set_insignia_bitmap(part.insignia_bitmap);
+			render_info.set_hull_optics(&optics);
+			if (const auto* pmi = model_get_instance(part.model_instance_num)) {
+				render_info.set_replacement_textures(pmi->texture_replace);
+			}
+			if (part.uses_team_colors) {
+				team_color model_team_color;
+				if (model_get_team_color(&model_team_color, part.team_name, part.secondary_team_name,
+					part.team_change_timestamp, part.team_change_time)) {
+					render_info.set_team_color(model_team_color);
+				}
+			}
+			model_render_queue(&render_info, scene, part.model_num, part.model_instance_num, &part.orient, &position);
+		}
+	}
+}
+
+static void alcubierre_buffer_fill_view(const AlcubierreTransit& transit, AlcubierreBubbleView& view);
+
+// ---- Background lensing view (MODEL.md section 6) -----------------------------------------------
+
+bool shipfx_alcubierre_bubble_view(int transit_id, AlcubierreBubbleView& view)
+{
+	const auto* transit = alcubierre_find(transit_id);
+	if (!transit || transit->culled) {
+		return false;
+	}
+	const auto& trajectory = transit->field.trajectory;
+	// During the departure charge v_s is 0 over the whole history window: flat spacetime, nothing to lens.
+	if (!transit->arriving && transit->clock <= trajectory.lead_time) {
+		return false;
+	}
+	const vec3d anchor_lab = alcubierre_to_vec3d(trajectory.anchor + alcubierre_drift_shift(*transit));
+	vec3d relative;
+	vm_vec_sub(&relative, &anchor_lab, &View_position);
+	vm_vec_rotate(&view.anchor, &relative, &Eye_matrix);
+	vm_vec_rotate(&view.heading, &transit->heading.vec.fvec, &Eye_matrix);
+	vm_vec_rotate(&view.right, &transit->heading.vec.rvec, &Eye_matrix);
+	vm_vec_rotate(&view.up, &transit->heading.vec.uvec, &Eye_matrix);
+	const vec3d unit_x = {{{1.0f, 0.0f, 0.0f}}};
+	const vec3d unit_y = {{{0.0f, 1.0f, 0.0f}}};
+	const vec3d unit_z = {{{0.0f, 0.0f, 1.0f}}};
+	vm_vec_unrotate(&view.view_x, &unit_x, &Eye_matrix);
+	vm_vec_unrotate(&view.view_y, &unit_y, &Eye_matrix);
+	vm_vec_unrotate(&view.view_z, &unit_z, &Eye_matrix);
+	view.radius = static_cast<float>(transit->field.shape.radius);
+	view.light_speed = static_cast<float>(transit->field.c);
+	view.time = static_cast<float>(transit->clock);
+	view.lead_time = static_cast<float>(trajectory.lead_time);
+	view.leg_time = static_cast<float>(trajectory.leg_time);
+	view.peak_speed = static_cast<float>(trajectory.peak_speed);
+	view.history = static_cast<float>(alc::kHistoryWindow);
+	view.arriving = transit->arriving;
+
+	// The carrying quad sits at the nearest depth the swept bubble can reach, so scene geometry in front
+	// of the whole swept volume is never lensed.
+	const double r_out = transit->field.shape.outer();
+	const double offset_now = alc::center_offset(trajectory, transit->clock);
+	const double offset_old = alc::center_offset(trajectory, transit->clock - alc::kHistoryWindow);
+	const float z_now = view.anchor.xyz.z + view.heading.xyz.z * static_cast<float>(offset_now);
+	const float z_old = view.anchor.xyz.z + view.heading.xyz.z * static_cast<float>(offset_old);
+	// The plane must stay clear of the near clip plane: a quad placed exactly on it is clipped away by rounding in
+	// the clip-space depth, which is what happens to the bubble of an observer inside it.
+	const float nearest_plane = Min_draw_distance + 1.0f;
+	view.depth_plane = std::max(nearest_plane, std::min(z_now, z_old) - static_cast<float>(r_out));
+	alcubierre_buffer_fill_view(*transit, view);
+	return true;
+}
+
+// ---- Mechanics of nearby matter (MODEL.md section 8) ---------------------------------------------
+
+static bool alcubierre_is_transit_member(const object* target)
+{
+	return shipfx_alcubierre_owns_dock_member(target);
+}
+
+bool shipfx_alcubierre_owns_dock_member(const object* objp)
+{
+	return objp && std::any_of(Alcubierre_transits.cbegin(), Alcubierre_transits.cend(), [objp](const auto& transit) {
+		return transit->ship_active && std::any_of(transit->members.cbegin(), transit->members.cend(),
+			[objp](const auto& member) { return member.sig == objp->signature; });
+	});
+}
+
+static const object* alcubierre_assembly_carrier(const object* target);
+
+// A ship that is dying stays a target for the wall's motion (it is carried and turned like any hull), but takes no more damage
+// from it: the tide has no hit left for a hull that is already being destroyed.
+static bool alcubierre_is_wreck(const object* target)
+{
+	return target->type == OBJ_SHIP && Ships[target->instance].flags[Ship::Ship_Flags::Dying];
+}
+
+// A ship docked to a ship whose buffer is up is carried with it (MODEL.md section 13.3), so it is not a target of its own.
+static bool alcubierre_can_affect(object* target)
+{
+	if (target->flags[Object::Object_Flags::Should_be_dead] || !target->flags[Object::Object_Flags::Collides] ||
+	    target->flags[Object::Object_Flags::Invulnerable]) {
+		return false;
+	}
+	if (target->dock_list) {
+		const object* carrier = alcubierre_assembly_carrier(target);
+		if (carrier && carrier != target) {
+			return false;
+		}
+	}
+	switch (target->type) {
+		case OBJ_SHIP:
+			return !Ships[target->instance].is_arriving() && !Ships[target->instance].flags[Ship::Ship_Flags::Depart_warp] &&
+				!ship_get_SIF(target->instance)[Ship::Info_Flags::Navbuoy];
+		case OBJ_WEAPON:
+		case OBJ_DEBRIS:
+		case OBJ_ASTEROID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static void alcubierre_damage(object* target, object* source, const vec3d& center, float damage)
+{
+	switch (target->type) {
+		case OBJ_SHIP:
+			ship_apply_global_damage(target, source, &center, damage, -1, DamageSource::WarpTide);
+			break;
+		case OBJ_ASTEROID:
+			asteroid_hit(target, nullptr, nullptr, damage, nullptr);
+			break;
+		case OBJ_DEBRIS:
+			debris_hit(target, source, &target->pos, damage, nullptr);
+			break;
+		case OBJ_WEAPON: {
+			auto& wp = Weapons[target->instance];
+			if (Weapon_info[wp.weapon_info_index].weapon_hitpoints > 0) {
+				target->hull_strength -= damage;
+				if (target->hull_strength <= 0.0f) {
+					wp.lifeleft = std::min(wp.lifeleft, 0.001f);
+					wp.weapon_flags.set(Weapon::Weapon_Flags::Begun_detonation);
+					wp.weapon_flags.set(Weapon::Weapon_Flags::Destroyed_by_weapon);
+				}
+			}
+			break;
+		}
+		default:
+			break;
+	}
+}
+
+static float alcubierre_hull_maximum(const object* target)
+{
+	if (target->type == OBJ_SHIP) {
+		return Ships[target->instance].ship_max_hull_strength;
+	}
+	return std::max(target->hull_strength, 1.0f);
+}
+
+// Does the swept bubble reach a point that moves from `last_pos` to `pos` (lab frame) during [t0, t1]?
+static bool alcubierre_reaches_path(const AlcubierreTransit& transit, const vec3d& last_pos, const vec3d& pos, double t0, double t1,
+	double extent)
+{
+	const alc::Vec3 x0 = alcubierre_to_vec(last_pos) - alcubierre_to_vec(transit.drift) * (t0 - transit.ref_time);
+	const alc::Vec3 x1 = alcubierre_to_vec(pos) - alcubierre_to_vec(transit.drift) * (t1 - transit.ref_time);
+	const alc::Vec3 r0 = x0 - alc::center(transit.field.trajectory, t0);
+	const alc::Vec3 r1 = x1 - alc::center(transit.field.trajectory, t1);
+	const alc::Vec3 segment = r1 - r0;
+	const double length_squared = alc::dot(segment, segment);
+	const double u = length_squared > 0.0 ? std::clamp(-alc::dot(r0, segment) / length_squared, 0.0, 1.0) : 0.0;
+	const double closest = alc::length(r0 + segment * u);
+	return closest < transit.field.shape.outer() + extent + 1.0;
+}
+
+// Does the swept bubble reach the object during [t0, t1]?
+static bool alcubierre_reaches(const AlcubierreTransit& transit, const object* target, double t0, double t1, double extent)
+{
+	return alcubierre_reaches_path(transit, target->last_pos, target->pos, t0, t1, extent);
+}
+
+static void alcubierre_add_velocity(object* target, const alc::Vec3& dv)
+{
+	const vec3d change = alcubierre_to_vec3d(dv);
+	target->phys_info.vel += change;
+	if (target->type == OBJ_SHIP) {
+		target->phys_info.desired_vel += change;
+		vm_vec_rotate(&target->phys_info.prev_ramp_vel, &target->phys_info.vel, &target->orient);
+	}
+}
+
+static void alcubierre_rotate_orientation(object* target, const alc::Vec3& rotation)
+{
+	const double angle = alc::length(rotation);
+	if (angle < 1.0e-9) {
+		return;
+	}
+	const alc::Vec3 axis = rotation / angle;
+	const double cs = std::cos(angle), sn = std::sin(angle);
+	vec3d* axes[3] = {&target->orient.vec.rvec, &target->orient.vec.uvec, &target->orient.vec.fvec};
+	for (auto* axis_vec : axes) {
+		const alc::Vec3 a = alcubierre_to_vec(*axis_vec);
+		const alc::Vec3 rotated = a * cs + alc::cross(axis, a) * sn + axis * (alc::dot(axis, a) * (1.0 - cs));
+		*axis_vec = alcubierre_to_vec3d(rotated);
+	}
+	vm_orthogonalize_matrix(&target->orient);
+}
+
+// ---- Static metric buffer (MODEL.md section 13) -----------------------------------------------------
+
+constexpr double ALCUBIERRE_BUFFER_PREDICT_WINDOW = 1.5;   // s ahead the wall is looked for
+constexpr double ALCUBIERRE_BUFFER_PREDICT_STEP = 0.1;     // s between samples of the predicted wall path
+constexpr double ALCUBIERRE_BUFFER_PREDICT_PERIOD = 0.1;   // s between two prediction passes
+constexpr double ALCUBIERRE_BUFFER_PREDICT_MIN_SPEED = 100.0; // u/s below which a wall is not a hazard (0.05 c)
+constexpr double ALCUBIERRE_BUFFER_HISTORY_SPAN = alc::kHistoryWindow;   // s of defender positions kept for the lens: the whole trace window
+constexpr int ALCUBIERRE_BUFFER_DENSE_SAMPLES = alc::kBufferDenseSamples;  // dense reads of the matched flow, from which the lens's ages are placed
+constexpr double ALCUBIERRE_BUFFER_DENSE_STEP = alc::kBufferDenseStep;     // s between them: the samples cover the history window
+constexpr double ALCUBIERRE_BUFFER_RADIUS_FACTOR = 1.35;   // R_D = factor * hull radius, as for a transit
+constexpr double ALCUBIERRE_BUFFER_DROPOUT_STRENGTH = 0.5; // an attacker whose hull centre is inside r_in(D) while s is above this drops out
+constexpr double ALCUBIERRE_BUFFER_NONFINITE_DEMAND = 1.0e30;
+constexpr int ALCUBIERRE_TIDE_CELLS_PER_AXIS = 4;          // cells of the hull along each axis, at most
+constexpr int ALCUBIERRE_TIDE_CELLS_PER_FRAME = 256;       // cells integrated in one frame, at most
+constexpr double ALCUBIERRE_TIDE_CATCHUP_MAX = 0.5;        // s of a cell's reach integrated at once when the budget skipped it before
+constexpr int ALCUBIERRE_LETHAL_RETRIES = 4;               // times a killing hit is repeated while the target is still alive
+
+static_assert((ALCUBIERRE_BUFFER_DENSE_SAMPLES - 1) * ALCUBIERRE_BUFFER_DENSE_STEP < alc::kHistoryWindow + 1.0e-9 &&
+		(ALCUBIERRE_BUFFER_DENSE_SAMPLES - 1) * ALCUBIERRE_BUFFER_DENSE_STEP > alc::kHistoryWindow - 1.0e-9,
+	"the dense reads of the matched flow span the history window of the lens");
+
+// Whether the player's own ship braces by itself when the wall of a transit is predicted to reach it (the same prediction as
+// for AI ships). The control and the sexp work either way; a sexp that sets the ship's auto-bracing overrides this.
+static bool Alcubierre_player_auto_brace = true;
+
+// coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
+static auto PlayerAutoBraceOption __UNUSED = options::OptionBuilder<bool>("Game.AlcubierreAutoBrace",
+	std::pair<const char*, int>{"Automatic Metric Buffer", -1},
+	std::pair<const char*, int>{"Let your ship brace its metric buffer by itself when a warp wall is about to reach it, as AI ships do. The brace control works either way.", -1})
+	.category(std::make_pair("Game", 1824))
+	.level(options::ExpertLevel::Advanced)
+	.default_val(true)
+	.bind_to(&Alcubierre_player_auto_brace)
+	.importance(40)
+	.flags({options::OptionFlags::AlcubierreInterface})
+	.finish();
+
+// Buffer events go to the engine log and, for the test missions, to the file named by ALCUBIERRE_TRACE_FILE.
+static void alcubierre_buffer_log(const char* format, ...)
+{
+	char text[512];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(text, sizeof(text), format, args);
+	va_end(args);
+	mprintf(("%s", text));
+	alcubierre_trace("%s", text);
+}
+
+static double alcubierre_now()
+{
+	if (alcubierre_active_fixed_step() > 0.0) {
+		return Alcubierre_fixed_clock;
+	}
+	return static_cast<double>(f2fl(Missiontime));
+}
+
+static bool alcubierre_buffer_enabled()
+{
+	return !(Game_mode & GM_MULTIPLAYER);
+}
+
+static bool alcubierre_buffer_state_current(const AlcubierreBufferState& state, const object* objp)
+{
+	return objp && objp->type == OBJ_SHIP && state.object.sig == objp->signature &&
+	       state.subsystem_generation == ship_subsystem_generation(&Ships[objp->instance]);
+}
+
+static AlcubierreBufferState* alcubierre_buffer_find(const object* objp)
+{
+	for (auto& state : Alcubierre_buffers) {
+		if (alcubierre_buffer_state_current(state, objp)) {
+			return &state;
+		}
+	}
+	return nullptr;
+}
+
+static AlcubierreBufferState& alcubierre_buffer_state_for(object* objp)
+{
+	if (auto* state = alcubierre_buffer_find(objp)) {
+		return *state;
+	}
+	Alcubierre_buffers.emplace_back();
+	auto& state = Alcubierre_buffers.back();
+	state.object = object_h(objp);
+	state.subsystem_generation = ship_subsystem_generation(&Ships[objp->instance]);
+	state.auto_brace = objp != Player_obj;
+	return state;
+}
+
+// Turn-on and turn-off factor of the buffer at mission time `now`: 0 when it is not up.
+static double alcubierre_buffer_factor(const AlcubierreBufferState& state, double now)
+{
+	return alc::buffer_ramp(now - state.t_on) * (1.0 - alc::buffer_ramp(now - state.t_off));
+}
+
+// The overload damages the engine subsystems, so a ship without one cannot carry a buffer.
+static bool alcubierre_buffer_has_engine(ship* shipp)
+{
+	for (auto* ss = GET_FIRST(&shipp->subsys_list); ss != END_OF_LIST(&shipp->subsys_list); ss = GET_NEXT(ss)) {
+		if (ss->system_info->type == SUBSYSTEM_ENGINE && ss->max_hits > 0.0f) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The ship and every object docked to it, directly or through other docked objects, the ship first.
+static void alcubierre_collect_assembly(const object* objp, SCP_vector<const object*>& assembly)
+{
+	assembly.clear();
+	assembly.push_back(objp);
+	for (size_t i = 0; i < assembly.size(); ++i) {
+		for (const auto* link = assembly[i]->dock_list; link; link = link->next) {
+			if (std::find(assembly.begin(), assembly.end(), link->docked_objp) == assembly.end()) {
+				assembly.push_back(link->docked_objp);
+			}
+		}
+	}
+}
+
+// The radius of the hull that the buffer has to contain: that of the ship, or for a ship with docked partners the radius about
+// the ship's own position of the whole assembly (every member inside r_in(D), as for the bubble of a docked transit).
+static float alcubierre_buffer_hull_radius(const object* objp)
+{
+	float radius = objp->radius;
+	if (!objp->dock_list) {
+		return radius;
+	}
+	SCP_vector<const object*> assembly;
+	alcubierre_collect_assembly(objp, assembly);
+	for (const auto* member : assembly) {
+		radius = std::max(radius, vm_vec_dist(&member->pos, &objp->pos) + member->radius);
+	}
+	return radius;
+}
+
+// The ship of a docked assembly that carries the whole assembly through a wall: the one of the lowest signature among those
+// whose buffer is up. Null when no ship of the assembly has its buffer up (every object then takes the tide on its own).
+static const object* alcubierre_assembly_carrier(const object* target)
+{
+	if (Alcubierre_buffers.empty() || !target->dock_list) {
+		return nullptr;
+	}
+	SCP_vector<const object*> assembly;
+	alcubierre_collect_assembly(target, assembly);
+	const object* carrier = nullptr;
+	const double now = alcubierre_now();
+	for (const auto* member : assembly) {
+		const auto* state = alcubierre_buffer_find(member);
+		if (state && member->type == OBJ_SHIP && !member->flags[Object::Object_Flags::Should_be_dead] &&
+			alcubierre_buffer_factor(*state, now) > 0.0 && (!carrier || member->signature < carrier->signature)) {
+			carrier = member;
+		}
+	}
+	return carrier;
+}
+
+// The brace is possible: the class has a buffer, the same engine gate as warping, not in a transit of its own.
+static bool alcubierre_buffer_available(object* objp)
+{
+	if (!alcubierre_buffer_enabled() || objp->type != OBJ_SHIP || objp->flags[Object::Object_Flags::Should_be_dead]) {
+		return false;
+	}
+	auto* shipp = &Ships[objp->instance];
+	const auto& sip = Ship_info[shipp->ship_info_index];
+	if (!sip.alcubierre_buffer || !std::isfinite(sip.alcubierre_buffer_capacity) || sip.alcubierre_buffer_capacity <= 0.0f) {
+		return false;
+	}
+	if (!(objp->radius > 0.0f) || !std::isfinite(objp->radius)) {
+		return false;
+	}
+	if (shipp->flags[Ship::Ship_Flags::Dying] || shipp->flags[Ship::Ship_Flags::Depart_warp] || shipp->is_arriving()) {
+		return false;
+	}
+	if (alcubierre_is_transit_member(objp)) {
+		return false;
+	}
+	if (!alcubierre_buffer_has_engine(shipp)) {
+		if (std::find(Alcubierre_engineless_logged.begin(), Alcubierre_engineless_logged.end(), objp->signature) ==
+			Alcubierre_engineless_logged.end()) {
+			Alcubierre_engineless_logged.push_back(objp->signature);
+			alcubierre_buffer_log("Alcubierre buffer: %s has no engine subsystem and cannot brace\n", shipp->ship_name);
+		}
+		return false;
+	}
+	return ship_engine_ok_to_warp_unbuffered(shipp) != 0;
+}
+
+// The wall of this transit is on the hull: its shell is within a hull radius of the ship's centre.
+static bool alcubierre_wall_on_hull(const AlcubierreTransit& transit, const object* objp)
+{
+	if (!transit.ship_active) {
+		return false;
+	}
+	const alc::Vec3 relative = alcubierre_to_vec(objp->pos) - alcubierre_to_vec(transit.drift) * (transit.clock - transit.ref_time) -
+		alc::center(transit.field.trajectory, transit.clock);
+	return alc::length(relative) < transit.field.shape.outer() + alcubierre_buffer_hull_radius(objp);
+}
+
+// A new brace is refused while a wall that was on the hull when the last one ended is still on it.
+static bool alcubierre_buffer_wall_blocked(AlcubierreBufferState& state, const object* objp)
+{
+	for (size_t i = 0; i < state.blocked_transits.size();) {
+		const auto* transit = alcubierre_find(state.blocked_transits[i]);
+		if (!transit || !alcubierre_wall_on_hull(*transit, objp)) {
+			state.blocked_transits.erase(state.blocked_transits.begin() + i);
+			continue;
+		}
+		return true;
+	}
+	return false;
+}
+
+// The elapsed time of the turn-on ramp at which it has reached `factor` (0 to 1).
+static double alcubierre_buffer_ramp_elapsed(double factor)
+{
+	double lo = 0.0, hi = alc::kBufferRamp;
+	for (int i = 0; i < 40; ++i) {
+		const double mid = 0.5 * (lo + hi);
+		if (alc::buffer_ramp(mid) < factor) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	return 0.5 * (lo + hi);
+}
+
+bool shipfx_alcubierre_buffer_blocks_warp(const ship* shipp)
+{
+	if (Alcubierre_buffers.empty() || !shipp || shipp->objnum < 0) {
+		return false;
+	}
+	const double now = alcubierre_now();
+	for (const auto& state : Alcubierre_buffers) {
+		auto* objp = state.object.objp_or_null();
+		if (alcubierre_buffer_state_current(state, objp) && &Ships[objp->instance] == shipp) {
+			return state.braced || now < state.lockout_until;
+		}
+	}
+	return false;
+}
+
+bool shipfx_alcubierre_buffer_brace(object* objp)
+{
+	if (!objp || !alcubierre_buffer_available(objp)) {
+		return false;
+	}
+	auto& state = alcubierre_buffer_state_for(objp);
+	const double now = alcubierre_now();
+	if (state.braced || now < state.lockout_until || now < state.cooldown_until || alcubierre_buffer_wall_blocked(state, objp)) {
+		return false;
+	}
+	// A brace that starts while the turn-off of the last one is still running continues from the present factor.
+	const double carried = alcubierre_buffer_factor(state, now);
+	state.braced = true;
+	++state.brace_epoch;
+	state.t_on = carried > 0.0 ? now - alcubierre_buffer_ramp_elapsed(carried) : now;
+	state.t_off = ALCUBIERRE_BUFFER_NEVER;
+	state.strength = 1.0;
+	state.demand = 0.0;
+	state.demand_peak = 0.0;
+	state.flow_peak = 0.0;
+	state.overloaded = false;
+	state.overload_paid = 0.0;
+	state.history.clear();
+	const auto& sip = Ship_info[Ships[objp->instance].ship_info_index];
+	alcubierre_buffer_log("Alcubierre buffer: brace %s at %.3f s, capacity %.2f, duration %.2f s\n", Ships[objp->instance].ship_name, now,
+		sip.alcubierre_buffer_capacity, sip.alcubierre_buffer_duration);
+	return true;
+}
+
+// `punish` false: the end is the ship's own choice (a sexp release), so neither the lockout of an overload nor the cooldown applies.
+static void alcubierre_buffer_end(AlcubierreBufferState& state, const char* reason, bool punish = true)
+{
+	auto* objp = state.object.objp_or_null();
+	if (!state.braced) {
+		return;
+	}
+	const double now = alcubierre_now();
+	state.braced = false;
+	++state.brace_epoch;
+	state.t_off = now;
+	state.blocked_transits.clear();
+	if (objp && objp->type == OBJ_SHIP) {
+		const auto& ended_sip = Ship_info[Ships[objp->instance].ship_info_index];
+		if (punish) {
+			state.cooldown_until = now + ended_sip.alcubierre_buffer_cooldown;
+			for (const auto& transit : Alcubierre_transits) {
+				if (alcubierre_wall_on_hull(*transit, objp)) {
+					state.blocked_transits.push_back(transit->id);
+				}
+			}
+		}
+	}
+	const char* name = objp && objp->type == OBJ_SHIP ? Ships[objp->instance].ship_name : "?";
+	if (punish && state.overloaded && objp && objp->type == OBJ_SHIP) {
+		const auto& sip = Ship_info[Ships[objp->instance].ship_info_index];
+		state.lockout_until = now + sip.alcubierre_buffer_lockout;
+		alcubierre_buffer_log("Alcubierre buffer: end %s at %.3f s (%s), overloaded, buffer and warp locked out until %.3f s, demand peak %.2f, flow peak %.4f c\n",
+			name, now, reason, state.lockout_until, state.demand_peak, state.flow_peak);
+	} else {
+		alcubierre_buffer_log("Alcubierre buffer: end %s at %.3f s (%s), demand peak %.2f, flow peak %.4f c\n", name, now, reason,
+			state.demand_peak, state.flow_peak);
+	}
+}
+
+void shipfx_alcubierre_buffer_release(object* objp, bool punish)
+{
+	if (auto* state = alcubierre_buffer_find(objp)) {
+		alcubierre_buffer_end(*state, "released", punish);
+	}
+}
+
+void shipfx_alcubierre_buffer_own_warp(object* objp)
+{
+	if (auto* state = alcubierre_buffer_find(objp)) {
+		alcubierre_buffer_end(*state, "own warp");
+	}
+}
+
+void shipfx_alcubierre_buffer_set_auto(object* objp, bool enable)
+{
+	if (objp && objp->type == OBJ_SHIP && alcubierre_buffer_enabled()) {
+		auto& state = alcubierre_buffer_state_for(objp);
+		state.auto_brace = enable;
+		state.auto_explicit = true;
+	}
+}
+
+bool shipfx_alcubierre_buffer_hud(const ship* shipp, AlcubierreBufferHud& out)
+{
+	const auto& sip = Ship_info[shipp->ship_info_index];
+	if (!alcubierre_buffer_enabled() || !sip.alcubierre_buffer || sip.alcubierre_buffer_capacity <= 0.0f) {
+		return false;
+	}
+	out = AlcubierreBufferHud{};
+	out.capacity = sip.alcubierre_buffer_capacity;
+	const double now = alcubierre_now();
+	const auto* state = shipp->objnum >= 0 ? alcubierre_buffer_find(&Objects[shipp->objnum]) : nullptr;
+	if (state) {
+		out.demand = static_cast<float>(std::min(state->demand, 1.0e30));
+		out.strength = static_cast<float>(state->strength);
+	}
+	if (state && state->braced) {
+		out.state = AlcubierreBufferHudState::Braced;
+	} else if (state && now < state->lockout_until) {
+		out.state = AlcubierreBufferHudState::Lockout;
+		out.time_left = static_cast<float>(state->lockout_until - now);
+	} else if (state && now < state->cooldown_until) {
+		out.state = AlcubierreBufferHudState::Cooldown;
+		out.time_left = static_cast<float>(state->cooldown_until - now);
+	} else if (!ship_engine_ok_to_warp_unbuffered(const_cast<ship*>(shipp)) || shipp->flags[Ship::Ship_Flags::Dying]) {
+		out.state = AlcubierreBufferHudState::Offline;
+	}
+	return true;
+}
+
+// The buffer's shape for one defender and one transit over the field interval [t0, t1]: R_D = 1.35 hull radius, the
+// centre path from the attacker's flow.
+static alc::Buffer alcubierre_make_buffer(const AlcubierreTransit& transit, const object* target, double strength, double t0,
+	double t1)
+{
+	alc::Buffer buffer;
+	buffer.shape.kind = alc::ShapeKind::CompactPoly;
+	buffer.shape.radius = ALCUBIERRE_BUFFER_RADIUS_FACTOR * alcubierre_buffer_hull_radius(target);
+	buffer.strength = strength;
+	const alc::Vec3 start = alcubierre_to_vec(target->last_pos) - alcubierre_to_vec(transit.drift) * (t0 - transit.ref_time);
+	const alc::Vec3 centre_p = alc::momentum_from_velocity(
+		alcubierre_to_vec(target->phys_info.vel) - alcubierre_to_vec(transit.drift), transit.field.c);
+	alc::buffer_set_path(transit.field, buffer, t0, t1, start, centre_p);
+	return buffer;
+}
+
+// A wall of a moving transit is predicted to reach the hull within the prediction window: the sampled analytic
+// path of the bubble centre (alc::center) against the ship's straight-line path, both in the field frame. Returns the id of
+// the transit whose wall it is, 0 when there is none.
+static int alcubierre_buffer_wall_predicted(const object* objp)
+{
+	for (const auto& transit : Alcubierre_transits) {
+		if (!transit->ship_active) {
+			continue;
+		}
+		const auto& trajectory = transit->field.trajectory;
+		const double reach = transit->field.shape.outer() + alcubierre_buffer_hull_radius(objp);
+		const alc::Vec3 position = alcubierre_to_vec(objp->pos);
+		const alc::Vec3 velocity = alcubierre_to_vec(objp->phys_info.vel);
+		const alc::Vec3 drift = alcubierre_to_vec(transit->drift);
+		alc::Vec3 previous;
+		bool have_previous = false;
+		for (double tau = 0.0; tau <= ALCUBIERRE_BUFFER_PREDICT_WINDOW + 1.0e-9; tau += ALCUBIERRE_BUFFER_PREDICT_STEP) {
+			const double t = transit->clock + tau;
+			const alc::Vec3 relative = (position + velocity * tau - drift * (t - transit->ref_time)) - alc::center(trajectory, t);
+			if (have_previous) {
+				const alc::Vec3 segment = relative - previous;
+				const double length_squared = alc::dot(segment, segment);
+				const double u = length_squared > 0.0 ? std::clamp(-alc::dot(previous, segment) / length_squared, 0.0, 1.0) : 0.0;
+				if (alc::length(previous + segment * u) < reach && std::fabs(alc::speed(trajectory, t)) > ALCUBIERRE_BUFFER_PREDICT_MIN_SPEED) {
+					return transit->id;
+				}
+			}
+			previous = relative;
+			have_previous = true;
+		}
+	}
+	return 0;
+}
+
+enum class AlcubierreRefusal { None = 0, Cooldown = 1, WallOnHull = 2 };
+
+static AlcubierreRefusal alcubierre_buffer_refusal(AlcubierreBufferState* state, const object* objp, double now)
+{
+	if (!state) {
+		return AlcubierreRefusal::None;
+	}
+	if (now < state->cooldown_until) {
+		return AlcubierreRefusal::Cooldown;
+	}
+	return alcubierre_buffer_wall_blocked(*state, objp) ? AlcubierreRefusal::WallOnHull : AlcubierreRefusal::None;
+}
+
+static void alcubierre_buffer_predict(double now)
+{
+	for (auto* so = GET_FIRST(&Ship_obj_list); so != END_OF_LIST(&Ship_obj_list); so = GET_NEXT(so)) {
+		auto* objp = &Objects[so->objnum];
+		const auto& sip = Ship_info[Ships[objp->instance].ship_info_index];
+		if (!sip.alcubierre_buffer) {
+			continue;
+		}
+		const auto* state = alcubierre_buffer_find(objp);
+		const bool wants_auto = state && state->auto_explicit ? state->auto_brace : (objp != Player_obj || Alcubierre_player_auto_brace);
+		if (!wants_auto || (state && (state->braced || now < state->lockout_until)) || !alcubierre_buffer_available(objp)) {
+			continue;
+		}
+		const int wall = alcubierre_buffer_wall_predicted(objp);
+		if (wall == 0) {
+			continue;
+		}
+		// A refused brace is logged once for each wall and reason; the prediction runs again every 0.1 s.
+		auto* mutable_state = alcubierre_buffer_find(objp);
+		const AlcubierreRefusal refusal = alcubierre_buffer_refusal(mutable_state, objp, now);
+		if (refusal == AlcubierreRefusal::None) {
+			alcubierre_buffer_log("Alcubierre buffer: wall predicted over %s within %.1f s\n", Ships[objp->instance].ship_name,
+				ALCUBIERRE_BUFFER_PREDICT_WINDOW);
+			shipfx_alcubierre_buffer_brace(objp);
+			continue;
+		}
+		const int key = 4 * wall + static_cast<int>(refusal);
+		if (std::find(mutable_state->refusals_logged.begin(), mutable_state->refusals_logged.end(), key) == mutable_state->refusals_logged.end()) {
+			mutable_state->refusals_logged.push_back(key);
+			alcubierre_buffer_log("Alcubierre buffer: wall predicted over %s (transit %d), brace refused: %s\n", Ships[objp->instance].ship_name,
+				wall, refusal == AlcubierreRefusal::Cooldown ? "cooldown" : "a wall of the last brace is still on the hull");
+		}
+	}
+}
+
+static void alcubierre_buffer_remove_history(AlcubierreBufferState& state, double now)
+{
+	size_t drop = 0;
+	while (drop < state.history.size() && state.history[drop].time < now - ALCUBIERRE_BUFFER_HISTORY_SPAN) {
+		++drop;
+	}
+	if (drop > 0) {
+		state.history.erase(state.history.begin(), state.history.begin() + drop);
+	}
+}
+
+// Lifecycle of the buffers, once per frame: duration, engines, the position history for the lens, and the
+// prediction of the AI.
+static void alcubierre_buffer_update()
+{
+	if (!alcubierre_buffer_enabled()) {
+		return;
+	}
+	const double now = alcubierre_now();
+	const bool has_active_transit = std::any_of(Alcubierre_transits.cbegin(), Alcubierre_transits.cend(),
+		[](const auto& transit) { return transit->ship_active; });
+	for (size_t i = 0; i < Alcubierre_buffers.size();) {
+		auto& state = Alcubierre_buffers[i];
+		auto* objp = state.object.objp_or_null();
+		if (!alcubierre_buffer_state_current(state, objp) || objp->flags[Object::Object_Flags::Should_be_dead]) {
+			Alcubierre_buffers.erase(Alcubierre_buffers.begin() + i);
+			continue;
+		}
+		const auto& sip = Ship_info[Ships[objp->instance].ship_info_index];
+		if (!has_active_transit) {
+			state.demand = 0.0;
+			state.strength = 1.0;
+		}
+		if (state.braced) {
+			if (alcubierre_is_transit_member(objp)) {
+				alcubierre_buffer_end(state, "own warp");
+			} else if (Ships[objp->instance].flags[Ship::Ship_Flags::Dying]) {
+				alcubierre_buffer_end(state, "destroyed");
+			} else if (!ship_engine_ok_to_warp_unbuffered(&Ships[objp->instance])) {
+				alcubierre_buffer_end(state, "engines");
+			} else if (now - state.t_on >= sip.alcubierre_buffer_duration) {
+				alcubierre_buffer_end(state, "duration");
+			} else if (state.overloaded && state.demand <= 0.0) {
+				alcubierre_buffer_end(state, "overload, wall passed");
+			}
+		}
+		if (alcubierre_buffer_factor(state, now) > 0.0) {
+			state.history.push_back({now, objp->pos});
+		}
+		alcubierre_buffer_remove_history(state, now);
+		++i;
+	}
+	if (has_active_transit && now >= Alcubierre_next_prediction) {
+		Alcubierre_next_prediction = now + ALCUBIERRE_BUFFER_PREDICT_PERIOD;
+		alcubierre_buffer_predict(now);
+	}
+}
+
+static bool alcubierre_sample_is_after(double time, const AlcubierreBufferSample& sample)
+{
+	return time < sample.time;
+}
+
+static vec3d alcubierre_buffer_position_at(const AlcubierreBufferState& state, double time)
+{
+	const auto& history = state.history;
+	if (time <= history.front().time) {
+		return history.front().position;
+	}
+	if (time >= history.back().time) {
+		return history.back().position;
+	}
+	// The last sample that is not after `time`; the history spans the whole trace window, so a linear scan per read would
+	// cost the dense reads of every frame the length of it.
+	const auto after = std::upper_bound(history.begin(), history.end(), time, alcubierre_sample_is_after);
+	const size_t i = std::min(static_cast<size_t>(after - history.begin()) - 1, history.size() - 2);
+	const double span = history[i + 1].time - history[i].time;
+	const float w = span > 0.0 ? static_cast<float>((time - history[i].time) / span) : 0.0f;
+	const vec3d& a = history[i].position;
+	const vec3d& b = history[i + 1].position;
+	vec3d out;
+	out.xyz.x = a.xyz.x + (b.xyz.x - a.xyz.x) * w;
+	out.xyz.y = a.xyz.y + (b.xyz.y - a.xyz.y) * w;
+	out.xyz.z = a.xyz.z + (b.xyz.z - a.xyz.z) * w;
+	return out;
+}
+
+// The place of the defender `age` seconds ago in the field frame of the transit (the lab place minus the drift of the field).
+static alc::Vec3 alcubierre_buffer_field_place(const AlcubierreBufferState& state, const AlcubierreTransit& transit, double now, double age)
+{
+	const alc::Vec3 lab = alcubierre_to_vec(alcubierre_buffer_position_at(state, now - age));
+	return lab - alcubierre_to_vec(transit.drift) * ((transit.clock - age) - transit.ref_time);
+}
+
+// The buffer of the braced defender whose bubble meets the swept bubble of this transit, for the lens: the pair
+// is carried in the attacker's bubble slot (MODEL.md section 13).
+static void alcubierre_buffer_fill_view(const AlcubierreTransit& transit, AlcubierreBubbleView& view)
+{
+	if (Alcubierre_buffers.empty() || !alcubierre_buffer_enabled()) {
+		return;
+	}
+	const double now = alcubierre_now();
+	const auto& trajectory = transit.field.trajectory;
+	const alc::Vec3 drift = alcubierre_to_vec(transit.drift);
+	for (const auto& state : Alcubierre_buffers) {
+		auto* objp = state.object.objp_or_null();
+		if (!alcubierre_buffer_state_current(state, objp) || state.history.empty() ||
+		    (!state.braced && now - state.t_off > ALCUBIERRE_BUFFER_HISTORY_SPAN) ||
+			alcubierre_is_transit_member(objp)) {
+			continue;
+		}
+		alc::Shape shape_d;
+		shape_d.radius = ALCUBIERRE_BUFFER_RADIUS_FACTOR * alcubierre_buffer_hull_radius(objp);
+		const alc::Vec3 centre_now = alcubierre_to_vec(objp->pos) - drift * (transit.clock - transit.ref_time);
+		const alc::Vec3 a0 = alc::center(trajectory, transit.clock);
+		const alc::Vec3 segment = alc::center(trajectory, transit.clock - alc::kHistoryWindow) - a0;
+		const double length_squared = alc::dot(segment, segment);
+		const double u = length_squared > 0.0 ? std::clamp(alc::dot(centre_now - a0, segment) / length_squared, 0.0, 1.0) : 0.0;
+		if (alc::length(centre_now - (a0 + segment * u)) >= transit.field.shape.outer() + shape_d.outer() + 1.0) {
+			continue;
+		}
+		view.buffer_radius = static_cast<float>(shape_d.radius);
+		view.buffer_hull = alcubierre_buffer_hull_radius(objp);
+		view.buffer_strength = static_cast<float>(state.strength);
+		view.buffer_on = static_cast<float>(transit.clock - (now - state.t_on));
+		view.buffer_off = state.braced ? 1.0e9f : static_cast<float>(transit.clock - (now - state.t_off));
+		// The samples of the history are placed where the matched flow changes (MODEL.md section 13.4): the flow is read
+		// densely first, and the sixteen ages follow its variation.
+		double dense_flow[ALCUBIERRE_BUFFER_DENSE_SAMPLES];
+		for (int j = 0; j < ALCUBIERRE_BUFFER_DENSE_SAMPLES; ++j) {
+			const double age = j * ALCUBIERRE_BUFFER_DENSE_STEP;
+			dense_flow[j] = alc::buffer_matched_flow(transit.field, shape_d, alcubierre_buffer_field_place(state, transit, now, age), transit.clock - age);
+		}
+		double ages[ALCUBIERRE_BUFFER_HISTORY];
+		alc::buffer_history_ages(dense_flow, ALCUBIERRE_BUFFER_DENSE_SAMPLES, ALCUBIERRE_BUFFER_DENSE_STEP, ALCUBIERRE_BUFFER_HISTORY, ALCUBIERRE_BUFFER_FINE, ages);
+		float nearest_depth = 1.0e30f;
+		double flow_peak = 0.0;
+		double distance_now = 1.0e30;
+		for (int k = 0; k < ALCUBIERRE_BUFFER_HISTORY; ++k) {
+			const double age = ages[k];
+			view.buffer_age[k] = static_cast<float>(age);
+			const alc::Vec3 place = alcubierre_buffer_field_place(state, transit, now, age);
+			const alc::Vec3 field_relative = place - trajectory.anchor;
+			const vec3d world = alcubierre_to_vec3d(field_relative);
+			vm_vec_rotate(&view.buffer_centre[k], &world, &Eye_matrix);
+			vec3d at_anchor;
+			vm_vec_add(&at_anchor, &view.buffer_centre[k], &view.anchor);
+			nearest_depth = std::min(nearest_depth, at_anchor.xyz.z);
+			if (k == 0) {
+				distance_now = vm_vec_mag(&at_anchor);
+			}
+			const double flow = alc::buffer_matched_flow(transit.field, shape_d, place, transit.clock - age);
+			view.buffer_flow[k] = static_cast<float>(flow);
+			flow_peak = std::max(flow_peak, std::fabs(flow));
+		}
+		// The straight c[0]-c[15] capsule of the lens test is widened by how far the sampled path leaves that line.
+		const alc::Vec3 path_a = alcubierre_to_vec(view.buffer_centre[0]);
+		const alc::Vec3 path_b = alcubierre_to_vec(view.buffer_centre[ALCUBIERRE_BUFFER_HISTORY - 1]);
+		const alc::Vec3 path_segment = path_b - path_a;
+		const double path_length_squared = alc::dot(path_segment, path_segment);
+		double deviation = 0.0;
+		for (int k = 0; k < ALCUBIERRE_BUFFER_HISTORY; ++k) {
+			const alc::Vec3 sample = alcubierre_to_vec(view.buffer_centre[k]);
+			const double along = path_length_squared > 0.0 ? std::clamp(alc::dot(sample - path_a, path_segment) / path_length_squared, 0.0, 1.0) : 0.0;
+			deviation = std::max(deviation, alc::length(sample - (path_a + path_segment * along)));
+		}
+		view.buffer_margin = static_cast<float>(deviation);
+		// With a matched flow whose light-travel image shift across the interior is under half a pixel, only the rays that meet
+		// the attacker's wall as well as the defender's ball need the composite.
+		const double pixel = g3_get_hfov(Proj_fov) / std::max(1, gr_screen.max_w);
+		const double image_shift = flow_peak / transit.field.c * 2.0 * shape_d.inner() / std::max(distance_now, shape_d.radius);
+		view.buffer_flow_small = image_shift < 0.5 * pixel;
+		const float nearest_plane = Min_draw_distance + 1.0f;
+		view.depth_plane = std::max(nearest_plane, std::min(view.depth_plane, nearest_depth - static_cast<float>(shape_d.outer())));
+		return;
+	}
+}
+
+// The overload takes a fraction of the engines' hits through the subsystem path: an engine that reaches 0 is destroyed with
+// the log entry, the explosion and the script hook of any other destroyed subsystem.
+static void alcubierre_buffer_damage_engines(object* objp, double fraction)
+{
+	const object_h handle(objp);
+	auto* shipp = &Ships[objp->instance];
+	const int ship_class = shipp->ship_info_index;
+	for (auto* ss = GET_FIRST(&shipp->subsys_list); ss != END_OF_LIST(&shipp->subsys_list); ss = GET_NEXT(ss)) {
+		if (ss->system_info->type != SUBSYSTEM_ENGINE || ss->max_hits <= 0.0f) {
+			continue;
+		}
+		const bool was_alive = ss->current_hits > 0.0f;
+		ss->current_hits = std::max(0.0f, ss->current_hits - static_cast<float>(fraction) * ss->max_hits);
+		if (was_alive && ss->current_hits <= 0.0f) {
+			if (!do_subobj_destroyed_stuff(shipp, ss, nullptr)) {
+				return;
+			}
+			const auto* live = handle.objp_or_null();
+			if (!live || live->type != OBJ_SHIP || live->flags[Object::Object_Flags::Should_be_dead] ||
+			    shipp->ship_info_index != ship_class) {
+				return;
+			}
+		}
+	}
+	ship_recalc_subsys_strength(shipp);
+}
+
+struct AlcubierreDropout {
+	int transit_id;
+	double time;
+};
+
+// Use the strength and aggregate load at the subframe contact, not the possibly
+// empty load at the far endpoint after a fast bubble has passed the defender.
+static double alcubierre_buffer_contact_strength(const AlcubierreBufferState& state, const object* objp,
+	const alc::Shape& shape, double capacity, double now, double frametime, double frame_offset)
+{
+	const double ramp = alcubierre_buffer_factor(state, now - frametime + frame_offset);
+	if (ramp <= ALCUBIERRE_BUFFER_DROPOUT_STRENGTH) {
+		return 0.0;
+	}
+	const auto start = alcubierre_to_vec(objp->last_pos);
+	const auto lab = start + (alcubierre_to_vec(objp->pos) - start) * (frame_offset / frametime);
+	double demand = 0.0;
+	for (const auto& transit : Alcubierre_transits) {
+		if (!transit->ship_active || transit->clock <= transit->previous_clock) {
+			continue;
+		}
+		const double t = transit->previous_clock + frame_offset;
+		if (t > transit->clock + 1.0e-9) {
+			continue;
+		}
+		alc::Buffer instant;
+		instant.shape = shape;
+		instant.t_begin = instant.t_end = t;
+		instant.path[0] = lab - alcubierre_to_vec(transit->drift) * (t - transit->ref_time);
+		if (alc::length(instant.path[0] - alc::center(transit->field.trajectory, t)) >= shape.outer() + transit->field.shape.outer()) {
+			continue;
+		}
+		instant.flow[0] = alc::buffer_matched_flow(transit->field, shape, instant.path[0], t);
+		demand += alc::buffer_demand(transit->field, instant, t);
+		if (!std::isfinite(demand) || ramp * alc::buffer_strength_for(demand, capacity) <= ALCUBIERRE_BUFFER_DROPOUT_STRENGTH) {
+			return 0.0;
+		}
+	}
+	return ramp * alc::buffer_strength_for(demand, capacity);
+}
+
+static void alcubierre_buffer_collect_dropouts(const AlcubierreBufferState& state, const object* objp, double now,
+	double frametime, double capacity, SCP_vector<AlcubierreDropout>& dropouts)
+{
+	alc::Shape shape;
+	shape.radius = ALCUBIERRE_BUFFER_RADIUS_FACTOR * alcubierre_buffer_hull_radius(objp);
+	const auto start = alcubierre_to_vec(objp->last_pos);
+	const auto delta = alcubierre_to_vec(objp->pos) - start;
+	for (const auto& transit : Alcubierre_transits) {
+		const double t0 = transit->previous_clock;
+		const double t1 = transit->clock;
+		if (!transit->ship_active || t1 <= t0) {
+			continue;
+		}
+		const auto drift = alcubierre_to_vec(transit->drift);
+		const auto x0 = start - drift * (t0 - transit->ref_time);
+		// Every object post-step advances the same shared frame if called.
+		// A transit started too late to get a post-step has t0==t1 above.
+		// If this leg ends early, use only the matching fraction of the
+		// defender's motion instead of its endpoint at the full frame time.
+		const auto x1 = start + delta * std::min((t1 - t0) / frametime, 1.0) - drift * (t1 - transit->ref_time);
+		const double hit = alc::buffer_intercept_time(transit->field.trajectory, x0, x1, t0, t1, shape.inner(),
+			[&](double t) {
+				return alcubierre_buffer_contact_strength(state, objp, shape, capacity, now, frametime,
+					std::min(t - t0, frametime)) > ALCUBIERRE_BUFFER_DROPOUT_STRENGTH;
+			});
+		if (hit < 0.0) {
+			continue;
+		}
+		auto prior = std::find_if(dropouts.begin(), dropouts.end(),
+			[&](const auto& dropout) { return dropout.transit_id == transit->id; });
+		if (prior == dropouts.end()) {
+			dropouts.push_back({transit->id, hit});
+		} else {
+			prior->time = std::min(prior->time, hit);
+		}
+	}
+}
+
+// The attacker's transit ends through the abort path (the lab velocity becomes the drift) and the ship is handled by the
+// ordinary collision code from then on.
+static void alcubierre_buffer_drop_transits(const SCP_vector<AlcubierreDropout>& dropouts)
+{
+	for (const auto& dropout : dropouts) {
+		auto* transit = alcubierre_find(dropout.transit_id);
+		if (!transit || !transit->ship_active || transit->members.empty()) {
+			continue;
+		}
+		auto* attacker = transit->members.front().objp_or_null();
+		if (!attacker || attacker->type != OBJ_SHIP || attacker->flags[Object::Object_Flags::Should_be_dead]) {
+			continue;
+		}
+		auto& attacker_ship = Ships[attacker->instance];
+		auto* effect = transit->arriving ? attacker_ship.warpin_effect.get() : attacker_ship.warpout_effect.get();
+		const bool abortable = effect && effect->isAlcubierre() &&
+			static_cast<WE_Alcubierre*>(effect)->transitId() == dropout.transit_id;
+		if (abortable) {
+			static_cast<WE_Alcubierre*>(effect)->setInterceptPose(*transit, dropout.time);
+		}
+		if (abortable || !transit->dropout_logged) {
+			// An arrival whose warp-in is not an Alcubierre transit has nothing to abort, so the dropout is seen on every frame
+			// that the hull centre stays inside: it is logged once.
+			transit->dropout_logged = true;
+			alcubierre_buffer_log("Alcubierre buffer: dropout %s at %.3f s, its hull centre is inside a braced defender\n", attacker_ship.ship_name,
+				alcubierre_now());
+		}
+		if (transit->arriving) {
+			if (abortable) {
+				attacker_ship.warpin_effect->warpAbort();
+				shipfx_actually_warpin(&attacker_ship, attacker);
+				// Early arrival is already complete here; it does not go through departure control recovery.
+				if (attacker == Player_obj && Player && !attacker->flags[Object::Object_Flags::Should_be_dead]) {
+					hud_subspace_notify_intercepted();
+				}
+			}
+		} else if (abortable) {
+			shipfx_interrupt_alcubierre_warpout(attacker, AlcubierreInterruption::MetricBuffer);
+		}
+	}
+}
+
+// Demand and strength of every braced defender for the transit intervals of this frame (MODEL.md section 13).
+static void alcubierre_buffer_prepare(float frametime, SCP_vector<AlcubierreDropout>& dropouts)
+{
+	if (Alcubierre_buffers.empty() || !alcubierre_buffer_enabled()) {
+		return;
+	}
+	const double now = alcubierre_now();
+	struct PendingOverloadDamage { object_h target; std::uint64_t generation; std::uint64_t brace_epoch; double paid; };
+	SCP_vector<PendingOverloadDamage> pending_damage;
+	for (auto& state : Alcubierre_buffers) {
+		auto* objp = state.object.objp_or_null();
+		if (!alcubierre_buffer_state_current(state, objp) || objp->flags[Object::Object_Flags::Should_be_dead] ||
+		    (alcubierre_buffer_factor(state, now) <= 0.0 && alcubierre_buffer_factor(state, now - frametime) <= 0.0) ||
+		    alcubierre_is_transit_member(objp)) {
+			continue;
+		}
+		auto* shipp = &Ships[objp->instance];
+		const auto& sip = Ship_info[shipp->ship_info_index];
+		const double capacity = sip.alcubierre_buffer_capacity;
+		if (!sip.alcubierre_buffer || !std::isfinite(capacity) || capacity <= 0.0) {
+			continue;
+		}
+		double total = 0.0;
+		for (const auto& transit : Alcubierre_transits) {
+			if (!transit->ship_active) {
+				continue;
+			}
+			const double t0 = transit->previous_clock;
+			const double t1 = transit->clock;
+			alc::Shape shape;
+			shape.radius = ALCUBIERRE_BUFFER_RADIUS_FACTOR * alcubierre_buffer_hull_radius(objp);
+			const double extent = shape.outer();
+			if (t1 <= t0 || !alcubierre_reaches(*transit, objp, t0, t1, extent)) {
+				continue;
+			}
+			const alc::Buffer buffer = alcubierre_make_buffer(*transit, objp, 1.0, t0, t1);
+			for (const double flow : buffer.flow) {
+				state.flow_peak = std::max(state.flow_peak, std::fabs(flow) / transit->field.c);
+			}
+			total += alc::buffer_demand(transit->field, buffer, t1);
+		}
+		if (!std::isfinite(total)) {
+			if (!state.nonfinite_logged) {
+				state.nonfinite_logged = true;
+				alcubierre_buffer_log("Alcubierre buffer: non-finite demand on %s at %.3f s, treated as an overload\n", shipp->ship_name, now);
+			}
+			total = ALCUBIERRE_BUFFER_NONFINITE_DEMAND;
+		}
+		state.demand = total;
+		state.demand_peak = std::max(state.demand_peak, total);
+		state.strength = alc::buffer_strength_for(total, capacity);
+		alcubierre_buffer_collect_dropouts(state, objp, now, frametime, capacity, dropouts);
+		if (total <= 0.0 || !state.braced) {
+			continue;
+		}
+		const double load = std::min(total / capacity, 2.0);
+		const float drain = static_cast<float>(sip.alcubierre_buffer_energy_drain * load * frametime * 0.5);
+		shipp->weapon_energy = std::max(0.0f, shipp->weapon_energy - drain);
+		shipp->afterburner_fuel = std::max(0.0f, shipp->afterburner_fuel - drain);
+		if (total > capacity) {
+			if (!state.overloaded) {
+				alcubierre_buffer_log("Alcubierre buffer: OVERLOAD %s at %.3f s, demand %.2f against capacity %.2f, s %.3f\n", shipp->ship_name,
+					now, total, capacity, state.strength);
+			}
+			state.overloaded = true;
+			const double target = std::min(1.0, total / capacity - 1.0);
+			if (target > state.overload_paid) {
+				pending_damage.push_back({state.object, state.subsystem_generation, state.brace_epoch, target});
+			}
+		}
+	}
+	// Subsystem destruction runs Lua synchronously. It may add or remove buffer states.
+	for (const auto& damage : pending_damage) {
+		auto* objp = damage.target.objp_or_null();
+		if (!objp || objp->flags[Object::Object_Flags::Should_be_dead]) {
+			continue;
+		}
+		auto* state = alcubierre_buffer_find(objp);
+		if (!state || !state->braced || state->subsystem_generation != damage.generation ||
+		    state->brace_epoch != damage.brace_epoch || damage.paid <= state->overload_paid) {
+			continue;
+		}
+		const double fraction = damage.paid - state->overload_paid;
+		state->overload_paid = damage.paid;
+		// This call can destroy or replace any buffer record. Do not use state afterward.
+		alcubierre_buffer_damage_engines(objp, fraction);
+	}
+}
+
+struct AlcubierreDamage {
+	object_h target;
+	object_h source;
+	std::uint64_t subsystem_generation = 0;
+	int transit_id = 0;
+	double strain = 0.0;
+	float amount = 0.0f;
+	bool lethal = false;   // the whole hull has taken the ultimate strain: the target is to be killed
+};
+
+static std::uint64_t alcubierre_crossing_generation(const object* target)
+{
+	return target->type == OBJ_SHIP ? ship_subsystem_generation(&Ships[target->instance]) : 0;
+}
+
+static AlcubierreCrossing* alcubierre_crossing_find(AlcubierreTransit& transit, const object* target)
+{
+	const auto generation = alcubierre_crossing_generation(target);
+	for (auto& crossing : transit.crossings) {
+		if (crossing.signature == target->signature && crossing.subsystem_generation == generation) {
+			return &crossing;
+		}
+	}
+	return nullptr;
+}
+
+static AlcubierreCrossing& alcubierre_crossing_for(AlcubierreTransit& transit, const object* target)
+{
+	if (auto* found = alcubierre_crossing_find(transit, target)) {
+		return *found;
+	}
+	transit.crossings.emplace_back();
+	transit.crossings.back().signature = target->signature;
+	// A replacement class owns new geometry. Retain damage already applied to
+	// the live ship, but don't transfer strain, pending work or old max hull.
+	transit.crossings.back().subsystem_generation = alcubierre_crossing_generation(target);
+	return transit.crossings.back();
+}
+
+// The cells of a hull for the tide (MODEL.md section 8): a grid over the model's bounding box with at most
+// ALCUBIERRE_TIDE_CELLS_PER_AXIS cells along an axis and a cell edge of at least four times the cloud extent of the wall
+// (0.12 R_wall). Only the cells whose centre is inside the bounding ellipsoid of the hull are kept. A hull whose axes are all
+// shorter than that edge (a fighter in any ordinary wall) is one cell: the whole bounding box. An object without a model is one
+// ball of its radius. Each cell has the same volume, so the weights are equal and add to 1.
+static void alcubierre_build_tide_cells(const object* target, double wall_radius, SCP_vector<AlcubierreTideCell>& cells)
+{
+	cells.clear();
+	alc::Vec3 centre;
+	alc::Vec3 half;
+	int count[3] = {1, 1, 1};
+	bool boxed = false;
+	if (target->type == OBJ_SHIP) {
+		const auto* pm = model_get(Ship_info[Ships[target->instance].ship_info_index].model_num);
+		if (pm) {
+			centre = {0.5 * (pm->mins.xyz.x + pm->maxs.xyz.x), 0.5 * (pm->mins.xyz.y + pm->maxs.xyz.y), 0.5 * (pm->mins.xyz.z + pm->maxs.xyz.z)};
+			half = {0.5 * (pm->maxs.xyz.x - pm->mins.xyz.x), 0.5 * (pm->maxs.xyz.y - pm->mins.xyz.y), 0.5 * (pm->maxs.xyz.z - pm->mins.xyz.z)};
+			boxed = half.x + half.y + half.z > 0.0;
+			const double edge = 4.0 * 0.12 * wall_radius;
+			for (int i = 0; i < 3; ++i) {
+				count[i] = std::clamp(static_cast<int>(std::floor(2.0 * alc::component(half, i) / std::max(edge, 1.0e-6))), 1,
+					ALCUBIERRE_TIDE_CELLS_PER_AXIS);
+			}
+		}
+	}
+	const int most = std::max({count[0], count[1], count[2]});
+	AlcubierreTideCell proto;
+	proto.extent = std::min(0.5 * target->radius / most, 0.12 * wall_radius);
+	proto.weight = 1.0;
+	if (!boxed) {
+		proto.ball = true;
+		proto.half = {target->radius, target->radius, target->radius};
+		cells.push_back(proto);
+		return;
+	}
+	proto.offset = centre;
+	proto.half = {half.x / count[0], half.y / count[1], half.z / count[2]};
+	if (most == 1) {
+		cells.push_back(proto);
+		return;
+	}
+	for (int ix = 0; ix < count[0]; ++ix) {
+		for (int iy = 0; iy < count[1]; ++iy) {
+			for (int iz = 0; iz < count[2]; ++iz) {
+				const double n[3] = {2.0 * ((ix + 0.5) / count[0] - 0.5), 2.0 * ((iy + 0.5) / count[1] - 0.5), 2.0 * ((iz + 0.5) / count[2] - 0.5)};
+				if (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1.0) {
+					continue;
+				}
+				AlcubierreTideCell cell = proto;
+				cell.offset = {centre.x + n[0] * half.x, centre.y + n[1] * half.y, centre.z + n[2] * half.z};
+				cells.push_back(cell);
+			}
+		}
+	}
+	if (cells.empty()) {
+		proto.half = half;
+		cells.push_back(proto);
+		return;
+	}
+	for (auto& cell : cells) {
+		cell.weight = 1.0 / static_cast<double>(cells.size());
+	}
+}
+
+// The distance from the object's position to the farthest part of its cells: the sphere the prefilter of the tide uses. For a ship it
+// is the bounding box (a cell is a box of it), and not only the model radius.
+static double alcubierre_tide_extent(const object* target)
+{
+	double extent = target->radius;
+	if (target->type == OBJ_SHIP) {
+		const auto* pm = model_get(Ship_info[Ships[target->instance].ship_info_index].model_num);
+		if (pm) {
+			const double x = std::max(std::fabs(pm->mins.xyz.x), std::fabs(pm->maxs.xyz.x));
+			const double y = std::max(std::fabs(pm->mins.xyz.y), std::fabs(pm->maxs.xyz.y));
+			const double z = std::max(std::fabs(pm->mins.xyz.z), std::fabs(pm->maxs.xyz.z));
+			extent = std::max(extent, std::sqrt(x * x + y * y + z * z));
+		}
+	}
+	return extent;
+}
+
+// The radius about the object's position inside which a wall can matter to it: the cells, and with the buffer up the ball D.
+static double alcubierre_tide_prefilter(const object* target)
+{
+	double extent = alcubierre_tide_extent(target);
+	const AlcubierreBufferState* state = alcubierre_buffer_find(target);
+	if (state && alcubierre_buffer_factor(*state, alcubierre_now()) > 0.0) {
+		extent = std::max(extent, ALCUBIERRE_BUFFER_RADIUS_FACTOR * static_cast<double>(alcubierre_buffer_hull_radius(target)));
+	}
+	return extent;
+}
+
+static alc::Vec3 alcubierre_to_local(const object* target, const alc::Vec3& world)
+{
+	const vec3d source = alcubierre_to_vec3d(world);
+	vec3d local;
+	vm_vec_rotate(&local, &source, &target->orient);
+	return alcubierre_to_vec(local);
+}
+
+static alc::Vec3 alcubierre_to_world(const object* target, const alc::Vec3& local)
+{
+	const vec3d source = alcubierre_to_vec3d(local);
+	vec3d world;
+	vm_vec_unrotate(&world, &source, &target->orient);
+	return alcubierre_to_vec(world);
+}
+
+// The point of the cell nearest to `point` (object axes).
+static alc::Vec3 alcubierre_cell_nearest(const AlcubierreTideCell& cell, const alc::Vec3& point)
+{
+	if (cell.ball) {
+		const alc::Vec3 offset = point - cell.offset;
+		const double distance = alc::length(offset);
+		return distance <= cell.half.x ? point : cell.offset + offset * (cell.half.x / distance);
+	}
+	return {std::clamp(point.x, cell.offset.x - cell.half.x, cell.offset.x + cell.half.x),
+		std::clamp(point.y, cell.offset.y - cell.half.y, cell.offset.y + cell.half.y),
+		std::clamp(point.z, cell.offset.z - cell.half.z, cell.offset.z + cell.half.z)};
+}
+
+// The point of the cell farthest from `point` (object axes).
+static alc::Vec3 alcubierre_cell_farthest(const AlcubierreTideCell& cell, const alc::Vec3& point)
+{
+	if (cell.ball) {
+		const alc::Vec3 offset = point - cell.offset;
+		const double distance = alc::length(offset);
+		const alc::Vec3 direction = distance > 1.0e-12 ? offset / distance : alc::Vec3{1.0, 0.0, 0.0};
+		return cell.offset - direction * cell.half.x;
+	}
+	return {cell.offset.x + (point.x <= cell.offset.x ? cell.half.x : -cell.half.x),
+		cell.offset.y + (point.y <= cell.offset.y ? cell.half.y : -cell.half.y),
+		cell.offset.z + (point.z <= cell.offset.z ? cell.half.z : -cell.half.z)};
+}
+
+// Where the cloud of a cell sits for the whole crossing: the point of the cell nearest to the middle of the wall (the radius
+// (r_in + r_out) / 2 about the bubble centre `bubble`, object axes), on the segment from the point of the cell nearest to the
+// centre to the point farthest from it (the distance grows along it), and kept one cloud extent inside the box. The cloud of a ball
+// (an object without a model) stays at its centre.
+static alc::Vec3 alcubierre_cell_anchor(const AlcubierreTideCell& cell, const alc::Vec3& bubble, double wall_middle)
+{
+	if (cell.ball) {
+		return cell.offset;
+	}
+	const alc::Vec3 closest = alcubierre_cell_nearest(cell, bubble);
+	alc::Vec3 pick = closest;
+	if (alc::length(bubble - closest) < wall_middle) {
+		const alc::Vec3 farthest = alcubierre_cell_farthest(cell, bubble);
+		if (alc::length(bubble - farthest) <= wall_middle) {
+			pick = farthest;
+		} else {
+			double lo = 0.0;
+			double hi = 1.0;
+			for (int i = 0; i < 40; ++i) {
+				const double mid = 0.5 * (lo + hi);
+				if (alc::length(bubble - (closest + (farthest - closest) * mid)) < wall_middle) {
+					lo = mid;
+				} else {
+					hi = mid;
+				}
+			}
+			pick = closest + (farthest - closest) * (0.5 * (lo + hi));
+		}
+	}
+	const alc::Vec3 inner = {std::max(cell.half.x - cell.extent, 0.0), std::max(cell.half.y - cell.extent, 0.0),
+		std::max(cell.half.z - cell.extent, 0.0)};
+	return {std::clamp(pick.x, cell.offset.x - inner.x, cell.offset.x + inner.x), std::clamp(pick.y, cell.offset.y - inner.y, cell.offset.y + inner.y),
+		std::clamp(pick.z, cell.offset.z - inner.z, cell.offset.z + inner.z)};
+}
+
+static double alcubierre_cell_distance(const AlcubierreTideCell& cell, const alc::Vec3& from, const alc::Vec3& to, double u)
+{
+	const alc::Vec3 bubble = from + (to - from) * u;
+	return alc::length(bubble - alcubierre_cell_nearest(cell, bubble));
+}
+
+// The place on the path from `from` to `to` (as the fraction u of it) where the bubble centre first comes within `radius` of the
+// cell, given the fraction `u_closest` at which it is nearest. The distance to a convex cell is convex along a line, so it falls
+// to its minimum and the first place is found by bisection on [0, u_closest]. A path that starts inside gives 0, and one that does
+// not come within `radius` gives the closest place.
+static double alcubierre_cell_first_contact(const AlcubierreTideCell& cell, const alc::Vec3& from, const alc::Vec3& to, double u_closest,
+	double radius)
+{
+	if (alcubierre_cell_distance(cell, from, to, 0.0) <= radius) {
+		return 0.0;
+	}
+	if (alcubierre_cell_distance(cell, from, to, u_closest) >= radius) {
+		return u_closest;
+	}
+	double lo = 0.0;
+	double hi = u_closest;
+	for (int i = 0; i < 40; ++i) {
+		const double mid = 0.5 * (lo + hi);
+		if (alcubierre_cell_distance(cell, from, to, mid) > radius) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	return hi;
+}
+
+// Does the wall of the transit reach the cell during [t0, t1]: the bubble centre, on the straight path between its places at t0 and
+// t1 relative to the cell's box (object axes), comes within the outer radius of the box. The first time it does the anchor of
+// the cell is chosen, and it is kept for the crossing: it is taken where the bubble centre first comes within the outer radius
+// along that path, which does not depend on how long the frame is (the closest place of a frame does).
+static bool alcubierre_cell_reach(const AlcubierreTransit& transit, const object* target, AlcubierreTideCell& cell, double t0, double t1)
+{
+	const alc::Vec3 drift = alcubierre_to_vec(transit.drift);
+	const alc::Vec3 x0 = alcubierre_to_vec(target->last_pos) - drift * (t0 - transit.ref_time);
+	const alc::Vec3 x1 = alcubierre_to_vec(target->pos) - drift * (t1 - transit.ref_time);
+	const alc::Vec3 from = alcubierre_to_local(target, alc::center(transit.field.trajectory, t0) - x0);
+	const alc::Vec3 to = alcubierre_to_local(target, alc::center(transit.field.trajectory, t1) - x1);
+	double lo = 0.0;
+	double hi = 1.0;
+	for (int i = 0; i < 24; ++i) {
+		const double first = lo + (hi - lo) / 3.0;
+		const double second = hi - (hi - lo) / 3.0;
+		if (alcubierre_cell_distance(cell, from, to, first) < alcubierre_cell_distance(cell, from, to, second)) {
+			hi = second;
+		} else {
+			lo = first;
+		}
+	}
+	const double u = 0.5 * (lo + hi);
+	if (alcubierre_cell_distance(cell, from, to, u) >= transit.field.shape.outer() + 1.0) {
+		return false;
+	}
+	if (!cell.anchored) {
+		const double u_first = alcubierre_cell_first_contact(cell, from, to, u, transit.field.shape.outer());
+		cell.anchor = alcubierre_cell_anchor(cell, from + (to - from) * u_first, 0.5 * (transit.field.shape.inner() + transit.field.shape.outer()));
+		cell.anchored = true;
+	}
+	return true;
+}
+
+struct AlcubierreAssemblyMotion {
+	SCP_vector<const object*> members;
+	alc::Vec3 displacement;
+	alc::Vec3 velocity_change;
+	double mass = 0.0;
+};
+
+static double alcubierre_member_mass(const object* member)
+{
+	return std::isfinite(member->phys_info.mass) && member->phys_info.mass > 0.0f ? member->phys_info.mass : 1.0;
+}
+
+// Compute per-hull tide and damage before modifying any member's path.
+// A braced carrier moves the group as one; otherwise average the members'
+// predicted translations by mass, including stationary members in the total.
+static void alcubierre_accumulate_assembly(SCP_vector<AlcubierreAssemblyMotion>& assemblies, const object* member,
+	const alc::Vec3& delta, const alc::Vec3& dv, bool braced)
+{
+	auto found = std::find_if(assemblies.begin(), assemblies.end(), [member](const auto& group) {
+		return std::find(group.members.begin(), group.members.end(), member) != group.members.end();
+	});
+	if (found == assemblies.end()) {
+		assemblies.emplace_back();
+		found = std::prev(assemblies.end());
+		alcubierre_collect_assembly(member, found->members);
+		for (const auto* partner : found->members) {
+			if (!partner->flags[Object::Object_Flags::Should_be_dead]) {
+				found->mass += alcubierre_member_mass(partner);
+			}
+		}
+	}
+	const double weight = braced || found->mass <= 0.0 ? 1.0 : alcubierre_member_mass(member) / found->mass;
+	found->displacement += delta * weight;
+	found->velocity_change += dv * weight;
+}
+
+static void alcubierre_apply_assembly_motion(const SCP_vector<AlcubierreAssemblyMotion>& assemblies)
+{
+	for (const auto& group : assemblies) {
+		const vec3d delta = alcubierre_to_vec3d(group.displacement);
+		for (const auto* member : group.members) {
+			if (member->flags[Object::Object_Flags::Should_be_dead]) {
+				continue;
+			}
+			auto* partner = const_cast<object*>(member);
+			partner->pos += delta;
+			partner->last_pos += delta;
+			alcubierre_add_velocity(partner, group.velocity_change);
+		}
+	}
+}
+
+// The wall reached the cell during [t0, t1]: that time awaits integration of the cell's cloud.
+static void alcubierre_cell_note_reach(AlcubierreTideCell& cell, double t0, double t1)
+{
+	const double length = t1 - t0;
+	cell.reach_time += length;
+	if (cell.pending_time > 0.0) {
+		cell.gap_time += std::max(0.0, t0 - cell.pending_to);
+	} else {
+		cell.pending_from = t0;
+	}
+	cell.pending_to = t1;
+	cell.pending_time += length;
+}
+
+// The interval a cell with time pending is integrated over: from the start of the pending span to its end, but no more than
+// ALCUBIERRE_TIDE_CATCHUP_MAX seconds back from the end (what is older is counted in dropped_time and not integrated).
+static void alcubierre_cell_take_pending(AlcubierreTideCell& cell, double& from, double& to)
+{
+	to = cell.pending_to;
+	const double span = cell.pending_to - cell.pending_from;
+	from = span > ALCUBIERRE_TIDE_CATCHUP_MAX ? to - ALCUBIERRE_TIDE_CATCHUP_MAX : cell.pending_from;
+	cell.dropped_time += span - (to - from);
+	Alcubierre_catchup_dropped += span - (to - from);
+	cell.pending_time = 0.0;
+	cell.pending_from = 0.0;
+	cell.pending_to = 0.0;
+}
+
+static double alcubierre_cell_pending_span(const AlcubierreTideCell& cell)
+{
+	return cell.pending_time > 0.0 ? cell.pending_to - cell.pending_from : 0.0;
+}
+
+// Budget units for integrating `span` seconds of a cell (capped as alcubierre_cell_take_pending caps it) in a frame of
+// length `frame_dt`: one unit per frame interval, at least one.
+static int alcubierre_cell_budget_units(double span, double frame_dt)
+{
+	const double capped = std::min(span, ALCUBIERRE_TIDE_CATCHUP_MAX);
+	if (!(frame_dt > 0.0) || !(capped > frame_dt)) {
+		return 1;
+	}
+	return std::min(static_cast<int>(std::ceil(capped / frame_dt - 1e-9)), ALCUBIERRE_TIDE_CELLS_PER_FRAME);
+}
+
+// Does this crossing still owe a cell some integration (the budget skipped it)?
+static bool alcubierre_crossing_owes(const AlcubierreCrossing& crossing)
+{
+	for (const auto& cell : crossing.cells) {
+		if (cell.pending_time > 0.0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool alcubierre_target_owed(AlcubierreTransit& transit, const object* target)
+{
+	const AlcubierreCrossing* crossing = alcubierre_crossing_find(transit, target);
+	return crossing != nullptr && alcubierre_crossing_owes(*crossing);
+}
+
+// One object crossing one field over the field interval [t0, t1] of this frame (MODEL.md section 8). Each cell of the hull whose
+// box the wall reaches carries its own cloud; the hull is charged the volume-weighted sum of the cells' damage increments, and its
+// centre, velocity and rotation get the volume-weighted mean of the cells' changes (a cell the wall does not reach changes
+// nothing). With the buffer up the centre moves as the composite field carries the hull centre, and a docked assembly moves with it.
+static void alcubierre_apply_tide(AlcubierreTransit& transit, object* target, object* source, double t0, double t1,
+	SCP_vector<AlcubierreDamage>& damage, SCP_vector<AlcubierreAssemblyMotion>& assemblies)
+{
+	if (t1 <= t0) {
+		return;
+	}
+	const alc::Field& field = transit.field;
+	const double c = field.c;
+	AlcubierreCrossing* crossing = alcubierre_crossing_find(transit, target);
+	SCP_vector<AlcubierreTideCell> layout;
+	if (!crossing) {
+		alcubierre_build_tide_cells(target, field.shape.radius, layout);
+	}
+	SCP_vector<AlcubierreTideCell>* cells = crossing ? &crossing->cells : &layout;
+	if (cells->empty() || cells->front().extent <= 0.0) {
+		return;
+	}
+
+	alc::Buffer buffer;
+	const alc::Buffer* buffer_in_use = nullptr;
+	const AlcubierreBufferState* buffer_state = alcubierre_buffer_find(target);
+	if (buffer_state) {
+		const double applied = buffer_state->strength * alcubierre_buffer_factor(*buffer_state, alcubierre_now());
+		if (applied > 0.0) {
+			buffer = alcubierre_make_buffer(transit, target, applied, t0, t1);
+			buffer_in_use = &buffer;
+		}
+	}
+
+	const size_t cell_count = cells->size();
+	SCP_vector<char> reached(cell_count, 0);
+	int reached_count = 0;
+	bool owed = false;
+	for (size_t i = 0; i < cell_count; ++i) {
+		reached[i] = alcubierre_cell_reach(transit, target, (*cells)[i], t0, t1);
+		reached_count += reached[i] ? 1 : 0;
+		owed = owed || (*cells)[i].pending_time > 0.0;
+	}
+	const bool ball_met = buffer_in_use && alcubierre_reaches_path(transit, target->last_pos, target->pos, t0, t1, buffer.shape.radius);
+	if (reached_count == 0 && !ball_met && !owed) {
+		return;
+	}
+	if (!crossing) {
+		crossing = &alcubierre_crossing_for(transit, target);
+		crossing->cells = std::move(layout);
+		crossing->hull_reference = alcubierre_hull_maximum(target);
+		cells = &crossing->cells;
+	}
+
+	const alc::Vec3 axes[3] = {alcubierre_to_vec(target->orient.vec.rvec), alcubierre_to_vec(target->orient.vec.uvec),
+		alcubierre_to_vec(target->orient.vec.fvec)};
+	const alc::Vec3 drift_shift = alcubierre_to_vec(transit.drift) * (t0 - transit.ref_time);
+	// The game velocity is the object's velocity relative to the Eulerian flow, so that a free object
+	// outside the field keeps p and is displaced by b alone while the wall overlaps it.
+	const alc::Vec3 centre_p = alc::momentum_from_velocity(
+		alcubierre_to_vec(target->phys_info.vel) - alcubierre_to_vec(transit.drift), c);
+
+	if (!crossing->begun) {
+		crossing->begun = true;
+		strcpy_s(crossing->name, target->type == OBJ_SHIP ? Ships[target->instance].ship_name : "object");
+		crossing->is_ship = target->type == OBJ_SHIP;
+		crossing->transit_id = transit.id;
+		alcubierre_trace("crossing begin transit %d on %s at (%.1f, %.1f, %.1f) cells %d of %d extent %.2f object radius %.1f\n", transit.id,
+			crossing->name, target->pos.xyz.x, target->pos.xyz.y, target->pos.xyz.z, reached_count, static_cast<int>(cell_count),
+			crossing->cells.front().extent, target->radius);
+	}
+	crossing->seen = true;
+
+	alc::Vec3 centre_delta;
+	alc::Vec3 centre_dv;
+	alc::Vec3 rotation;
+	alc::Vec3 angular_impulse;
+	alc::Vec3 orbital_impulse;
+	SCP_vector<alc::Vec3> arms(cell_count);
+	SCP_vector<alc::Vec3> cell_dv(cell_count);
+	SCP_vector<char> integrated(cell_count, 0);
+	double damage_delta = 0.0;
+	const alc::Vec3 lab_velocity = alcubierre_to_vec(target->phys_info.vel);
+	for (size_t i = 0; i < cell_count; ++i) {
+		auto& cell = crossing->cells[i];
+		if (reached[i]) {
+			alcubierre_cell_note_reach(cell, t0, t1);
+		}
+		if (cell.pending_time <= 0.0) {
+			continue;
+		}
+		// A cell costs one budget unit per frame interval of time it integrates, so a cell catching up on deferred time
+		// cannot take many frames' worth of work in one slot. A frame that has spent nothing yet always takes the cell.
+		const int units = alcubierre_cell_budget_units(alcubierre_cell_pending_span(cell), t1 - t0);
+		const bool budget_spent = Alcubierre_tide_cells_used > 0 &&
+			(Alcubierre_tide_cells_used + units > ALCUBIERRE_TIDE_CELLS_PER_FRAME ||
+				Alcubierre_tide_transit_used + units > Alcubierre_tide_transit_limit);
+		if (budget_spent) {
+			// The budget is spent: the cell keeps its cloud, its crossing and the time it was reached, and is integrated over
+			// that time in a later frame.
+			++crossing->deferred_cells;
+			++Alcubierre_tide_deferred;
+			++Alcubierre_tide_transit_deferred;
+			if (Alcubierre_tide_first_deferred < 0) {
+				Alcubierre_tide_first_deferred = target->signature;
+			}
+			continue;
+		}
+		if (!cell.active) {
+			alc::crossing_begin(cell.cloud, axes, cell.extent, centre_p);
+			cell.active = true;
+		}
+		Alcubierre_tide_cells_used += units;
+		Alcubierre_tide_transit_used += units;
+		integrated[i] = 1;
+		double from = t0;
+		double to = t1;
+		alcubierre_cell_take_pending(cell, from, to);
+		arms[i] = alcubierre_to_world(target, cell.anchor);
+		// The object's place at `from`: the place at the start of this frame, carried back along its lab velocity.
+		const alc::Vec3 start = alcubierre_to_vec(target->last_pos) + arms[i] - lab_velocity * (t0 - from) -
+			alcubierre_to_vec(transit.drift) * (from - transit.ref_time);
+		const alc::CrossingStep step = alc::crossing_advance(field, cell.cloud, from, to, start, centre_p, buffer_in_use);
+		cell.integrated_time += to - from;
+		centre_delta += step.centre_delta * cell.weight;
+		centre_dv += step.centre_dv * cell.weight;
+		rotation += step.rotation * cell.weight;
+		angular_impulse += step.angular_impulse * cell.weight;
+		orbital_impulse += alc::cross(arms[i], step.centre_dv) * cell.weight;
+		cell_dv[i] = step.centre_dv;
+		damage_delta += cell.weight * step.damage_delta;
+		crossing->peak_strain = std::max(crossing->peak_strain, cell.cloud.peak_strain);
+	}
+	if (buffer_in_use) {
+		// The hull centre follows the composite field whether or not a cell is reached: a braced hull is carried as a whole.
+		const alc::Vec3 start = alcubierre_to_vec(target->last_pos) - drift_shift;
+		const alc::Vec3 v0 = alc::velocity_from_momentum(centre_p, c);
+		alc::Vec3 position = start;
+		alc::Vec3 momentum = centre_p;
+		alc::detail::integrate_mechanics(field, buffer_in_use, t0, t1, position, momentum);
+		centre_delta = position - (start + v0 * (t1 - t0));
+		centre_dv = alc::velocity_from_momentum(momentum, c) - v0;
+		// A carried hull has no orbital impulse of its own: its cells all move with the hull centre, whose change gives no
+		// torque about it because the cells are spread evenly round it. What a cell's own change differs from the hull's by
+		// does (the field across the hull is not uniform when the buffer is overloaded), at the cell's anchor: that is the
+		// part kept, for the cells that were integrated. The cells whose anchor is not set or that were not integrated move with
+		// the hull and add nothing. (The sum of every cell's change at its anchor, as for an unbraced hull, is kept for the log
+		// only: a uniform change at anchors that lie on the wall's side of the hull would turn the hull.)
+		alc::Vec3 literal;
+		orbital_impulse = alc::Vec3();
+		for (size_t i = 0; i < cell_count; ++i) {
+			const auto& cell = crossing->cells[i];
+			const alc::Vec3 arm = integrated[i] ? arms[i] : alcubierre_to_world(target, cell.anchor);
+			literal += alc::cross(arm, integrated[i] ? cell_dv[i] : centre_dv) * cell.weight;
+			if (integrated[i]) {
+				orbital_impulse += alc::cross(arms[i], cell_dv[i] - centre_dv) * cell.weight;
+			}
+		}
+		crossing->orbital_applied_peak = std::max(crossing->orbital_applied_peak, alc::length(orbital_impulse));
+		crossing->orbital_anchor_peak = std::max(crossing->orbital_anchor_peak, alc::length(literal));
+	}
+	crossing->damage_paid += damage_delta;
+	crossing->shove += centre_delta;
+	if (buffer_in_use) {
+		crossing->braced = true;
+		crossing->s_min = std::min(crossing->s_min, buffer.strength);
+		crossing->demand_peak = std::max(crossing->demand_peak, buffer_state->demand);
+		crossing->capacity = Ship_info[Ships[target->instance].ship_info_index].alcubierre_buffer_capacity;
+	}
+
+	if (target->dock_list) {
+		alcubierre_accumulate_assembly(assemblies, target, centre_delta, centre_dv, buffer_in_use != nullptr);
+	} else {
+		const vec3d displacement = alcubierre_to_vec3d(centre_delta);
+		target->pos += displacement;
+		target->last_pos += displacement;
+		alcubierre_add_velocity(target, centre_dv);
+	}
+
+	if (target->flags[Object::Object_Flags::Physics] && !target->dock_list) {
+		alcubierre_rotate_orientation(target, rotation);
+		const double inertia = 0.4 * target->radius * target->radius;
+		const alc::Vec3 delta_omega = angular_impulse * (1.0 / (6.0 * inertia)) + orbital_impulse * (1.0 / inertia);
+		vec3d world_omega = alcubierre_to_vec3d(delta_omega), local_omega;
+		vm_vec_rotate(&local_omega, &world_omega, &target->orient);
+		target->phys_info.rotvel += local_omega;
+	}
+
+	// The hull is charged from the running total of the crossing, not from a sum of hits. When the whole hull has taken the
+	// ultimate strain the hit is at least what the hull has left, so that the kill path of the target runs.
+	const double paid = std::min(crossing->damage_paid, 1.0);
+	const bool wreck = alcubierre_is_wreck(target);
+	const bool lethal = paid >= 1.0 - 1.0e-9 && !crossing->lethal_sent && !wreck;
+	if ((damage_delta > 0.0 || lethal) && !wreck) {
+		double amount = crossing->hull_reference * paid - crossing->hull_charged;
+		if (lethal) {
+			const double margin = 0.01 * crossing->hull_reference + 1.0;
+			amount = std::max(amount, static_cast<double>(std::max(target->hull_strength, 0.0f)) + margin);
+			crossing->lethal_sent = true;
+		}
+		if (amount > 0.0) {
+			AlcubierreDamage hit;
+			hit.target = object_h(target);
+			hit.source = source ? object_h(source) : object_h();
+			hit.subsystem_generation = crossing->subsystem_generation;
+			hit.transit_id = transit.id;
+			hit.strain = crossing->peak_strain;
+			hit.amount = static_cast<float>(amount);
+			hit.lethal = lethal;
+			crossing->hull_charged += hit.amount;
+			crossing->hull_damage += hit.amount;
+			damage.push_back(hit);
+		}
+	}
+}
+
+// ---- Per-frame bookkeeping ---------------------------------------------------------------------
+
+static bool alcubierre_tail_finished(const AlcubierreTransit& transit, double frametime)
+{
+	if (transit.ship_active) {
+		return false;
+	}
+	const double since_leg = transit.clock - transit.leg_end;
+	if (transit.arriving) {
+		// Light that crossed the field before it stopped can still reach the camera.
+		vec3d anchor = alcubierre_to_vec3d(transit.field.trajectory.anchor + alcubierre_drift_shift(transit));
+		const double distance = vm_vec_dist(&Eye_position, &anchor);
+		return since_leg > std::max((distance + transit.field.shape.outer()) / transit.field.c + ALCUBIERRE_TAIL_MARGIN,
+			ALCUBIERRE_ENGINE_RAMP);
+	}
+	if (since_leg > transit.tail_cap) {
+		return true;
+	}
+	if (transit.optics_solved && transit.dark_frames > 0) {
+		// No lattice point has a root: the whole hull image is gone.
+		return transit.dark_frames > 3 && frametime > 0.0;
+	}
+	if (transit.optics_solved && transit.apparent_distance < 1.0e29) {
+		const double pixel = g3_get_hfov(Proj_fov) / std::max(1, gr_screen.max_w);
+		return transit.hull_radius / transit.apparent_distance < 0.5 * pixel;
+	}
+	return false;
+}
+
+// One summary line per crossing of a ship: the outcome of the tide and of the buffer.
+// Past the ultimate strain the damage no longer grows and the strain is no longer a measure of anything: it is logged as the
+// ultimate strain, with the flag saturated.
+static double alcubierre_logged_strain(double strain)
+{
+	return std::min(strain, alc::kUltimateStrain);
+}
+
+static int alcubierre_strain_saturated(double strain)
+{
+	return strain >= alc::kUltimateStrain ? 1 : 0;
+}
+
+// The seconds each cell was reached, integrated, dropped (beyond the catch-up cap) and still owed when the crossing ended, summed
+// over the cells, and the largest violation over the cells of reached + gaps = integrated + dropped + owed.
+struct AlcubierreTideTimes {
+	double reached = 0.0;
+	double integrated = 0.0;
+	double dropped = 0.0;
+	double owed = 0.0;
+	double worst_error = 0.0;
+};
+
+static AlcubierreTideTimes alcubierre_tide_times(const AlcubierreCrossing& crossing)
+{
+	AlcubierreTideTimes times;
+	for (const auto& cell : crossing.cells) {
+		const double owed = alcubierre_cell_pending_span(cell);
+		times.reached += cell.reach_time;
+		times.integrated += cell.integrated_time;
+		times.dropped += cell.dropped_time;
+		times.owed += owed;
+		times.worst_error = std::max(times.worst_error,
+			std::fabs(cell.reach_time + cell.gap_time - cell.integrated_time - cell.dropped_time - owed));
+	}
+	return times;
+}
+
+static void alcubierre_log_crossing(const AlcubierreCrossing& crossing)
+{
+	const AlcubierreTideTimes times = alcubierre_tide_times(crossing);
+	alcubierre_trace("crossing end on %s peak strain %.5f saturated %d damage fraction %.4f deferred_cells %d\n", crossing.name,
+		alcubierre_logged_strain(crossing.peak_strain), alcubierre_strain_saturated(crossing.peak_strain), crossing.damage_paid,
+		crossing.deferred_cells);
+	if (crossing.is_ship) {
+		alcubierre_buffer_log("Alcubierre buffer: crossing end ship=%s transit=%d braced=%d peak_strain=%.6f saturated=%d damage_fraction=%.5f "
+			"hull_damage=%.2f s_min=%.3f demand=%.3f capacity=%.3f shove=%.2f deferred_cells=%d tide_reached=%.6f tide_integrated=%.6f "
+			"tide_dropped=%.6f tide_owed=%.6f tide_error=%.2e orbital=%.3f orbital_at_anchors=%.3f\n", crossing.name, crossing.transit_id,
+			crossing.braced ? 1 : 0, alcubierre_logged_strain(crossing.peak_strain), alcubierre_strain_saturated(crossing.peak_strain),
+			crossing.damage_paid, crossing.hull_damage, crossing.braced ? crossing.s_min : 1.0, crossing.demand_peak, crossing.capacity,
+			alc::length(crossing.shove), crossing.deferred_cells, times.reached, times.integrated, times.dropped, times.owed,
+			times.worst_error, crossing.orbital_applied_peak, crossing.orbital_anchor_peak);
+	}
+}
+
+static bool alcubierre_crossing_unseen(const AlcubierreCrossing& crossing)
+{
+	if (!crossing.seen) {
+		alcubierre_log_crossing(crossing);
+	}
+	return !crossing.seen;
+}
+
+static void alcubierre_apply_damage(const SCP_vector<AlcubierreDamage>& damage)
+{
+	for (const auto& hit : damage) {
+		auto* target = hit.target.objp_or_null();
+		if (!target || target->flags[Object::Object_Flags::Should_be_dead] ||
+			alcubierre_crossing_generation(target) != hit.subsystem_generation) {
+			continue;
+		}
+		auto* source = hit.source.objp_or_null();
+		alcubierre_trace("tide transit %d strain peak %.5f saturated %d damage %.2f%s on %s\n", hit.transit_id,
+			alcubierre_logged_strain(hit.strain), alcubierre_strain_saturated(hit.strain), hit.amount, hit.lethal ? " lethal" : "",
+			target->type == OBJ_SHIP ? Ships[target->instance].ship_name : "object");
+		const float hull_before = target->hull_strength;
+		alcubierre_damage(target, source, target->pos, hit.amount);
+		// A lethal hit is repeated with what the hull has left until the target is dead: the kill path runs on hull <= 0. A hull
+		// that did not go down by the hit (a guardian hull, which the hit leaves at its threshold) is not hit again: every
+		// repeat would damage its subsystems and run the damage hooks once more for nothing.
+		float hull_last = hull_before;
+		for (int attempt = 0; hit.lethal && attempt < ALCUBIERRE_LETHAL_RETRIES; ++attempt) {
+			if (hit.target.objp_or_null() != target || target->flags[Object::Object_Flags::Should_be_dead] ||
+				alcubierre_crossing_generation(target) != hit.subsystem_generation || !(target->hull_strength > 0.0f) ||
+				(target->type == OBJ_SHIP && Ships[target->instance].flags[Ship::Ship_Flags::Dying]) ||
+				(target->type == OBJ_SHIP && Ships[target->instance].ship_guardian_threshold > 0) ||
+				!(target->hull_strength < hull_last)) {
+				break;
+			}
+			hull_last = target->hull_strength;
+			const float amount = target->hull_strength + 1.0f;
+			alcubierre_trace("tide transit %d lethal retry %d damage %.2f\n", hit.transit_id, attempt + 1, amount);
+			alcubierre_damage(target, source, target->pos, amount);
+			if (auto* counters = alcubierre_perf::counters()) {
+				++counters->lethal_retries;
+			}
+		}
+	}
+}
+
+// Moves the target of signature `first` to the front of the list, keeping the order of the others in a cycle.
+static void alcubierre_rotate_targets(SCP_vector<object_h>& targets, int first)
+{
+	if (first < 0) {
+		return;
+	}
+	for (size_t i = 0; i < targets.size(); ++i) {
+		if (targets[i].sig == first) {
+			std::rotate(targets.begin(), targets.begin() + i, targets.end());
+			return;
+		}
+	}
+}
+
+static void alcubierre_complete_ready_transit(int id)
+{
+	auto* transit = alcubierre_find(id);
+	if (!transit || !transit->ship_active || !transit->finish_after_mechanics || transit->members.empty()) {
+		return;
+	}
+	auto* objp = transit->members.front().objp_or_null();
+	if (!objp || objp->type != OBJ_SHIP || objp->flags[Object::Object_Flags::Should_be_dead]) {
+		return; // object deletion aborts its active effect
+	}
+	auto& shipp = Ships[objp->instance];
+	auto* effect = transit->arriving ? shipp.warpin_effect.get() : shipp.warpout_effect.get();
+	if (effect && effect->isAlcubierre() && static_cast<const WE_Alcubierre*>(effect)->transitId() == id) {
+		effect->warpEnd();
+	}
+}
+
+static WE_Alcubierre* alcubierre_live_effect(const AlcubierreTransit& transit)
+{
+	auto* objp = transit.members.empty() ? nullptr : transit.members.front().objp_or_null();
+	if (!objp || objp->type != OBJ_SHIP || objp->flags[Object::Object_Flags::Should_be_dead]) {
+		return nullptr;
+	}
+	auto& shipp = Ships[objp->instance];
+	auto* effect = transit.arriving ? shipp.warpin_effect.get() : shipp.warpout_effect.get();
+	if (!effect || !effect->isAlcubierre() || static_cast<WE_Alcubierre*>(effect)->transitId() != transit.id) {
+		return nullptr;
+	}
+	return static_cast<WE_Alcubierre*>(effect);
+}
+
+void shipfx_alcubierre_prepare_collisions()
+{
+	for (auto& transit : Alcubierre_transits) {
+		if (transit->ship_active) {
+			if (auto* effect = alcubierre_live_effect(*transit)) {
+				effect->snapshotCollisionPoses();
+			}
+		}
+	}
+}
+
+void shipfx_alcubierre_record_solid_collision(const object* member)
+{
+	if (!member->flags[Object::Object_Flags::Alcubierre_transit]) {
+		return;
+	}
+	for (auto& transit : Alcubierre_transits) {
+		if (!transit->ship_active || transit->solid_contact.sig >= 0) {
+			continue;
+		}
+		for (const auto& handle : transit->members) {
+			if (handle.sig == member->signature) {
+				transit->solid_contact = handle;
+				return;
+			}
+		}
+	}
+}
+
+void shipfx_alcubierre_finish_collisions()
+{
+	SCP_vector<int> ready;
+	for (const auto& transit : Alcubierre_transits) {
+		if (transit->ship_active && (transit->finish_after_mechanics || transit->solid_contact.sig >= 0)) {
+			ready.push_back(transit->id);
+		}
+	}
+	for (const int id : ready) {
+		auto* transit = alcubierre_find(id);
+		if (!transit || !transit->ship_active) {
+			continue;
+		}
+		auto* effect = alcubierre_live_effect(*transit);
+		if (!effect) {
+			continue;
+		}
+		auto* objp = transit->members.front().objp_or_null();
+		const bool dying = Ships[objp->instance].flags[Ship::Ship_Flags::Dying];
+		if (!dying && transit->solid_contact.sig < 0) {
+			alcubierre_complete_ready_transit(id);
+			continue;
+		}
+		if (const auto* impacted = transit->solid_contact.objp_or_null()) {
+			effect->preserveCollisionResponse(impacted);
+		} else {
+			transit->solid_contact = {};
+		}
+		if (transit->arriving) {
+			effect->warpAbort();
+			shipfx_actually_warpin(&Ships[objp->instance], objp);
+		} else {
+			if (objp == Player_obj) {
+				HUD_printf("%s", XSTR("Warpout sequence aborted.", 466));
+			}
+			shipfx_interrupt_alcubierre_warpout(objp);
+		}
+	}
+	for (const auto& handle : Alcubierre_released_this_frame) {
+		if (auto* member = handle.objp_or_null(); member && !shipfx_alcubierre_owns_dock_member(member)) {
+			member->flags.remove(Object::Object_Flags::Alcubierre_transit);
+		}
+	}
+	Alcubierre_released_this_frame.clear();
+	for (auto& transit : Alcubierre_transits) {
+		if (transit->ship_active) {
+			if (auto* effect = alcubierre_live_effect(*transit)) {
+				effect->clearSweep();
+			}
+		}
+	}
+}
+
+
+void shipfx_alcubierre_process(float frametime)
+{
+	if (frametime <= 0.0f) {
+		return;
+	}
+	frametime = alcubierre_step_for(frametime);
+	if (alcubierre_active_fixed_step() > 0.0) {
+		static bool announced = false;
+		if (!announced) {
+			announced = true;
+			mprintf(("Alcubierre fixed step: %.6f s per frame\n", static_cast<double>(frametime)));
+		}
+		Alcubierre_fixed_clock += static_cast<double>(frametime);
+	}
+	if (!Alcubierre_buffers.empty() || !Alcubierre_transits.empty()) {
+		alcubierre_buffer_update();
+	}
+	if (Alcubierre_transits.empty()) {
+		return;
+	}
+	const std::uint64_t timing_start = timer_get_microseconds();
+	const std::uint64_t cycles_start = alcubierre_perf::cycles_now();
+	const unsigned long long steps_start = alc::g_particle_steps;
+
+	SCP_vector<int> finished;
+	bool has_live_transit = false;
+	for (auto& transit : Alcubierre_transits) {
+		has_live_transit = has_live_transit || transit->ship_active;
+		if (!transit->ship_active) {
+			transit->previous_clock = transit->clock;
+			transit->clock += frametime;
+		}
+		if (auto* bubble = transit->bubble.objp_or_null()) {
+			bubble->pos = alcubierre_lab_center(*transit);
+		}
+		if (alcubierre_tail_finished(*transit, frametime)) {
+			finished.push_back(transit->id);
+		}
+	}
+	for (int id : finished) {
+		alcubierre_remove_transit(id);
+	}
+	if (!has_live_transit) {
+		return; // visual tails need clocks, not prediction or a full-world tide scan
+	}
+
+	Alcubierre_tide_cells_used = 0;
+	Alcubierre_tide_deferred = 0;
+	Alcubierre_tide_first_deferred = -1;
+	Alcubierre_catchup_dropped = 0.0;
+	SCP_vector<AlcubierreDropout> dropouts;
+	{
+		const std::uint64_t buffer_start = timer_get_microseconds();
+		const std::uint64_t buffer_cycles = alcubierre_perf::cycles_now();
+		alcubierre_buffer_prepare(frametime, dropouts);
+		alcubierre_perf::add_cpu(alcubierre_perf::CPU_BUFFER, static_cast<double>(timer_get_microseconds() - buffer_start),
+			buffer_cycles != 0 ? alcubierre_perf::cycles_now() - buffer_cycles : 0);
+	}
+	alcubierre_buffer_drop_transits(dropouts);
+
+	SCP_vector<AlcubierreTransit*> tiding;
+	for (auto& transit : Alcubierre_transits) {
+		if (transit->ship_active && transit->clock > transit->previous_clock) {
+			tiding.push_back(transit.get());
+		}
+	}
+
+	SCP_vector<object_h> targets;
+	if (!tiding.empty()) {
+		for (auto* obj = GET_FIRST(&obj_used_list); obj != END_OF_LIST(&obj_used_list); obj = GET_NEXT(obj)) {
+			if (alcubierre_can_affect(obj) && !alcubierre_is_transit_member(obj)) {
+				targets.emplace_back(obj);
+			}
+		}
+	}
+
+	// The object whose cells the budget skipped first in the last frame starts the budget in this one, so that no object is
+	// always the one that waits.
+	alcubierre_rotate_targets(targets, Alcubierre_tide_resume);
+
+	// Damage is collected here and applied afterwards: damage hooks can run script that changes the registry.
+	SCP_vector<AlcubierreDamage> damage;
+	// While the budget is short (it skipped cells in the last frame) the transits take it in turn: the order is turned by one place
+	// every frame, and each is allowed its share of what is left (the budget over the transits still to come), so that none of
+	// them waits for another to be done. Otherwise the transits are served in their order and without a limit of their own.
+	const bool short_budget = Alcubierre_tide_pressure && tiding.size() > 1;
+	if (short_budget) {
+		std::rotate(tiding.begin(), tiding.begin() + (Alcubierre_tide_rotation % tiding.size()), tiding.end());
+		++Alcubierre_tide_rotation;
+	}
+	for (size_t place = 0; place < tiding.size(); ++place) {
+		AlcubierreTransit* transit = tiding[place];
+		const int left = ALCUBIERRE_TIDE_CELLS_PER_FRAME - Alcubierre_tide_cells_used;
+		const int turns = static_cast<int>(tiding.size() - place);
+		Alcubierre_tide_transit_limit = short_budget ? (std::max(left, 0) + turns - 1) / turns : ALCUBIERRE_TIDE_CELLS_PER_FRAME;
+		Alcubierre_tide_transit_used = 0;
+		Alcubierre_tide_transit_deferred = 0;
+		const double t0 = transit->previous_clock;
+		const double t1 = transit->clock;
+		auto* source = transit->members.empty() ? nullptr : transit->members.front().objp_or_null();
+		SCP_vector<AlcubierreAssemblyMotion> assemblies;
+		for (auto& crossing : transit->crossings) {
+			crossing.seen = false;
+		}
+		for (const auto& candidate : targets) {
+			auto* target = candidate.objp_or_null();
+			if (!target || target->flags[Object::Object_Flags::Should_be_dead]) {
+				continue;
+			}
+			if (alcubierre_reaches(*transit, target, t0, t1, alcubierre_tide_prefilter(target)) ||
+				alcubierre_target_owed(*transit, target)) {
+				alcubierre_apply_tide(*transit, target, source, t0, t1, damage, assemblies);
+			}
+		}
+		alcubierre_apply_assembly_motion(assemblies);
+		transit->crossings.erase(std::remove_if(transit->crossings.begin(), transit->crossings.end(),
+			alcubierre_crossing_unseen), transit->crossings.end());
+		transit->previous_clock = transit->clock;
+		if (auto* counters = alcubierre_perf::counters()) {
+			counters->transits.push_back({transit->id, Alcubierre_tide_transit_used, Alcubierre_tide_transit_deferred});
+		}
+	}
+	alcubierre_apply_damage(damage);
+
+	Alcubierre_tide_resume = Alcubierre_tide_first_deferred;
+	Alcubierre_tide_pressure = Alcubierre_tide_deferred > 0;
+	if (Alcubierre_tide_deferred > 0) {
+		alcubierre_trace("tide budget: %d cells deferred this frame, %d integrated, limit %d\n", Alcubierre_tide_deferred,
+			Alcubierre_tide_cells_used, ALCUBIERRE_TIDE_CELLS_PER_FRAME);
+	}
+	if (auto* counters = alcubierre_perf::counters()) {
+		counters->tide_cells += Alcubierre_tide_cells_used;
+		counters->tide_deferred += Alcubierre_tide_deferred;
+		counters->catchup_dropped_s += Alcubierre_catchup_dropped;
+		counters->rk4_steps += alc::g_particle_steps - steps_start;
+	}
+	alcubierre_record_timing(Alcubierre_process_timing, "mechanics", static_cast<double>(timer_get_microseconds() - timing_start));
+	alcubierre_perf::add_cpu(alcubierre_perf::CPU_PROCESS, static_cast<double>(timer_get_microseconds() - timing_start),
+		cycles_start != 0 ? alcubierre_perf::cycles_now() - cycles_start : 0);
+}
+
+// ---- Warp effect -------------------------------------------------------------------------------
+
+bool WE_Alcubierre::captureMembers(object* objp)
+{
+	members.push_back({object_h(objp), objp->flags[Object::Object_Flags::Physics]});
+	for (size_t i = 0; i < members.size(); ++i) {
+		auto* member = members[i].handle.objp();
+		for (auto* link = member->dock_list; link; link = link->next) {
+			auto* dockee = link->docked_objp;
+			bool visited = false;
+			for (const auto& saved : members) {
+				visited |= saved.handle.sig == dockee->signature;
+			}
+			if (!visited) {
+				members.push_back({object_h(dockee), dockee->flags[Object::Object_Flags::Physics]});
+			}
+		}
+	}
+	// Claim atomically on the main thread, including conventional departures/arrivals.
+	// An arrival's non-leader flags belong to its leader, not to individual effects.
+	for (const auto& saved : members) {
+		const auto* member = saved.handle.objp();
+		if (shipfx_alcubierre_owns_dock_member(member) ||
+		    (member->type == OBJ_SHIP && member != objp &&
+		     (Ships[member->instance].flags[Ship::Ship_Flags::Depart_warp] ||
+		      Ships[member->instance].is_arriving(ship::warpstage::BOTH, true)))) {
+			members.clear();
+			return false;
+		}
+	}
+	for (const auto& saved : members) {
+		auto* member = saved.handle.objp();
+		auto flags = member->flags;
+		flags.remove(Object::Object_Flags::Physics);
+		flags.set(Object::Object_Flags::Alcubierre_transit);
+		obj_set_flags(member, flags);
+	}
+	return true;
+}
+
+bool WE_Alcubierre::membersStillDocked(const object* root) const
+{
+	if (members.size() == 1) {
+		return !root->dock_list && members.front().handle.sig == root->signature;
+	}
+	SCP_vector<const object*> assembly;
+	alcubierre_collect_assembly(root, assembly);
+	return assembly.size() == members.size() && std::all_of(assembly.cbegin(), assembly.cend(), [this](const object* obj) {
+		return std::any_of(members.cbegin(), members.cend(), [obj](const auto& saved) {
+			return saved.handle.sig == obj->signature && !obj->flags[Object::Object_Flags::Should_be_dead];
+		});
+	});
+}
+
+// Keep the impulse and contact pose produced by the normal collision solver.
+// A docked group translates together; no exit-position or hull-bounds nudge.
+void WE_Alcubierre::snapshotCollisionPoses()
+{
+	for (auto& saved : members) {
+		if (auto* member = saved.handle.objp_or_null()) {
+			// The root may move a follower before the follower's own object
+			// update would otherwise snapshot its old pose.
+			if (saved.has_sweep) {
+				member->last_pos = saved.sweep_start;
+				member->last_orient = saved.sweep_orientation;
+			}
+			saved.pre_collision_pose = member->pos;
+		}
+	}
+}
+
+void WE_Alcubierre::clearSweep()
+{
+	for (auto& saved : members) {
+		saved.has_sweep = false;
+	}
+}
+
+void WE_Alcubierre::preserveCollisionResponse(const object* impacted)
+{
+	const auto saved_impact = std::find_if(members.cbegin(), members.cend(), [impacted](const auto& saved) {
+		return saved.handle.sig == impacted->signature;
+	});
+	if (saved_impact == members.cend()) {
+		return;
+	}
+	const vec3d delta = impacted->pos - saved_impact->pre_collision_pose;
+	for (const auto& saved : members) {
+		if (auto* member = saved.handle.objp_or_null(); member && member != impacted &&
+			!member->flags[Object::Object_Flags::Should_be_dead]) {
+			member->pos += delta;
+			member->phys_info.vel = impacted->phys_info.vel;
+		}
+	}
+}
+
+void WE_Alcubierre::releaseMembers()
+{
+	// The hull rides at rest in the field frame, so when the field stops carrying it the lab velocity is the drift.
+	const auto* transit = alcubierre_find(transit_id);
+	for (const auto& saved : members) {
+		if (auto* member = saved.handle.objp_or_null()) {
+			if (saved.has_sweep) {
+				member->last_pos = saved.sweep_start;
+				member->last_orient = saved.sweep_orientation;
+			}
+			if (transit && transit->solid_contact.sig < 0) {
+				member->phys_info.vel = transit->drift;
+			}
+			member->phys_info.speed = vm_vec_mag(&member->phys_info.vel);
+			member->phys_info.fspeed = vm_vec_dot(&member->phys_info.vel, &member->orient.vec.fvec);
+			if (m_direction == WarpDirection::WARP_IN && OBJ_INDEX(member) != m_objnum && member->type == OBJ_SHIP) {
+				// A detached follower is no longer visited by the leader's arrival cleanup.
+				auto& flags = Ships[member->instance].flags;
+				flags.remove(Ship::Ship_Flags::Arriving_stage_1_dock_follower);
+				flags.remove(Ship::Ship_Flags::Arriving_stage_2_dock_follower);
+			}
+			auto flags = member->flags;
+			flags.set(Object::Object_Flags::Physics, saved.physics);
+			if (saved.has_sweep) {
+				Alcubierre_released_this_frame.push_back(saved.handle);
+			} else {
+				flags.remove(Object::Object_Flags::Alcubierre_transit);
+			}
+			obj_set_flags(member, flags);
+			obj_collide_obj_cache_stale(member);
+			member->phys_info.desired_vel = member->phys_info.vel;
+			vm_vec_rotate(&member->phys_info.prev_ramp_vel, &member->phys_info.vel, &member->orient);
+		}
+	}
+	members.clear();
+}
+
+vec3d WE_Alcubierre::center() const
+{
+	return Objects[m_objnum].pos + center_offset;
+}
+
+void WE_Alcubierre::applyPose(AlcubierreTransit& transit, double time, bool record_sweep)
+{
+	if (record_sweep) {
+		for (auto& saved : members) {
+			if (const auto* member = saved.handle.objp_or_null()) {
+				saved.sweep_start = member->pos;
+				saved.sweep_orientation = member->orient;
+				saved.has_sweep = true;
+			}
+		}
+	}
+	auto& obj = Objects[m_objnum];
+	transit.previous_clock = transit.clock;
+	transit.clock = time;
+	const auto& trajectory = transit.field.trajectory;
+	const vec3d lab_center = alcubierre_lab_center(transit);
+	vm_vec_sub(&obj.pos, &lab_center, &center_offset);
+	obj.orient = transit.heading;
+	const vec3d velocity = alcubierre_to_vec3d(trajectory.heading * alc::speed(trajectory, time) + alcubierre_to_vec(transit.drift));
+	obj.phys_info.vel = velocity;
+	obj.phys_info.speed = vm_vec_mag(&velocity);
+	obj.phys_info.fspeed = vm_vec_dot(&velocity, &transit.heading.vec.fvec);
+	dock_move_docked_objects_to(&obj);
+}
+
+void WE_Alcubierre::setInterceptPose(AlcubierreTransit& transit, double time)
+{
+	applyPose(transit, time);
+}
+
+int WE_Alcubierre::warpStart()
+{
+	if (!isValid() || active) {
+		return 0;
+	}
+	auto* obj = &Objects[m_objnum];
+	auto& ship = Ships[m_shipnum];
+	const auto& ship_class = Ship_info[m_ship_info_index];
+	const auto& params = Warp_params[m_warp_params_index];
+	const bool arriving = m_direction == WarpDirection::WARP_IN;
+	const bool docked = object_is_docked(obj);
+	const float length = docked ? 2.0f * dock_calc_max_semilatus_rectum_parallel_to_axis(obj, Z_AXIS) :
+		ship_class_get_length(&ship_class);
+	const float time = params.time > 0 ? params.time / 1000.0f :
+		(params.speed > 0.0f ? std::max(5.0f, length * 0.75f) / params.speed :
+			std::clamp(1.5f + length * 0.002f, 1.5f, 7.0f));
+	const bool manual_departure = !arriving && obj == Player_obj && Player &&
+		Player->control_mode == PCM_WARPOUT_STAGE1 && !Warpout_forced;
+	const double authored_time = std::clamp(time, 0.2f, 60.0f);
+	const double travel_time = manual_departure ? alc::manual_departure_seconds(authored_time) : authored_time;
+
+	vec3d local_center;
+	if (docked) {
+		dock_calc_docked_actual_center(&local_center, obj);
+	} else {
+		ship_class_get_actual_center(&ship_class, &local_center);
+	}
+	vm_vec_unrotate(&center_offset, &local_center, &obj->orient);
+
+	// Everything captureMembers moves has to sit inside r_in, so the radius comes from the whole assembly.
+	if (!captureMembers(obj)) {
+		return 0;
+	}
+	active = true;
+	elapsed = 0.0;
+	moving = false;
+	float hull_radius = obj->radius;
+	if (docked) {
+		const vec3d assembly_center = obj->pos + center_offset;
+		for (const auto& saved : members) {
+			if (auto* member = saved.handle.objp_or_null()) {
+				hull_radius = std::max(hull_radius, vm_vec_dist(&member->pos, &assembly_center) + member->radius);
+			}
+		}
+	}
+	const float bubble_radius = std::max(params.radius, hull_radius * 1.35f);
+
+	auto transit = std::make_unique<AlcubierreTransit>();
+	transit->id = Alcubierre_next_id++;
+	transit->arriving = arriving;
+	transit->heading = obj->orient;
+	transit->body = alcubierre_to_frame(obj->orient);
+	transit->hull_radius = hull_radius;
+	transit->drift = obj->phys_info.vel;
+	if (arriving) {
+		const auto entry = ship_registry_get(ship.ship_name);
+		if (entry && entry->has_p_objp()) {
+			transit->drift = obj->orient.vec.fvec * (ship_class.max_speed * entry->p_objp()->initial_velocity / 100.0f);
+		}
+	}
+	// The field is written in the frame of the drift, which is limited to 0.05 c (MODEL.md section 2).
+	const float drift_limit = static_cast<float>(0.05 * alc::kGameLightSpeed);
+	const float drift_speed = vm_vec_mag(&transit->drift);
+	if (drift_speed > drift_limit) {
+		vm_vec_scale(&transit->drift, drift_limit / drift_speed);
+	}
+	const alc::Vec3 anchor = alcubierre_to_vec(obj->pos + center_offset);
+	const alc::Vec3 heading = alcubierre_to_vec(obj->orient.vec.fvec);
+	transit->field.shape.kind = alc::ShapeKind::CompactPoly;
+	transit->field.shape.radius = bubble_radius;
+	transit->field.c = alc::kGameLightSpeed;
+	if (arriving) {
+		transit->field.trajectory = alc::make_arrival(anchor, heading, 0.0, travel_time);
+		transit->ref_time = travel_time;
+		transit->leg_end = travel_time;
+		transit->hull_exist_min = 0.0;
+	} else {
+		transit->field.trajectory = alc::make_departure(anchor, heading, 0.0, travel_time);
+		transit->ref_time = 0.0;
+		transit->leg_end = alc::kDepartureLeadTime + travel_time;
+		transit->tail_cap = 2.0 * travel_time + 10.0;
+	}
+
+	if (arriving) {
+		ship.flags.set(Ship::Ship_Flags::Arriving_stage_1);
+		if (docked) {
+			dock_function_info info;
+			dock_evaluate_all_docked_objects(obj, &info, object_set_arriving_stage1_ndl_flag_helper);
+		}
+	} else {
+		ship.flags.set(Ship::Ship_Flags::Depart_warp);
+	}
+
+	// Body-frame bounding box of the whole assembly about the bubble centre.
+	alc::Vec3 box_min{1.0e30, 1.0e30, 1.0e30}, box_max{-1.0e30, -1.0e30, -1.0e30};
+	const alc::Vec3 centre_world = anchor;
+	for (const auto& saved : members) {
+		auto* member = saved.handle.objp_or_null();
+		if (!member || member->type != OBJ_SHIP) {
+			continue;
+		}
+		const auto* pm = model_get(Ship_info[Ships[member->instance].ship_info_index].model_num);
+		if (!pm) {
+			continue;
+		}
+		for (int corner = 0; corner < 8; ++corner) {
+			vec3d local, world;
+			local.xyz.x = (corner & 1) ? pm->maxs.xyz.x : pm->mins.xyz.x;
+			local.xyz.y = (corner & 2) ? pm->maxs.xyz.y : pm->mins.xyz.y;
+			local.xyz.z = (corner & 4) ? pm->maxs.xyz.z : pm->mins.xyz.z;
+			vm_vec_unrotate(&world, &local, &member->orient);
+			world += member->pos;
+			const alc::Vec3 body = alc::to_body(transit->body, alcubierre_to_vec(world) - centre_world);
+			box_min = {std::min(box_min.x, body.x), std::min(box_min.y, body.y), std::min(box_min.z, body.z)};
+			box_max = {std::max(box_max.x, body.x), std::max(box_max.y, body.y), std::max(box_max.z, body.z)};
+		}
+	}
+	if (box_min.x > box_max.x) {
+		const double r = hull_radius;
+		box_min = {-r, -r, -r};
+		box_max = {r, r, r};
+	}
+	const alc::Vec3 pad = (box_max - box_min) * 0.03 + alc::Vec3{1.0, 1.0, 1.0};
+	box_min = box_min - pad;
+	box_max = box_max + pad;
+	for (auto& set : transit->optics) {
+		set.box_min = alcubierre_to_vec3d(box_min);
+		set.box_max = alcubierre_to_vec3d(box_max);
+	}
+	for (const auto& saved : members) {
+		transit->members.push_back(saved.handle);
+	}
+
+	alcubierre_trace("transit %d: %s %s radius %.1f object radius %.1f leg %.2f s length %.0f u anchor (%.0f, %.0f, %.0f) heading (%.3f, %.3f, %.3f) cost bounds %d\n",
+		transit->id, ship.ship_name, arriving ? "arrives" : "departs", bubble_radius, hull_radius, travel_time,
+		transit->field.trajectory.leg_length(), anchor.x, anchor.y, anchor.z, heading.x, heading.y, heading.z);
+	transit_id = transit->id;
+	auto* registered = transit.get();
+	Alcubierre_transits.push_back(std::move(transit));
+	applyPose(*registered, 0.0);
+	if (arriving) {
+		// The editor waypoint is the destination, not a physical segment to
+		// sweep backward to the spawn point.
+		for (const auto& saved : members) {
+			if (auto* member = saved.handle.objp_or_null()) {
+				member->last_pos = member->pos;
+				member->last_orient = member->orient;
+			}
+		}
+	}
+
+	auto bubble_pos = alcubierre_lab_center(*registered);
+	const int asset = fireball_info_lookup("Alcubierre Bubble");
+	const int number = fireball_create(&bubble_pos, asset >= 0 ? asset : FIREBALL_WARP, FIREBALL_WARP_EFFECT,
+		m_objnum, bubble_radius, false, nullptr, 1.0e6f, m_ship_info_index, &registered->heading, 0,
+		FBF_WARP_ALCUBIERRE, params.snd_start, params.snd_end, ALCUBIERRE_TRANSITION_TIME,
+		ALCUBIERRE_TRANSITION_TIME);
+	if (number >= 0) {
+		registered->bubble = object_h(number);
+		fireball_set_alcubierre_transit(&Objects[number], registered->id);
+	}
+	if (!arriving && Player_obj && m_objnum == OBJ_INDEX(Player_obj)) {
+		HUD_printf(NOX("Subspace drive engaged"));
+	}
+	alcubierre_notify_transition(obj, arriving, true);
+	return 1;
+}
+
+int WE_Alcubierre::warpFrame(float frametime)
+{
+	if (!active) {
+		return 0;
+	}
+	auto* transit = alcubierre_find(transit_id);
+	if (!transit || !membersStillDocked(&Objects[m_objnum])) {
+		if (m_direction == WarpDirection::WARP_OUT) {
+			shipfx_interrupt_alcubierre_warpout(&Objects[m_objnum]);
+		} else {
+			warpAbort();
+			shipfx_actually_warpin(&Ships[m_shipnum], &Objects[m_objnum]);
+		}
+		return 0;
+	}
+	const double step = alcubierre_step_for(frametime);
+	if (transit->finish_after_mechanics || step <= 0.0) {
+		return 1; // never overwrite a pending final interval (including on a paused step)
+	}
+	const bool arriving = m_direction == WarpDirection::WARP_IN;
+	const double lead_time = arriving ? 0.0 : alc::kDepartureLeadTime;
+	elapsed = std::min(elapsed + step, transit->leg_end);
+	auto* obj = &Objects[m_objnum];
+	if (!moving && elapsed >= lead_time) {
+		moving = true;
+		if (arriving) {
+			auto& ship = Ships[m_shipnum];
+			ship.flags.remove(Ship::Ship_Flags::Arriving_stage_1);
+			ship.flags.set(Ship::Ship_Flags::Arriving_stage_2);
+			if (object_is_docked(obj)) {
+				dock_function_info info;
+				dock_evaluate_all_docked_objects(obj, &info, object_remove_arriving_stage1_ndl_flag_helper);
+				dock_evaluate_all_docked_objects(obj, &info, object_set_arriving_stage2_ndl_flag_helper);
+			}
+		} else if (obj == Player_obj && Player->control_mode == PCM_WARPOUT_STAGE2) {
+			gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_DONE_STAGE2);
+		}
+	}
+	applyPose(*transit, elapsed, true);
+	transit->finish_after_mechanics = elapsed >= transit->leg_end;
+	return 1;
+}
+
+void WE_Alcubierre::warpAbort()
+{
+	if (!active) {
+		return;
+	}
+	active = false;
+	releaseMembers();
+	alcubierre_remove_transit(transit_id);
+}
+
+int WE_Alcubierre::warpEnd()
+{
+	if (!active) {
+		return 0;
+	}
+	auto* obj = &Objects[m_objnum];
+	const object_h source(obj);
+	const bool arriving = m_direction == WarpDirection::WARP_IN;
+	const int completed_transit_id = transit_id;
+	auto* transit = alcubierre_find(completed_transit_id);
+	if (!transit || !transit->finish_after_mechanics || transit->clock != transit->leg_end || transit->previous_clock < transit->clock) {
+		return 0; // only the post-physics pass can commit this completion
+	}
+	if (!membersStillDocked(obj)) {
+		if (arriving) {
+			warpAbort();
+			shipfx_actually_warpin(&Ships[m_shipnum], obj);
+		} else {
+			shipfx_interrupt_alcubierre_warpout(obj);
+		}
+		return 0;
+	}
+	transit->ship_active = false;
+	transit->finish_after_mechanics = false;
+	transit->despawn_clock = transit->clock;
+	for (const auto& crossing : transit->crossings) {
+		alcubierre_log_crossing(crossing);
+	}
+	transit->crossings.clear();
+	if (!arriving) {
+		alcubierre_snapshot_proxy(*transit);
+	}
+	if (auto* bubble = transit->bubble.objp_or_null()) {
+		fireball_alcubierre_leg_end(bubble);
+	}
+	active = false;
+	releaseMembers();
+	const int result = WarpEffect::warpEnd();
+	// The completion hook may replace this effect. Do not access members beyond that call.
+	if (auto* live = source.objp_or_null(); live && live->type == OBJ_SHIP) {
+		if (!arriving && !live->flags[Object::Object_Flags::Should_be_dead]) {
+			if (auto* finished = alcubierre_find(completed_transit_id)) {
+				alcubierre_clear_proxies(*finished);
+			}
+			shipfx_recover_interrupted_alcubierre_departure(live, AlcubierreInterruption::Failed);
+		}
+		alcubierre_notify_transition(live, arriving, false);
+	}
+	return result;
+}
+
+int WE_Alcubierre::getWarpPosition(vec3d* output) const
+{
+	if (!isValid()) {
+		return 0;
+	}
+	const auto* transit = alcubierre_find(transit_id);
+	const float radius = transit ? static_cast<float>(transit->field.shape.radius) : 0.0f;
+	*output = center() + Objects[m_objnum].orient.vec.fvec * radius;
+	return 1;
+}
 
 int WE_Default::warpStart()
 {

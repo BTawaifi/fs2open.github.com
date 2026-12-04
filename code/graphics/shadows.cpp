@@ -1065,6 +1065,11 @@ void shadows_render_all(fov_t fov, matrix *eye_orient, vec3d *eye_pos,
 				continue;
 			}
 
+			// The hull is drawn at its apparent position, not here: it casts no shadow while the field optics apply.
+			if (shipfx_alcubierre_optics_active(objp)) {
+				continue;
+			}
+
 			ship* shipp = &Ships[objp->instance];
 
 			if (shipp->large_ship_blowup_index >= 0) {

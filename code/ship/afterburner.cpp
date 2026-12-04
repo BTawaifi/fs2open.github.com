@@ -20,6 +20,7 @@
 #include "scripting/scripting.h"
 #include "render/3d.h"			// needed for View_position, which is used when playing a 3D sound
 #include "ship/afterburner.h"
+#include "ship/shipfx.h"
 #include "ship/ship.h"
 
 // ----------------------------------------------------------
@@ -83,6 +84,11 @@ void afterburners_start(object *objp)
 	
 	// bail if afterburners are locked
 	if (shipp->flags[Ship::Ship_Flags::Afterburner_locked])	{
+		return;
+	}
+
+	// an Alcubierre departure carries the ship: its engines take no part
+	if (shipp->flags[Ship::Ship_Flags::Depart_warp] && shipp->warpout_effect && shipp->warpout_effect->isAlcubierre()) {
 		return;
 	}
 

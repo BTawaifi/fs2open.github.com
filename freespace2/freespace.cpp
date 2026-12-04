@@ -66,6 +66,7 @@
 #include "graphics/2d.h"
 #include "graphics/font.h"
 #include "graphics/light.h"
+#include "graphics/material.h"
 #include "graphics/matrix.h"
 #include "graphics/openxr.h"
 #include "graphics/shadows.h"
@@ -182,6 +183,7 @@
 #include "scripting/hook_api.h"
 #include "scripting/scripting.h"
 #include "ship/afterburner.h"
+#include "ship/alcubierre_perf.h"
 #include "ship/awacs.h"
 #include "ship/ship.h"
 #include "ship/shipcontrails.h"
@@ -1585,6 +1587,8 @@ void game_post_level_init()
 		));
 		Game_mode &= ~GM_IN_MISSION;
 	}
+
+	material_prewarm_alcubierre_shaders_if_requested();
 }
 
 /**
@@ -3732,27 +3736,38 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 
 	render_shields();
 
+	const int particles_query = alcubierre_perf::gpu_begin();
 	if (!Trail_render_override) trail_render_all();						// render missilie trails after everything else.
 	particle::render_all();					// render particles after everything else.
 
 	beam_render_all();						// render all beam weapons
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_PARTICLES, particles_query);
 
 	// render nebula lightning
 	nebl_render_all();
 
 	// render local player nebula
+	const int poofs_query = alcubierre_perf::gpu_begin();
 	neb2_render_poofs();
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_POOFS, poofs_query);
 
+	const int batch_query = alcubierre_perf::gpu_begin();
 	batching_render_all(false);
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_BATCH, batch_query);
 
+	const int effect_copy_query = alcubierre_perf::gpu_begin();
 	gr_copy_effect_texture();
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_COPY, effect_copy_query);
 
 
 	// render distortions after the effect framebuffer is copied.
+	const int distort_query = alcubierre_perf::gpu_begin();
 	batching_render_all(true);
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_MID, distort_query);
 
 	Shadow_override = true;
 
+	const int cockpit_query = alcubierre_perf::gpu_begin();
 	//Draw the viewer 'cause we didn't before.
 	//This is currently seperate to facilitate deferred rendering on different view/proj matrices and with different settings
 	if (Viewer_obj && Viewer_obj->type == OBJ_SHIP && Viewer_obj->instance >= 0) {
@@ -3777,6 +3792,7 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 
 	// Do the sunspot
 	game_sunspot_process(flFrametime);
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_COCKPIT, cockpit_query);
 
 	gr_end_proj_matrix();
 	gr_end_view_matrix();
@@ -3784,7 +3800,10 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 	Shadow_override = false;
 	//================ END OF 3D RENDERING STUFF ====================
 
+	const int post_query = alcubierre_perf::gpu_begin();
 	gr_scene_texture_end();
+	alcubierre_perf::gpu_end(alcubierre_perf::GPU_POST, post_query);
+	alcubierre_perf::ui_begin();
 
 	extern int Multi_display_netinfo;
 	if(Multi_display_netinfo){
@@ -3812,6 +3831,7 @@ void game_flip_page_and_time_it()
 	tracing::async::begin(tracing::MainFrame, tracing::MainFrameScope);
 
 	fix t1 = timer_get_fixed_seconds();
+	alcubierre_perf::frame_end();
 	gr_flip();
 	fix t2 = timer_get_fixed_seconds();
 	fix d = t2 - t1;
@@ -5051,8 +5071,31 @@ void os_close()
 	gameseq_post_event(GS_EVENT_QUIT_GAME);
 }
 
-// All code to process events.   This is the only place
-// that you should change the state of the game.
+static bool game_has_live_player_warpout()
+{
+	if (!Player_obj || !Player_ship || Player_obj->type != OBJ_SHIP ||
+	    Player_obj->flags[Object::Object_Flags::Should_be_dead] ||
+	    !Player_ship->flags[Ship::Ship_Flags::Depart_warp]) {
+		return false;
+	}
+	const auto& effect = Player_ship->warpout_effect;
+	return Player_ship->flags[Ship::Ship_Flags::No_departure_warp] ||
+	       (effect && (!effect->isAlcubierre() || shipfx_alcubierre_warpout_active(Player_obj)));
+}
+
+static void game_enter_warpout_stage2()
+{
+	Player->control_mode = PCM_WARPOUT_STAGE2;
+	const auto& effect = Player_ship->warpout_effect;
+	if ((!effect || !effect->isAlcubierre()) && !(Viewer_mode & VM_WARP_CHASE) &&
+	    !The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera]) {
+		Player->saved_viewer_mode = Viewer_mode;
+		Viewer_mode |= VM_WARP_CHASE;
+		Warp_camera = warp_camera(Player_obj);
+	}
+}
+
+// Game-state changes happen here in response to queued events.
 void game_process_event( int current_state, int event )
 {
 	mprintf(("Got event %s (%d) in state %s (%d)\n", GS_event_text[event], event, GS_state_text[current_state], current_state));
@@ -5318,17 +5361,35 @@ void game_process_event( int current_state, int event )
 			}
 			break;
 
+		case GS_EVENT_PLAYER_WARPOUT_INTERCEPTED:
+		case GS_EVENT_PLAYER_WARPOUT_FAILED:
+			// Failure is queued. Lua can replace the interrupted departure before the queue drains.
+			// A live replacement keeps control; a stale Alcubierre flag without a transit does not.
+			if (game_has_live_player_warpout()) {
+				if (Player->control_mode == PCM_WARPOUT_STAGE1) {
+					game_enter_warpout_stage2();
+				}
+				break;
+			}
+			[[fallthrough]];
 		case GS_EVENT_PLAYER_WARPOUT_STOP:
 			if ( Player->control_mode != PCM_NORMAL )	{
-				if ( !Warpout_forced )	{		// cannot cancel forced warpout
+				// An intact forced jump cannot be cancelled. A failed one must never strand controls.
+				if (!Warpout_forced || event != GS_EVENT_PLAYER_WARPOUT_STOP) {
+					shipfx_abort_warpout(Player_obj);
+					Warpout_forced = 0;
 					Player->control_mode = PCM_NORMAL;
 					Viewer_mode = Player->saved_viewer_mode;
-					hud_subspace_notify_abort();
+					if (Warpout_sound.isValid()) {
+						snd_stop(Warpout_sound);
+						Warpout_sound = sound_handle::invalid();
+					}
+					if (event == GS_EVENT_PLAYER_WARPOUT_INTERCEPTED) {
+						hud_subspace_notify_intercepted();
+					} else {
+						hud_subspace_notify_abort();
+					}
 					mprintf(( "Player put back to normal mode.\n" ));
-				    if (Warpout_sound.isValid()) {
-					    snd_stop( Warpout_sound );
-					    Warpout_sound = sound_handle::invalid();
-				    }
 				}
 			}
 			break;
@@ -5339,14 +5400,19 @@ void game_process_event( int current_state, int event )
 				mprintf(( "Player put back to normal mode, because of invalid sequence in stage1.\n" ));
 			} else {
 				mprintf(( "Hit target speed.  Starting warp effect and moving to stage 2!\n" ));
-				shipfx_warpout_start( Player_obj );
-				Player->control_mode = PCM_WARPOUT_STAGE2;
-
-				if (!(The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera])) {
-					Player->saved_viewer_mode = Viewer_mode;
-					Viewer_mode |= VM_WARP_CHASE;
-					Warp_camera = warp_camera(Player_obj);
+				const object_h departure(Player_obj);
+				const bool alcubierre = (Player_ship->warpout_effect && Player_ship->warpout_effect->isAlcubierre()) ||
+				    shipfx_alcubierre_owns_dock_member(Player_obj);
+				shipfx_warpout_start(Player_obj);
+				// The hook can change the class before starting the real effect. Check the live
+				// state, not the original effect type, to recognize a valid replacement.
+				if (!Player_obj || !Player_ship || departure.objp_or_null() != Player_obj ||
+				    (alcubierre && !game_has_live_player_warpout() &&
+				     !Player_obj->flags[Object::Object_Flags::Should_be_dead])) {
+					gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+					break;
 				}
+				game_enter_warpout_stage2();
 			}
 			break;
 
