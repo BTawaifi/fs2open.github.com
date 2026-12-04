@@ -2292,6 +2292,17 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		}
 	}
 
+	sprintf(str, "%s native type:", prefix);
+	if (optional_string(str)) {
+		char buf[NAME_LENGTH];
+		stuff_string(buf, F_NAME, NAME_LENGTH);
+		if (!stricmp(buf, "Alcubierre")) {
+			params.warp_type = WT_ALCUBIERRE;
+		} else {
+			error_display(0, "Invalid %s '%s' specified for %s '%s'; value ignored", str, buf, info_type_name, info_name);
+		}
+	}
+
 	sprintf(str, "%s Start Sound:", prefix);
 	parse_game_sound(str, &params.snd_start);
 
@@ -11572,6 +11583,15 @@ void change_ship_type(int n, int ship_type, int by_sexp)
 	float orig_sp_max_shield_strength = sp->ship_max_shield_strength;
 	objp = &Objects[objnum];
 	p_objp = ship_entry ? ship_entry->p_objp_or_null() : nullptr;
+	const int warpin_params_index = sp->warpin_params_index == sip_orig->warpin_params_index ?
+		sip->warpin_params_index : sp->warpin_params_index;
+	const int warpout_params_index = sp->warpout_params_index == sip_orig->warpout_params_index ?
+		sip->warpout_params_index : sp->warpout_params_index;
+	if (!Fred_running) {
+		// Release an old transit while its model and dock points still exist. Snapshot
+		// the released velocity, not the field's travel velocity, for the new class.
+		shipfx_prepare_warp_replacement(objp, warpin_params_index, warpout_params_index);
+	}
 	ph_inf = objp->phys_info;
 
 	// if this ship is the wing leader, update the ship info index that the wing keeps track of.
@@ -11817,12 +11837,8 @@ void change_ship_type(int n, int ship_type, int by_sexp)
 	auto pm_orig = model_get(sip_orig->model_num);
 
 	// if we have the same warp parameters as the ship class, we will need to update them to point to the new class
-	if (sp->warpin_params_index == sip_orig->warpin_params_index) {
-		sp->warpin_params_index = sip->warpin_params_index;
-	}
-	if (sp->warpout_params_index == sip_orig->warpout_params_index) {
-		sp->warpout_params_index = sip->warpout_params_index;
-	}
+	sp->warpin_params_index = warpin_params_index;
+	sp->warpout_params_index = warpout_params_index;
 
 	if (!Fred_running) {
 		//WMC - set warp effects

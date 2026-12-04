@@ -713,8 +713,7 @@ void opengl_setup_scene_textures()
 
 // The lens source of the warp bubbles (see opengl_create_lens_source) lives as long as the scene framebuffer it is attached to.
 static GLuint Lens_source_texture = 0;
-static int Lens_source_width = 0;
-static int Lens_source_height = 0;
+static bool Lens_source_attempted = false;
 static int Lens_source_frame = -1;
 
 void opengl_scene_texture_shutdown()
@@ -724,12 +723,13 @@ void opengl_scene_texture_shutdown()
 	}
 
 	if ( Lens_source_texture ) {
+		GL_state.Texture.Delete(Lens_source_texture);
 		glDeleteTextures(1, &Lens_source_texture);
 		Lens_source_texture = 0;
-		Lens_source_width = 0;
-		Lens_source_height = 0;
-		Lens_source_frame = -1;
 	}
+
+	Lens_source_attempted = false;
+	Lens_source_frame = -1;
 
 	if ( Scene_color_texture ) {
 		glDeleteTextures(1, &Scene_color_texture);
@@ -1021,12 +1021,37 @@ void gr_opengl_scene_texture_end()
 // lens can filter over the area of the source that one screen pixel sees. It is created when the first bubble needs it
 // and refreshed at the effect copy of every frame that has a bubble.
 
+static void opengl_discard_lens_source()
+{
+	// The scene FBO is currently bound. Restore its ordinary attachments before
+	// deleting the optional texture, and do not retry until it is recreated.
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, 0, 0);
+	GL_state.Texture.Delete(Lens_source_texture);
+	glDeleteTextures(1, &Lens_source_texture);
+	Lens_source_texture = 0;
+	Lens_source_frame = -1;
+}
+
 static bool opengl_create_lens_source()
 {
 	if (Lens_source_texture != 0) {
 		return true;
 	}
+	if (Lens_source_attempted) {
+		return false;
+	}
+	Lens_source_attempted = true;
+
+	GLint max_attachments = 0;
+	glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &max_attachments);
+	if (max_attachments < 7) {
+		return false;
+	}
+
 	glGenTextures(1, &Lens_source_texture);
+	if (Lens_source_texture == 0) {
+		return false;
+	}
 
 	GL_state.Texture.SetActiveUnit(0);
 	GL_state.Texture.SetTarget(GL_TEXTURE_2D);
@@ -1052,8 +1077,13 @@ static bool opengl_create_lens_source()
 	opengl_set_object_label(GL_TEXTURE, Lens_source_texture, "Warp lens source texture");
 
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, Lens_source_texture, 0);
-	Lens_source_width = Scene_texture_width;
-	Lens_source_height = Scene_texture_height;
+	const auto status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	const auto error = glGetError(); // must also be checked in release builds
+	if (status != GL_FRAMEBUFFER_COMPLETE || error != GL_NO_ERROR) {
+		nprintf(("OpenGL", "Warp lens snapshot unavailable (FBO %#x, GL error %#x); using the scene effect texture.\n", status, error));
+		opengl_discard_lens_source();
+		return false;
+	}
 	return true;
 }
 
@@ -1075,8 +1105,8 @@ void gr_opengl_copy_effect_texture()
 	glDrawBuffer(GL_COLOR_ATTACHMENT5);
 	glBlitFramebuffer(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, gr_screen.max_w, gr_screen.max_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-	if (batching_warp_bubbles_queued() && opengl_create_lens_source() && Lens_source_width == Scene_texture_width &&
-		Lens_source_height == Scene_texture_height) {
+	Lens_source_frame = -1;
+	if (batching_warp_bubbles_queued() && opengl_create_lens_source()) {
 		GR_DEBUG_SCOPE("Warp lens source mips");
 		glDrawBuffer(GL_COLOR_ATTACHMENT6);
 		glBlitFramebuffer(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, gr_screen.max_w, gr_screen.max_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -1084,7 +1114,15 @@ void gr_opengl_copy_effect_texture()
 		GL_state.Texture.SetTarget(GL_TEXTURE_2D);
 		GL_state.Texture.Enable(Lens_source_texture);
 		glGenerateMipmap(GL_TEXTURE_2D);
-		Lens_source_frame = Framecount;
+		const auto error = glGetError();
+		if (error == GL_NO_ERROR) {
+			Lens_source_frame = Framecount;
+		} else {
+			nprintf(("OpenGL", "Warp lens snapshot copy failed (GL error %#x); using the scene effect texture.\n", error));
+			// Select a valid draw buffer before detaching the failed target.
+			glDrawBuffer(GL_COLOR_ATTACHMENT0);
+			opengl_discard_lens_source();
+		}
 	}
 	glDrawBuffer(GL_COLOR_ATTACHMENT0);
 }

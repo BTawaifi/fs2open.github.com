@@ -64,6 +64,8 @@ extern int Num_warp_types;
 extern int warptype_match(const char *p);
 
 extern void ship_set_warp_effects(object *objp);
+// Settle any active warp affected by the replacement before rebuilding the ship model and physics.
+extern void shipfx_prepare_warp_replacement(object* objp, int warpin_params_index, int warpout_params_index);
 
 enum class WarpDirection { NONE, WARP_IN, WARP_OUT };
 
@@ -151,6 +153,8 @@ public:
 extern SCP_vector<WarpParams> Warp_params;
 
 extern int find_or_add_warp_params(const WarpParams &params);
+int parse_warp_params(const WarpParams* inherit_from, WarpDirection direction, const char* info_type_name,
+	const char* info_name, bool set_supercap_warp_physics = false);
 
 extern float shipfx_calculate_warp_time(object *objp, WarpDirection warp_dir, float half_length, float warping_dist);
 extern float shipfx_calculate_arrival_warp_distance(object *objp);

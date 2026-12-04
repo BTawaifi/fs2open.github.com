@@ -2,28 +2,28 @@
 
 $Name: GTF Ulysses
 +nocreate
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin Start Sound: alcubierre_charge
 $Warpin End Sound: alcubierre_release
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 
 $Name: GTF Hercules
 +nocreate
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin Start Sound: alcubierre_charge
 $Warpin End Sound: alcubierre_release
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 
 $Name: GTD Orion
 +nocreate
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin Start Sound: alcubierre_charge
 $Warpin End Sound: alcubierre_release
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 $Alcubierre Buffer: YES
@@ -34,19 +34,19 @@ $Alcubierre Buffer: YES
 
 $Name: GTD Hecate
 +nocreate
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin Start Sound: alcubierre_charge
 $Warpin End Sound: alcubierre_release
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 
 $Name: GTC Fenris
 +nocreate
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin Start Sound: alcubierre_charge
 $Warpin End Sound: alcubierre_release
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 $Alcubierre Buffer: YES

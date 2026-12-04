@@ -12,6 +12,7 @@ param(
     [int]$Display = -1,
     [string]$OutRoot = ''
 )
+$ErrorActionPreference = 'Stop'
 $run = Join-Path $PSScriptRoot 'run_case.ps1'
 foreach ($api in $Backends) {
     foreach ($entry in $Cases) {

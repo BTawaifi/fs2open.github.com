@@ -7,7 +7,7 @@ Build the `Freespace2` CMake target and copy `alcubierre-demo` into a FreeSpace 
 
 Hold position for the two Ulysses fighters, then watch the Orion pass side-on and the Hecate fly away. The port fighter's arrival brings the outer wall of its field to within 72.8 u of Alpha 1; at that range the wall's steep gradient strains Alpha 1 (see the table below). Restart and press Alt+J for your own cockpit departure. The normal mission debrief follows the jump.
 
-Use `$Warpin type: FSO::Alcubierre` and `$Warpout type: FSO::Alcubierre` on a species, ship class, or mission ship. The bubble radius is at least 1.35 times the hull radius, and the existing warp radius fields can increase it. The `Alcubierre Bubble` fireball entry selects the texture the effect pass uses. Optional warp sounds play locally for the warping pilot. Multiplayer uses the standard engine path.
+Use `$Warpin native type: Alcubierre` and `$Warpout native type: Alcubierre` on a species, ship class, or mission ship. The bubble radius is at least 1.35 times the hull radius, and the existing warp radius fields can increase it. The `Alcubierre Bubble` fireball entry selects the texture the effect pass uses. Optional warp sounds play locally for the warping pilot. Multiplayer uses the standard engine path.
 
 ## What is simulated
 

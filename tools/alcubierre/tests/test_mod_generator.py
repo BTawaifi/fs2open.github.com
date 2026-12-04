@@ -38,7 +38,7 @@ class LegacyCaseTest(unittest.TestCase):
             )
             kept = generator.kept_buffer_lines(existing)
             table = generator.ship_table_text({"GTF Ulysses": 40}, True, kept)
-            self.assertIn("$Warpout type: FSO::Alcubierre", table)
+            self.assertIn("$Warpout native type: Alcubierre", table)
             self.assertIn("+capacity: 123", table)
             self.assertNotIn("+Duration: 999", table)
             for flag in (True, False):

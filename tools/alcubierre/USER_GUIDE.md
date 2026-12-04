@@ -151,10 +151,10 @@ into your mod, then add a table whose name starts with `!` (so it loads last), f
 
 $Name: GTD Orion
 +nocreate
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin Start Sound: alcubierre_charge
 $Warpin End Sound: alcubierre_release
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 $Alcubierre Buffer: YES
@@ -168,7 +168,7 @@ $Alcubierre Buffer: YES
 
 `+nocreate` skips a class the loaded mods do not have. Buffer fields: `+Capacity` (energy the buffer can cancel),
 `+Duration` (3 to 5 s, default 4), `+Energy Drain` (default 0), `+Lockout` (default 25 s), `+Cooldown` (default 2 s).
-Leave out the `$Alcubierre Buffer:` block for no buffer. `$Warpin type: FSO::Alcubierre` also works on a species or on a
+Leave out the `$Alcubierre Buffer:` block for no buffer. `$Warpin native type: Alcubierre` also works on a species or on a
 single ship in a mission.
 
 ## 4. Share it with the community

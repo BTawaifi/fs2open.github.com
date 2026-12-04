@@ -2940,15 +2940,9 @@ ADE_FUNC(setDocked, l_Ship, "ship dockee_ship, [string | number docker_point, st
 		return ADE_RETURN_FALSE;
 	}
 
-	if (shipfx_alcubierre_owns_dock_member(docker_objh->objp()) ||
-	    shipfx_alcubierre_owns_dock_member(dockee_objh->objp())) {
+	if (!ai_do_objects_docked_stuff(docker_objh->objp(), docker_point, dockee_objh->objp(), dockee_point, true, true)) {
 		return ADE_RETURN_FALSE;
 	}
-
-	//Set docked
-	dock_orient_and_approach(docker_objh->objp(), docker_point, dockee_objh->objp(), dockee_point, DOA_DOCK_STAY);
-	ai_do_objects_docked_stuff(docker_objh->objp(), docker_point, dockee_objh->objp(), dockee_point, true);
-
 	return ADE_RETURN_TRUE;
 }
 

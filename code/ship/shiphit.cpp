@@ -193,10 +193,11 @@ struct SubsystemDestructionScope {
 	ship* const shipp;
 	const ship_subsys* const subsystem;
 	const std::uint64_t generation;
+	const SubsystemDestructionOrigin origin;
 
-	SubsystemDestructionScope(ship* target, const ship_subsys* ss)
+	SubsystemDestructionScope(ship* target, const ship_subsys* ss, SubsystemDestructionOrigin source)
 		: object_handle(&Objects[target->objnum]), shipp(target), subsystem(ss),
-		  generation(ship_subsystem_generation(target))
+		  generation(ship_subsystem_generation(target)), origin(source)
 	{
 		active = this;
 	}
@@ -226,14 +227,26 @@ struct SubsystemDestructionScope {
 thread_local const SubsystemDestructionScope* SubsystemDestructionScope::active = nullptr;
 } // namespace
 
+bool ship_subsystem_replicated_death_in_progress(const ship* shipp, const ship_subsys* subsys)
+{
+	for (auto* scope = SubsystemDestructionScope::active; scope; scope = scope->previous) {
+		if (scope->origin == SubsystemDestructionOrigin::Replicated && scope->shipp == shipp &&
+			scope->subsystem == subsys && scope->valid()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // do_subobj_destroyed_stuff is called when a subobject for a ship is killed.  Separated out
 // to separate function on 10/15/97 by MWA for easy multiplayer access.  It does all of the
 // cool things like blowing off the model (if applicable, writing the logs, etc)
 // NOTE: if this function is used with ship_recalc_subsys_strength, it MUST be called first. If
 // a child subsystem needs to be destroyed, the strength calculation needs to take it into account.
-bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* hitpos, bool no_explosion )
+bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* hitpos, bool no_explosion,
+	SubsystemDestructionOrigin origin, SCP_vector<int>* silent_replication )
 {
-	const SubsystemDestructionScope scope(ship_p, subsys);
+	const SubsystemDestructionScope scope(ship_p, subsys, origin);
 	if (!scope.valid()) {
 		return false;
 	}
@@ -248,15 +261,35 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 	vec3d	g_subobj_pos;
 	int type, i, log_index;
 
-	// get some local variables
-	sip = &Ship_info[ship_p->ship_info_index];
 	ship_objp = &Objects[ship_p->objnum];
+
+	// A local hook can repair or replace this subsystem. Give it that opportunity before
+	// destroying attached systems or committing visual, mission-log and multiplayer effects.
+	if (scripting::hooks::OnSubsystemDestroyed->isActive()) {
+		scripting::hooks::OnSubsystemDestroyed->run(scripting::hooks::SubsystemDeathConditions{ ship_p, subsys },
+			scripting::hook_param_list(
+				scripting::hook_param("Ship", 'o', ship_objp),
+				scripting::hook_param("Subsystem", 'o', scripting::api::l_Subsystem.Set(scripting::api::ship_subsys_h(ship_objp, subsys)))
+			));
+		if (!scope.valid()) {
+			return false;
+		}
+		if (subsys->current_hits > 0.0f) {
+			if (origin == SubsystemDestructionOrigin::Local) {
+				return true;
+			}
+			// The server already accepted the death. A client-only repair must not undo it.
+			subsys->current_hits = 0.0f;
+		}
+	}
+
+	sip = &Ship_info[ship_p->ship_info_index];
 	psub = subsys->system_info;
 	type = psub->type;
-	get_subsystem_world_pos(ship_objp, subsys, &g_subobj_pos);
 
-	// see if this subsystem is on a submodel
-	if (psub->subobj_num >= 0) {
+	// On a client apply only the named destruction. The host sends each committed child death
+	// separately; do not manufacture child deaths the host may have vetoed or already delivered.
+	if (origin == SubsystemDestructionOrigin::Local && psub->subobj_num >= 0) {
 		polymodel *pm = model_get(sip->model_num);
 
 		// see if there are any subsystems which have this submodel as a parent
@@ -269,7 +302,7 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 					if (!ssp->submodel_instance_1->blown_off) {
 						// then destroy it first
 						ssp->current_hits = 0;
-						if (!do_subobj_destroyed_stuff(ship_p, ssp, nullptr, no_explosion)) {
+					if (!do_subobj_destroyed_stuff(ship_p, ssp, nullptr, no_explosion, origin, silent_replication)) {
 							return false;
 						}
 						// A child's hook can repair the parent while it is being destroyed.
@@ -281,6 +314,9 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 			}
 		}
 	}
+
+	// Child callbacks can move the ship. Compute the world-space position only after they return.
+	get_subsystem_world_pos(ship_objp, subsys, &g_subobj_pos);
 
 	// create fireballs when subsys destroy for large ships.
 	if (subsys->flags.none_of(Ship::Subsystem_Flags::Vanished,Ship::Subsystem_Flags::No_disappear) &&
@@ -360,18 +396,13 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 		}
 	}
 
-	if ( MULTIPLAYER_MASTER ) {
-		int index;
-
-		index = ship_get_subsys_index(subsys);
-		
-		vec3d hit;
-		if (hitpos) {
-			hit = *hitpos;
+	if ( MULTIPLAYER_MASTER && origin == SubsystemDestructionOrigin::Local ) {
+		const int index = ship_get_subsys_index(subsys);
+		if (silent_replication) {
+			silent_replication->push_back(index);
 		} else {
-			hit = g_subobj_pos;
+			send_subsystem_destroyed_packet(ship_p, index, hitpos ? *hitpos : g_subobj_pos);
 		}
-		send_subsystem_destroyed_packet( ship_p, index, hit );
 	}
 
 	// next do a quick sanity check on the current hits that we are keeping for the generic subsystems
@@ -453,22 +484,6 @@ bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 		if ( ship_p->subsys_info[type].aggregate_current_hits <= 0.0f ) {
 			mission_log_add_entry(LOG_SHIP_DISABLED, ship_p->ship_name, NULL );
 			ship_p->flags.set(Ship::Ship_Flags::Disabled);				// add the disabled flag
-		}
-	}
-
-	// call a scripting hook for the subsystem (regardless of whether it's added to the mission log)
-	if (scripting::hooks::OnSubsystemDestroyed->isActive()) {
-		scripting::hooks::OnSubsystemDestroyed->run(scripting::hooks::SubsystemDeathConditions{ ship_p, subsys },
-			scripting::hook_param_list(
-				scripting::hook_param("Ship", 'o', ship_objp),
-				scripting::hook_param("Subsystem", 'o', scripting::api::l_Subsystem.Set(scripting::api::ship_subsys_h(ship_objp, subsys)))
-			));
-		if (!scope.valid()) {
-			return false;
-		}
-		// Honor synchronous repairs rather than blowing off the resurrected subsystem.
-		if (subsys->current_hits > 0.0f) {
-			return true;
 		}
 	}
 

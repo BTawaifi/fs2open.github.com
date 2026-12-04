@@ -17,6 +17,7 @@ param(
     [string]$OverlayDir = '',
     [int]$Display = 1
 )
+$ErrorActionPreference = 'Stop'
 if ($Quick) { $Sections = @('quick') }
 elseif (-not $OldExe) { throw 'The full pass needs -OldExe (or use -Quick).' }
 $here = $PSScriptRoot
@@ -111,5 +112,6 @@ Invoke-Section 'buffer' {
         }
     }
     & python (Join-Path $here 'buffer_summary.py') (Get-ChildItem $bufRoot -Directory | ForEach-Object FullName) *> (Join-Path $root 'buffer-summary.txt')
+    if ($LASTEXITCODE -ne 0) { throw "Buffer summary failed; see buffer-summary.txt in $root." }
 }
 Add-Content $elapsed ("total {0} s" -f [int]$total.Elapsed.TotalSeconds)

@@ -52,7 +52,12 @@ std::uint64_t ship_subsystem_generation(const ship* shipp);
 
 // Returns false if a synchronous hook invalidated the original ship or subsystem list.
 // Callers must then stop using any model, subsystem or iteration state captured before the call.
-extern bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d *hitpos, bool no_explosion = false );
+// Replicated events are already committed by the host. Local hooks may observe but not veto them.
+// For a silent SEXP death, collect committed indices for SEXP replication instead of emitting stock death packets.
+enum class SubsystemDestructionOrigin { Local, Replicated };
+bool ship_subsystem_replicated_death_in_progress(const ship* shipp, const ship_subsys* subsys);
+extern bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d *hitpos, bool no_explosion = false,
+	SubsystemDestructionOrigin origin = SubsystemDestructionOrigin::Local, SCP_vector<int>* silent_replication = nullptr );
 
 std::pair<std::optional<ConditionData>, float> do_subobj_hit_stuff(object *ship_obj, const object *other_obj, const vec3d *hitpos, int submodel_num, float damage, bool *hull_should_apply_armor, float hit_dot = 1.f, bool shield_hit = false);
 

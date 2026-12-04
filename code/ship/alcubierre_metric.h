@@ -263,6 +263,109 @@ inline double acceleration(const Trajectory& tr, double t)
 	return 0.0;
 }
 
+// First time the carried centre reaches the open interior of a moving buffer.
+// The defender endpoints are in the field's frame and interpolate linearly.
+// Keep subdividing when the trajectory could bend materially away from its
+// chord: the quintic speed profile has |acceleration| <= 1.875 * peak / leg.
+// The caller can reject geometric contact while the brace is weak and accept
+// a later point within the same crossing. Returns a negative time on a miss.
+template <typename CanIntercept>
+inline double buffer_intercept_time(const Trajectory& tr, Vec3 defender_begin, Vec3 defender_end,
+	double t0, double t1, double radius, CanIntercept can_intercept)
+{
+	if (!(t1 > t0) || !(radius > 0.0)) {
+		return -1.0;
+	}
+	const auto relative = [&](double t) {
+		const double u = (t - t0) / (t1 - t0);
+		return center(tr, t) - (defender_begin + (defender_end - defender_begin) * u);
+	};
+	const double flex_start = tr.start_time + (tr.leg == Leg::Departure ? tr.lead_time : 0.0);
+	const auto acceleration_bound = [&](double from, double to) {
+		if (tr.leg == Leg::Steady) {
+			return 0.0;
+		}
+		// The speed derivative is symmetric and peaks at the midpoint,
+		// so this is a bound even on a clipped, terminal interval.
+		const double peak_at = std::clamp(flex_start + tr.leg_time * 0.5, from, to);
+		return std::fabs(acceleration(tr, peak_at));
+	};
+	const double radius_sq = radius * radius;
+	const auto search = [&](const auto& self, double lo, double hi, Vec3 a, Vec3 b, int depth) -> double {
+		const Vec3 segment = b - a;
+		const double segment_sq = dot(segment, segment);
+		const double closest = segment_sq > 0.0 ? std::clamp(-dot(a, segment) / segment_sq, 0.0, 1.0) : 0.0;
+		const Vec3 near = a + segment * closest;
+		const double span = hi - lo;
+		const double bend = acceleration_bound(lo, hi) * span * span / 8.0;
+		if (dot(near, near) >= (radius + bend) * (radius + bend)) {
+			return -1.0;
+		}
+		const auto split = [&]() {
+			const double mid = lo + 0.5 * span;
+			const auto p = relative(mid);
+			const double left = self(self, lo, mid, a, p, depth + 1);
+			return left >= 0.0 ? left : self(self, mid, hi, p, b, depth + 1);
+		};
+		if (bend > std::max(1.0e-4, radius * 1.0e-3) && depth < 12) {
+			return split();
+		}
+
+		// Start with a point actually inside, then find entry on the analytic path.
+		const auto inside = [&](double t) {
+			const auto x = relative(t);
+			return dot(x, x) < radius_sq;
+		};
+		double witness = lo + span * closest;
+		if (inside(lo)) {
+			witness = lo;
+		} else if (!inside(witness)) {
+			witness = inside(hi) ? hi : lo + 0.5 * span;
+			if (!inside(witness)) {
+				// Near a tangent the actual path can dip inside even
+				// where the closest point of its chord stays outside.
+				return bend > 1.0e-8 && depth < 12 ? split() : -1.0;
+			}
+		}
+		const auto boundary = [&](double outside, double interior) {
+			for (int n = 0; n < 18; ++n) {
+				const double mid = outside + (interior - outside) * 0.5;
+				if (inside(mid)) {
+					interior = mid;
+				} else {
+					outside = mid;
+				}
+			}
+			return interior;
+		};
+		const double entry = witness == lo ? lo : boundary(lo, witness);
+		if (can_intercept(entry)) {
+			return entry;
+		}
+		const double exit = inside(hi) ? hi : boundary(hi, witness);
+		// Strength is sampled only inside the buffer and can vary with the
+		// contemporaneous brace ramp and load from any other transit.
+		double last = entry;
+		for (int i = 1; i <= 4; ++i) {
+			double next = entry + (exit - entry) * (i / 4.0);
+			if (next > last && inside(next) && can_intercept(next)) {
+				for (int j = 0; j < 6; ++j) {
+					const double mid = last + 0.5 * (next - last);
+					if (can_intercept(mid)) {
+						next = mid;
+					} else {
+						last = mid;
+					}
+				}
+				return next;
+			}
+			last = next;
+		}
+		return -1.0;
+	};
+	return search(search, t0, t1, relative(t0), relative(t1), 0);
+}
+
 struct Field {
 	Trajectory trajectory;
 	Shape shape;

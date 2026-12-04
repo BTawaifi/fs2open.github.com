@@ -753,6 +753,46 @@ static void test_spectral()
 	}
 }
 
+static void test_braced_interception()
+{
+	const auto departure = make_departure({}, {0, 0, 1}, 0.0, 4.0);
+	const auto strong = [](double) { return true; };
+	const double radius = 34.83;
+	const double impact = 4.95;
+	const auto defender = center(departure, impact);
+	for (const double dt : {0.1, 1.0 / 30.0, 1.0 / 60.0, 1.0 / 144.0}) {
+		const double begin = impact - dt * 0.5;
+		const double end = impact + dt * 0.5;
+		const double t = buffer_intercept_time(departure, defender, defender, begin, end, radius, strong);
+		check(t >= begin && t < impact, "swept brace enters before centre, dt=%g, hit=%g", dt, t);
+		if (t >= begin && t > begin + 1.0e-8) {
+			check(std::fabs(length(center(departure, t) - defender) - radius) < 0.01,
+				"swept brace contact is at inner radius, dt=%g, hit=%g", dt, t);
+		}
+	}
+	const auto moving_start = defender + Vec3{10, 0, 0};
+	const auto moving_end = defender + Vec3{-10, 0, 0};
+	const double enables = impact + 0.001;
+	const double later = buffer_intercept_time(departure, moving_start, moving_end, 4.9, 5.0, radius,
+		[enables](double t) { return t >= enables; });
+	check(later >= enables && later < enables + 0.001, "weak brace does not intercept until strong enough, hit=%g", later);
+	const auto outside = defender + Vec3{radius + 1.0, 0, 0};
+	check(buffer_intercept_time(departure, outside, outside, 4.9, 5.0, radius, strong) < 0.0, "near miss does not intercept");
+	check(buffer_intercept_time(departure, defender, defender, 4.9, 5.0, radius, [](double) { return false; }) < 0.0,
+		"fully overloaded brace does not intercept");
+	const double end = departure.lead_time + departure.leg_time;
+	const auto final_defender = center(departure, end);
+	const double final_hit = buffer_intercept_time(departure, final_defender, final_defender, end - 0.016, end, radius, strong);
+	check(final_hit > end - 0.016 && final_hit < end, "brace in final interval can intercept before completion");
+	const auto straight = make_steady({}, {0, 0, 1}, 1000.0);
+	const Vec3 boundary{0, 0, 30};
+	const double starting_inside = buffer_intercept_time(straight, boundary, boundary, 0.0, 0.01, 30.0, strong);
+	check(starting_inside >= 0.0 && starting_inside < 1.0e-7, "initial boundary going inward is caught, hit=%g", starting_inside);
+	const Vec3 tangent{30, 0, 5};
+	check(buffer_intercept_time(straight, tangent, tangent, 0.0, 0.01, 30.0, strong) < 0.0, "tangent stays outside the open interior");
+	check(buffer_intercept_time(straight, {}, {}, 0.0, 0.0, 30.0, strong) < 0.0, "zero-duration step does not intercept");
+}
+
 int main()
 {
 	test_profile();
@@ -764,6 +804,7 @@ int main()
 	test_interior_observer();
 	test_roundtrip();
 	test_particles();
+	test_braced_interception();
 	test_spectral();
 	std::printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

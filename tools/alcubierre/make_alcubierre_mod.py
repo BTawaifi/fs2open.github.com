@@ -33,10 +33,10 @@ SUPPORT_FILES = (
 )
 
 WARP_LINES = (
-    "$Warpin type: FSO::Alcubierre",
+    "$Warpin native type: Alcubierre",
     "$Warpin Start Sound: alcubierre_charge",
     "$Warpin End Sound: alcubierre_release",
-    "$Warpout type: FSO::Alcubierre",
+    "$Warpout native type: Alcubierre",
     "$Warpout Start Sound: alcubierre_charge",
     "$Warpout End Sound: alcubierre_release",
 )

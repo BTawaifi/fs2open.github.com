@@ -70,6 +70,9 @@ bool VulkanPostProcessor::init(vk::Device device, vk::PhysicalDevice physDevice,
 	// Verify RGBA16F support for color attachment + sampling
 	{
 		vk::FormatProperties props = physDevice.getFormatProperties(HDR_COLOR_FORMAT);
+		constexpr auto lensFeatures = vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst |
+		                              vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+		m_lensSourceSupported = (props.optimalTilingFeatures & lensFeatures) == lensFeatures;
 		if (!(props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eColorAttachment) ||
 		    !(props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage)) {
 			nprintf(("vulkan", "VulkanPostProcessor: RGBA16F not supported for color attachment + sampling!\n"));
@@ -522,7 +525,9 @@ void VulkanPostProcessor::destroySceneTargets()
 		m_velocitySceneFramebuffer = nullptr;
 	}
 	m_ctx.destroyTarget(m_sceneEffect);
+	m_sceneEffectReady = false;
 	m_ctx.destroyTarget(m_lensSource);
+	m_lensSourceAttempted = false;
 	m_lensSourceLevels = 0;
 	m_lensSourceFrame = -1;
 	m_ctx.destroyTarget(m_sceneColor);
@@ -832,10 +837,37 @@ void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd) const
 	// Copies scene color → effect texture so distortion/soft particle shaders can sample it.
 	copyImageToImage(cmd,
 		m_sceneColor.image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eColorAttachmentOptimal,
-		m_sceneEffect.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal,
-		m_ctx.sceneExtent);
+		m_sceneEffect.image, m_sceneEffectReady ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined,
+		vk::ImageLayout::eShaderReadOnlyOptimal, m_ctx.sceneExtent);
+	m_sceneEffectReady = true;
 
-	if (!batching_warp_bubbles_queued()) {
+	if (!m_lensSourceSupported || !batching_warp_bubbles_queued()) {
+		return;
+	}
+
+	// Allocate once per scene target lifetime. Resize destroys these targets at a
+	// GPU-safe boundary and allows a fresh attempt; an unsupported/failed target
+	// in the meantime uses the ordinary effect texture.
+	const vk::Extent2D extent = m_ctx.sceneExtent;
+	if (!m_lensSourceAttempted) {
+		m_lensSourceAttempted = true;
+		uint32_t levels = 1;
+		for (uint32_t size = std::max(extent.width, extent.height); size > 1; size >>= 1) {
+			++levels;
+		}
+		if (m_ctx.createImage(extent.width, extent.height, HDR_COLOR_FORMAT,
+		                      vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc
+		                      | vk::ImageUsageFlagBits::eSampled,
+		                      vk::ImageAspectFlagBits::eColor,
+		                      m_lensSource.image, m_lensSource.view, m_lensSource.allocation,
+		                      vk::SampleCountFlagBits::e1, levels)) {
+			m_lensSource.format = HDR_COLOR_FORMAT;
+			m_lensSource.width = extent.width;
+			m_lensSource.height = extent.height;
+			m_lensSourceLevels = levels;
+		}
+	}
+	if (!m_lensSource.view) {
 		return;
 	}
 
@@ -857,49 +889,34 @@ void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd) const
 		}
 	}
 
-	// A warp bubble filters its source over the area one screen pixel sees, so it reads a copy with all mip levels.
-	const vk::Extent2D extent = m_ctx.sceneExtent;
-	uint32_t levels = 1;
-	for (uint32_t size = std::max(extent.width, extent.height); size > 1; size >>= 1) {
-		++levels;
-	}
-	if (m_lensSourceLevels != levels || m_lensSource.width != extent.width || m_lensSource.height != extent.height) {
-		m_ctx.destroyTarget(m_lensSource);
-		m_lensSourceLevels = 0;
-		if (!m_ctx.createImage(extent.width, extent.height, HDR_COLOR_FORMAT,
-		                       vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc
-		                       | vk::ImageUsageFlagBits::eSampled,
-		                       vk::ImageAspectFlagBits::eColor,
-		                       m_lensSource.image, m_lensSource.view, m_lensSource.allocation,
-		                       vk::SampleCountFlagBits::e1, levels)) {
-			return;
-		}
-		m_lensSource.format = HDR_COLOR_FORMAT;
-		m_lensSource.width = extent.width;
-		m_lensSource.height = extent.height;
-		m_lensSourceLevels = levels;
-	}
-
+	// A refresh can follow a draw that sampled this same image (overlapping
+	// bubbles). Use the image's real layout, ordering the previous fragment
+	// reads before overwriting each mip, including on subsequent frames.
+	const auto oldLayout = m_lensSourceFrame < 0
+		? vk::ImageLayout::eUndefined : vk::ImageLayout::eShaderReadOnlyOptimal;
 	copyImageToImage(cmd,
 		m_sceneEffect.image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
-		m_lensSource.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
-		extent, vk::ImageAspectFlagBits::eColor, levels);
+		m_lensSource.image, oldLayout, m_lensSourceLevels > 1
+			? vk::ImageLayout::eTransferDstOptimal : vk::ImageLayout::eShaderReadOnlyOptimal,
+		extent);
 
-	ImageBarrier2 barrier;
-	barrier.image = m_lensSource.image;
-	barrier.baseMipLevel = 0;
-	barrier.levelCount = 1;
-	barrier.baseArrayLayer = 0;
-	barrier.layerCount = 1;
-	barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-	barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
-	barrier.srcStage = vk::PipelineStageFlagBits2::eCopy;
-	barrier.srcAccess = vk::AccessFlagBits2::eTransferWrite;
-	barrier.dstStage = vk::PipelineStageFlagBits2::eBlit;
-	barrier.dstAccess = vk::AccessFlagBits2::eTransferRead;
-	cmdImageBarrier(cmd, barrier);
+	if (m_lensSourceLevels > 1) {
+		ImageBarrier2 barrier;
+		barrier.image = m_lensSource.image;
+		barrier.baseMipLevel = 0;
+		barrier.levelCount = 1;
+		barrier.baseArrayLayer = 0;
+		barrier.layerCount = 1;
+		barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+		barrier.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+		barrier.srcStage = vk::PipelineStageFlagBits2::eCopy;
+		barrier.srcAccess = vk::AccessFlagBits2::eTransferWrite;
+		barrier.dstStage = vk::PipelineStageFlagBits2::eBlit;
+		barrier.dstAccess = vk::AccessFlagBits2::eTransferRead;
+		cmdImageBarrier(cmd, barrier);
 
-	vulkan_generate_mipmap_chain(cmd, m_lensSource.image, extent.width, extent.height, levels);
+		vulkan_generate_mipmap_chain(cmd, m_lensSource.image, extent.width, extent.height, m_lensSourceLevels, 1, oldLayout);
+	}
 	m_lensSourceFrame = Framecount;
 }
 

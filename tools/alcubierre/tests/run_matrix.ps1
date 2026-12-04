@@ -28,6 +28,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
+. (Join-Path $here 'runner_process.ps1')
 $repo = (Resolve-Path (Join-Path $here '..\..\..')).Path
 $OutRoot = [IO.Path]::GetFullPath($OutRoot, (Get-Location).Path)
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
@@ -46,14 +47,7 @@ function Test-RunValid([string]$dir, [string]$exeKind, [string[]]$wantedEnv, [bo
     if ($text -notmatch '\bexit=0 killed=False\b' -or $text -match '\btimed_out=True\b') { $why += 'exit status, killed or timeout' }
     $perf = Join-Path $dir 'perf.csv'
     if (-not (Test-Path -LiteralPath $perf) -or (Get-Content -LiteralPath $perf | Measure-Object).Count -lt 100) { $why += 'perf.csv missing or short' }
-    # The test script exits 0 after both a successful scene and its own timeout.
-    $caseLog = Get-Content -LiteralPath (Join-Path $dir 'test-log.txt') -Raw -ErrorAction SilentlyContinue
-    if ($caseLog -notmatch '(?m)^[\d.]+ f\d+ quit [^\r\n]+ finished\r?$') {
-        $why += 'no successful scene completion in test-log.txt'
-    }
-    if ($caseLog -match '(?m)^[\d.]+ f\d+ (quit scene timeout|update error)\b') {
-        $why += 'scene timeout or script error'
-    }
+    $why += @(Get-AlcSceneProblems $dir)
     if ($exeKind -eq 'new') {
         $out = Get-Content -LiteralPath (Join-Path $dir 'stdout.txt') -Raw -ErrorAction SilentlyContinue
         if ($out -notmatch 'Alcubierre lens config:') { $why += 'no lens config log line' }

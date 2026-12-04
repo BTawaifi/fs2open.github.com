@@ -342,7 +342,8 @@ const std::shared_ptr<Hook<>> OnDebrisDeath = Hook<>::Factory(
 	});
 
 const std::shared_ptr<Hook<SubsystemDeathConditions>> OnSubsystemDestroyed = Hook<SubsystemDeathConditions>::Factory("On Subsystem Destroyed",
-	"Called when a subsystem is destroyed.",
+	"Called when a subsystem would be destroyed, before destruction effects and mission log entries. "
+	"Restoring positive hitpoints can prevent local destruction, but cannot veto a multiplayer host's destruction notification.",
 	{
 		{"Ship", "ship", "The ship that held the subsystem."},
 		{"Subsystem", "subsystem", "The subsystem that has been destroyed."},

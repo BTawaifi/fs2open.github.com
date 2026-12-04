@@ -841,7 +841,8 @@ static void shipfx_recover_interrupted_alcubierre_departure(object* objp, Alcubi
 		const auto ai_index = Ships[objp->instance].ai_index;
 		if (ai_index >= 0) {
 			auto& ai = Ai_info[ai_index];
-			if (ai.mode == AIM_WARP_OUT && ai.submode == AIS_WARP_5) {
+			// A non-override warp hook can interrupt before the caller enters stage 5.
+			if (ai.mode == AIM_WARP_OUT && (ai.submode == AIS_WARP_4 || ai.submode == AIS_WARP_5)) {
 				ai.submode = AIS_WARP_1;
 				ai.submode_start_time = Missiontime;
 			}
@@ -3053,8 +3054,9 @@ int Num_warp_types = sizeof(Warp_types) / sizeof(char*);
 
 int warptype_match(const char *p)
 {
-	// Preserve the previously legal custom fireball ID; allow old opt-in tables when no such ID exists.
-	if (!stricmp(p, "Alcubierre")) {
+	// Existing effect IDs win for either historical alias. The explicit "native type" field
+	// selects the built-in warp even when a mod has registered a fireball with either name.
+	if (!stricmp(p, "Alcubierre") || !stricmp(p, "FSO::Alcubierre")) {
 		return fireball_info_lookup(p) < 0 ? WT_ALCUBIERRE : -1;
 	}
 	int i;
@@ -3080,7 +3082,7 @@ class WE_Alcubierre final : public WarpEffect
 	SCP_vector<TransitMember> members;
 	vec3d center_offset = vmd_zero_vector; // assembly centre minus object position, world axes
 	int transit_id = 0;
-	float elapsed = 0.0f;
+	double elapsed = 0.0;
 	bool active = false;
 	bool moving = false;
 
@@ -3100,37 +3102,47 @@ public:
 	bool clipsAtPortal() const override { return false; }
 	int getWarpPosition(vec3d* output) const override;
 	int transitId() const { return transit_id; }
+	void setInterceptPose(AlcubierreTransit& transit, double time);
 };
+
+static int shipfx_warp_effect_type(int params_index)
+{
+	const int type = Warp_params[params_index].warp_type;
+	if ((type & WT_DEFAULT_WITH_FIREBALL) || ((Game_mode & GM_MULTIPLAYER) && type == WT_ALCUBIERRE)) {
+		return WT_DEFAULT;
+	}
+	return type;
+}
+
+void shipfx_prepare_warp_replacement(object* objp, int warpin_params_index, int warpout_params_index)
+{
+	auto& shipp = Ships[objp->instance];
+	// Stock-to-stock swaps keep their historical behavior. For either direction of an
+	// Alcubierre swap, don't leave flags that would drive an as-yet unstarted effect.
+	if (shipp.warpin_effect && shipp.is_arriving(ship::warpstage::BOTH, true) &&
+		(!shipp.flags[Ship::Ship_Flags::No_arrival_warp] || shipfx_alcubierre_owns_dock_member(objp)) &&
+		(shipp.warpin_effect->isAlcubierre() || shipfx_warp_effect_type(warpin_params_index) == WT_ALCUBIERRE)) {
+		shipp.warpin_effect->warpAbort();
+		shipfx_actually_warpin(&shipp, objp);
+		objp->phys_info.flags &= ~PF_SUPERCAP_WARP_IN;
+	}
+	if (shipp.warpout_effect && shipp.flags[Ship::Ship_Flags::Depart_warp] &&
+		(!shipp.flags[Ship::Ship_Flags::No_departure_warp] || shipfx_alcubierre_warpout_active(objp)) &&
+		(shipp.warpout_effect->isAlcubierre() || shipfx_warp_effect_type(warpout_params_index) == WT_ALCUBIERRE)) {
+		shipp.warpout_effect->warpAbort();
+		shipp.flags.remove(Ship::Ship_Flags::Depart_warp);
+		objp->phys_info.flags &= ~(PF_WARP_OUT | PF_SUPERCAP_WARP_OUT);
+		shipfx_recover_interrupted_alcubierre_departure(objp, AlcubierreInterruption::Failed);
+	}
+}
 
 void ship_set_warp_effects(object *objp)
 {
 	int objnum = OBJ_INDEX(objp);
 	ship *shipp = &Ships[objp->instance];
-	if (shipp->warpin_effect && shipp->warpin_effect->isAlcubierre() && shipp->is_arriving(ship::warpstage::BOTH, true)) {
-		shipp->warpin_effect->warpAbort();
-		shipfx_actually_warpin(shipp, objp);
-	}
-	if (shipp->warpout_effect && shipp->warpout_effect->isAlcubierre() &&
-	    shipp->flags[Ship::Ship_Flags::Depart_warp]) {
-		// Changing an active effect is a real interruption, even for a forced jump. Do not
-		// enter the replacement effect reentrantly while its ship/model is being rebuilt.
-		shipfx_interrupt_alcubierre_warpout(objp);
-	}
-	int warpin_type = Warp_params[shipp->warpin_params_index].warp_type;
-	int warpout_type = Warp_params[shipp->warpout_params_index].warp_type;
-
-	if (warpin_type & WT_DEFAULT_WITH_FIREBALL)
-		warpin_type = WT_DEFAULT;
-	if (warpout_type & WT_DEFAULT_WITH_FIREBALL)
-		warpout_type = WT_DEFAULT;
-	if (Game_mode & GM_MULTIPLAYER) {
-		if (warpin_type == WT_ALCUBIERRE) {
-			warpin_type = WT_DEFAULT;
-		}
-		if (warpout_type == WT_ALCUBIERRE) {
-			warpout_type = WT_DEFAULT;
-		}
-	}
+	shipfx_prepare_warp_replacement(objp, shipp->warpin_params_index, shipp->warpout_params_index);
+	const int warpin_type = shipfx_warp_effect_type(shipp->warpin_params_index);
+	const int warpout_type = shipfx_warp_effect_type(shipp->warpout_params_index);
 
 	switch (warpin_type)
 	{
@@ -3413,6 +3425,7 @@ struct AlcubierreTideCell {
 
 struct AlcubierreCrossing {
 	int signature = -1;
+	std::uint64_t subsystem_generation = 0;
 	char name[NAME_LENGTH] = "";
 	bool seen = false;
 	bool is_ship = false;
@@ -3547,7 +3560,7 @@ struct AlcubierreTransit {
 	alc::Frame body;
 	matrix heading = vmd_identity_matrix;
 	vec3d drift = vmd_zero_vector;
-	bool final_tide = false;          // the interval that ends at the leg end has not been applied to nearby matter yet
+	bool finish_after_mechanics = false; // the endpoint has been reached; interception and tide still have priority
 	double ref_time = 0;              // lab position = field position + drift * (clock - ref_time)
 	double clock = 0;
 	double previous_clock = 0;        // field clock of the previous frame, the start of the current interval
@@ -5461,14 +5474,7 @@ bool shipfx_alcubierre_bubble_view(int transit_id, AlcubierreBubbleView& view)
 
 static bool alcubierre_is_transit_member(const object* target)
 {
-	for (const auto& transit : Alcubierre_transits) {
-		for (const auto& member : transit->members) {
-			if (member.sig == target->signature) {
-				return true;
-			}
-		}
-	}
-	return false;
+	return shipfx_alcubierre_owns_dock_member(target);
 }
 
 bool shipfx_alcubierre_owns_dock_member(const object* objp)
@@ -5792,7 +5798,7 @@ static bool alcubierre_buffer_available(object* objp)
 // The wall of this transit is on the hull: its shell is within a hull radius of the ship's centre.
 static bool alcubierre_wall_on_hull(const AlcubierreTransit& transit, const object* objp)
 {
-	if (!transit.ship_active && !transit.final_tide) {
+	if (!transit.ship_active) {
 		return false;
 	}
 	const alc::Vec3 relative = alcubierre_to_vec(objp->pos) - alcubierre_to_vec(transit.drift) * (transit.clock - transit.ref_time) -
@@ -6076,6 +6082,8 @@ static void alcubierre_buffer_update()
 		return;
 	}
 	const double now = alcubierre_now();
+	const bool has_active_transit = std::any_of(Alcubierre_transits.cbegin(), Alcubierre_transits.cend(),
+		[](const auto& transit) { return transit->ship_active; });
 	for (size_t i = 0; i < Alcubierre_buffers.size();) {
 		auto& state = Alcubierre_buffers[i];
 		auto* objp = state.object.objp_or_null();
@@ -6084,7 +6092,7 @@ static void alcubierre_buffer_update()
 			continue;
 		}
 		const auto& sip = Ship_info[Ships[objp->instance].ship_info_index];
-		if (Alcubierre_transits.empty()) {
+		if (!has_active_transit) {
 			state.demand = 0.0;
 			state.strength = 1.0;
 		}
@@ -6107,7 +6115,7 @@ static void alcubierre_buffer_update()
 		alcubierre_buffer_remove_history(state, now);
 		++i;
 	}
-	if (!Alcubierre_transits.empty() && now >= Alcubierre_next_prediction) {
+	if (has_active_transit && now >= Alcubierre_next_prediction) {
 		Alcubierre_next_prediction = now + ALCUBIERRE_BUFFER_PREDICT_PERIOD;
 		alcubierre_buffer_predict(now);
 	}
@@ -6260,42 +6268,105 @@ static void alcubierre_buffer_damage_engines(object* objp, double fraction)
 	ship_recalc_subsys_strength(shipp);
 }
 
-// The attackers whose hull centre is inside the interior of a defender whose buffer is up (s above the threshold): the bubble
-// cannot carry its ship through the defender's flat interior.
-static void alcubierre_buffer_collect_dropouts(const AlcubierreBufferState& state, const object* objp, double now, SCP_vector<int>& dropouts)
+struct AlcubierreDropout {
+	int transit_id;
+	double time;
+};
+
+// Use the strength and aggregate load at the subframe contact, not the possibly
+// empty load at the far endpoint after a fast bubble has passed the defender.
+static double alcubierre_buffer_contact_strength(const AlcubierreBufferState& state, const object* objp,
+	const alc::Shape& shape, double capacity, double now, double frametime, double frame_offset)
 {
-	if (state.strength * alcubierre_buffer_factor(state, now) <= ALCUBIERRE_BUFFER_DROPOUT_STRENGTH) {
-		return;
+	const double ramp = alcubierre_buffer_factor(state, now - frametime + frame_offset);
+	if (ramp <= ALCUBIERRE_BUFFER_DROPOUT_STRENGTH) {
+		return 0.0;
 	}
-	alc::Shape shape;
-	shape.radius = ALCUBIERRE_BUFFER_RADIUS_FACTOR * alcubierre_buffer_hull_radius(objp);
+	const auto start = alcubierre_to_vec(objp->last_pos);
+	const auto lab = start + (alcubierre_to_vec(objp->pos) - start) * (frame_offset / frametime);
+	double demand = 0.0;
 	for (const auto& transit : Alcubierre_transits) {
-		if (!transit->ship_active) {
+		if (!transit->ship_active || transit->clock <= transit->previous_clock) {
 			continue;
 		}
-		const alc::Vec3 centre = alcubierre_to_vec(objp->pos) - alcubierre_to_vec(transit->drift) * (transit->clock - transit->ref_time);
-		const double distance = alc::length(centre - alc::center(transit->field.trajectory, transit->clock));
-		if (distance < shape.inner() && std::find(dropouts.begin(), dropouts.end(), transit->id) == dropouts.end()) {
-			dropouts.push_back(transit->id);
+		const double t = transit->previous_clock + frame_offset;
+		if (t > transit->clock + 1.0e-9) {
+			continue;
+		}
+		alc::Buffer instant;
+		instant.shape = shape;
+		instant.t_begin = instant.t_end = t;
+		instant.path[0] = lab - alcubierre_to_vec(transit->drift) * (t - transit->ref_time);
+		if (alc::length(instant.path[0] - alc::center(transit->field.trajectory, t)) >= shape.outer() + transit->field.shape.outer()) {
+			continue;
+		}
+		instant.flow[0] = alc::buffer_matched_flow(transit->field, shape, instant.path[0], t);
+		demand += alc::buffer_demand(transit->field, instant, t);
+		if (!std::isfinite(demand) || ramp * alc::buffer_strength_for(demand, capacity) <= ALCUBIERRE_BUFFER_DROPOUT_STRENGTH) {
+			return 0.0;
+		}
+	}
+	return ramp * alc::buffer_strength_for(demand, capacity);
+}
+
+static void alcubierre_buffer_collect_dropouts(const AlcubierreBufferState& state, const object* objp, double now,
+	double frametime, double capacity, SCP_vector<AlcubierreDropout>& dropouts)
+{
+	alc::Shape shape;
+	shape.radius = ALCUBIERRE_BUFFER_RADIUS_FACTOR * alcubierre_buffer_hull_radius(objp);
+	const auto start = alcubierre_to_vec(objp->last_pos);
+	const auto delta = alcubierre_to_vec(objp->pos) - start;
+	for (const auto& transit : Alcubierre_transits) {
+		const double t0 = transit->previous_clock;
+		const double t1 = transit->clock;
+		if (!transit->ship_active || t1 <= t0) {
+			continue;
+		}
+		const auto drift = alcubierre_to_vec(transit->drift);
+		const auto x0 = start - drift * (t0 - transit->ref_time);
+		// Every object post-step advances the same shared frame if called.
+		// A transit started too late to get a post-step has t0==t1 above.
+		// If this leg ends early, use only the matching fraction of the
+		// defender's motion instead of its endpoint at the full frame time.
+		const auto x1 = start + delta * std::min((t1 - t0) / frametime, 1.0) - drift * (t1 - transit->ref_time);
+		const double hit = alc::buffer_intercept_time(transit->field.trajectory, x0, x1, t0, t1, shape.inner(),
+			[&](double t) {
+				return alcubierre_buffer_contact_strength(state, objp, shape, capacity, now, frametime,
+					std::min(t - t0, frametime)) > ALCUBIERRE_BUFFER_DROPOUT_STRENGTH;
+			});
+		if (hit < 0.0) {
+			continue;
+		}
+		auto prior = std::find_if(dropouts.begin(), dropouts.end(),
+			[&](const auto& dropout) { return dropout.transit_id == transit->id; });
+		if (prior == dropouts.end()) {
+			dropouts.push_back({transit->id, hit});
+		} else {
+			prior->time = std::min(prior->time, hit);
 		}
 	}
 }
 
 // The attacker's transit ends through the abort path (the lab velocity becomes the drift) and the ship is handled by the
 // ordinary collision code from then on.
-static void alcubierre_buffer_drop_transits(const SCP_vector<int>& dropouts)
+static void alcubierre_buffer_drop_transits(const SCP_vector<AlcubierreDropout>& dropouts)
 {
-	for (int id : dropouts) {
-		auto* transit = alcubierre_find(id);
+	for (const auto& dropout : dropouts) {
+		auto* transit = alcubierre_find(dropout.transit_id);
 		if (!transit || !transit->ship_active || transit->members.empty()) {
 			continue;
 		}
 		auto* attacker = transit->members.front().objp_or_null();
-		if (!attacker || attacker->type != OBJ_SHIP) {
+		if (!attacker || attacker->type != OBJ_SHIP || attacker->flags[Object::Object_Flags::Should_be_dead]) {
 			continue;
 		}
 		auto& attacker_ship = Ships[attacker->instance];
-		const bool abortable = !transit->arriving || (attacker_ship.warpin_effect && attacker_ship.warpin_effect->isAlcubierre());
+		auto* effect = transit->arriving ? attacker_ship.warpin_effect.get() : attacker_ship.warpout_effect.get();
+		const bool abortable = effect && effect->isAlcubierre() &&
+			static_cast<WE_Alcubierre*>(effect)->transitId() == dropout.transit_id;
+		if (abortable) {
+			static_cast<WE_Alcubierre*>(effect)->setInterceptPose(*transit, dropout.time);
+		}
 		if (abortable || !transit->dropout_logged) {
 			// An arrival whose warp-in is not an Alcubierre transit has nothing to abort, so the dropout is seen on every frame
 			// that the hull centre stays inside: it is logged once.
@@ -6312,14 +6383,14 @@ static void alcubierre_buffer_drop_transits(const SCP_vector<int>& dropouts)
 					hud_subspace_notify_intercepted();
 				}
 			}
-		} else {
+		} else if (abortable) {
 			shipfx_interrupt_alcubierre_warpout(attacker, AlcubierreInterruption::MetricBuffer);
 		}
 	}
 }
 
 // Demand and strength of every braced defender for the transit intervals of this frame (MODEL.md section 13).
-static void alcubierre_buffer_prepare(float frametime, SCP_vector<int>& dropouts)
+static void alcubierre_buffer_prepare(float frametime, SCP_vector<AlcubierreDropout>& dropouts)
 {
 	if (Alcubierre_buffers.empty() || !alcubierre_buffer_enabled()) {
 		return;
@@ -6330,7 +6401,8 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<int>& dropouts
 	for (auto& state : Alcubierre_buffers) {
 		auto* objp = state.object.objp_or_null();
 		if (!alcubierre_buffer_state_current(state, objp) || objp->flags[Object::Object_Flags::Should_be_dead] ||
-		    alcubierre_buffer_factor(state, now) <= 0.0 || alcubierre_is_transit_member(objp)) {
+		    (alcubierre_buffer_factor(state, now) <= 0.0 && alcubierre_buffer_factor(state, now - frametime) <= 0.0) ||
+		    alcubierre_is_transit_member(objp)) {
 			continue;
 		}
 		auto* shipp = &Ships[objp->instance];
@@ -6341,7 +6413,7 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<int>& dropouts
 		}
 		double total = 0.0;
 		for (const auto& transit : Alcubierre_transits) {
-			if (!transit->ship_active && !transit->final_tide) {
+			if (!transit->ship_active) {
 				continue;
 			}
 			const double t0 = transit->previous_clock;
@@ -6368,7 +6440,7 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<int>& dropouts
 		state.demand = total;
 		state.demand_peak = std::max(state.demand_peak, total);
 		state.strength = alc::buffer_strength_for(total, capacity);
-		alcubierre_buffer_collect_dropouts(state, objp, now, dropouts);
+		alcubierre_buffer_collect_dropouts(state, objp, now, frametime, capacity, dropouts);
 		if (total <= 0.0 || !state.braced) {
 			continue;
 		}
@@ -6409,16 +6481,23 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<int>& dropouts
 struct AlcubierreDamage {
 	object_h target;
 	object_h source;
+	std::uint64_t subsystem_generation = 0;
 	int transit_id = 0;
 	double strain = 0.0;
 	float amount = 0.0f;
 	bool lethal = false;   // the whole hull has taken the ultimate strain: the target is to be killed
 };
 
+static std::uint64_t alcubierre_crossing_generation(const object* target)
+{
+	return target->type == OBJ_SHIP ? ship_subsystem_generation(&Ships[target->instance]) : 0;
+}
+
 static AlcubierreCrossing* alcubierre_crossing_find(AlcubierreTransit& transit, const object* target)
 {
+	const auto generation = alcubierre_crossing_generation(target);
 	for (auto& crossing : transit.crossings) {
-		if (crossing.signature == target->signature) {
+		if (crossing.signature == target->signature && crossing.subsystem_generation == generation) {
 			return &crossing;
 		}
 	}
@@ -6432,6 +6511,9 @@ static AlcubierreCrossing& alcubierre_crossing_for(AlcubierreTransit& transit, c
 	}
 	transit.crossings.emplace_back();
 	transit.crossings.back().signature = target->signature;
+	// A replacement class owns new geometry. Retain damage already applied to
+	// the live ship, but don't transfer strain, pending work or old max hull.
+	transit.crossings.back().subsystem_generation = alcubierre_crossing_generation(target);
 	return transit.crossings.back();
 }
 
@@ -6671,22 +6753,55 @@ static bool alcubierre_cell_reach(const AlcubierreTransit& transit, const object
 	return true;
 }
 
-// A docked ship moves with the carrier of its assembly: the same displacement and velocity change are given to every member.
-static void alcubierre_move_assembly(object* carrier, const vec3d& delta, const alc::Vec3& dv)
+struct AlcubierreAssemblyMotion {
+	SCP_vector<const object*> members;
+	alc::Vec3 displacement;
+	alc::Vec3 velocity_change;
+	double mass = 0.0;
+};
+
+static double alcubierre_member_mass(const object* member)
 {
-	if (!carrier->dock_list) {
-		return;
-	}
-	SCP_vector<const object*> assembly;
-	alcubierre_collect_assembly(carrier, assembly);
-	for (const auto* member : assembly) {
-		if (member == carrier) {
-			continue;
+	return std::isfinite(member->phys_info.mass) && member->phys_info.mass > 0.0f ? member->phys_info.mass : 1.0;
+}
+
+// Compute per-hull tide and damage before modifying any member's path.
+// A braced carrier moves the group as one; otherwise average the members'
+// predicted translations by mass, including stationary members in the total.
+static void alcubierre_accumulate_assembly(SCP_vector<AlcubierreAssemblyMotion>& assemblies, const object* member,
+	const alc::Vec3& delta, const alc::Vec3& dv, bool braced)
+{
+	auto found = std::find_if(assemblies.begin(), assemblies.end(), [member](const auto& group) {
+		return std::find(group.members.begin(), group.members.end(), member) != group.members.end();
+	});
+	if (found == assemblies.end()) {
+		assemblies.emplace_back();
+		found = std::prev(assemblies.end());
+		alcubierre_collect_assembly(member, found->members);
+		for (const auto* partner : found->members) {
+			if (!partner->flags[Object::Object_Flags::Should_be_dead]) {
+				found->mass += alcubierre_member_mass(partner);
+			}
 		}
-		auto* partner = const_cast<object*>(member);
-		partner->pos += delta;
-		partner->last_pos += delta;
-		alcubierre_add_velocity(partner, dv);
+	}
+	const double weight = braced || found->mass <= 0.0 ? 1.0 : alcubierre_member_mass(member) / found->mass;
+	found->displacement += delta * weight;
+	found->velocity_change += dv * weight;
+}
+
+static void alcubierre_apply_assembly_motion(const SCP_vector<AlcubierreAssemblyMotion>& assemblies)
+{
+	for (const auto& group : assemblies) {
+		const vec3d delta = alcubierre_to_vec3d(group.displacement);
+		for (const auto* member : group.members) {
+			if (member->flags[Object::Object_Flags::Should_be_dead]) {
+				continue;
+			}
+			auto* partner = const_cast<object*>(member);
+			partner->pos += delta;
+			partner->last_pos += delta;
+			alcubierre_add_velocity(partner, group.velocity_change);
+		}
 	}
 }
 
@@ -6756,7 +6871,7 @@ static bool alcubierre_target_owed(AlcubierreTransit& transit, const object* tar
 // centre, velocity and rotation get the volume-weighted mean of the cells' changes (a cell the wall does not reach changes
 // nothing). With the buffer up the centre moves as the composite field carries the hull centre, and a docked assembly moves with it.
 static void alcubierre_apply_tide(AlcubierreTransit& transit, object* target, object* source, double t0, double t1,
-	SCP_vector<AlcubierreDamage>& damage)
+	SCP_vector<AlcubierreDamage>& damage, SCP_vector<AlcubierreAssemblyMotion>& assemblies)
 {
 	if (t1 <= t0) {
 		return;
@@ -6920,11 +7035,14 @@ static void alcubierre_apply_tide(AlcubierreTransit& transit, object* target, ob
 		crossing->capacity = Ship_info[Ships[target->instance].ship_info_index].alcubierre_buffer_capacity;
 	}
 
-	const vec3d displacement = alcubierre_to_vec3d(centre_delta);
-	target->pos += displacement;
-	target->last_pos += displacement;
-	alcubierre_add_velocity(target, centre_dv);
-	alcubierre_move_assembly(target, displacement, centre_dv);
+	if (target->dock_list) {
+		alcubierre_accumulate_assembly(assemblies, target, centre_delta, centre_dv, buffer_in_use != nullptr);
+	} else {
+		const vec3d displacement = alcubierre_to_vec3d(centre_delta);
+		target->pos += displacement;
+		target->last_pos += displacement;
+		alcubierre_add_velocity(target, centre_dv);
+	}
 
 	if (target->flags[Object::Object_Flags::Physics] && !target->dock_list) {
 		alcubierre_rotate_orientation(target, rotation);
@@ -6951,6 +7069,7 @@ static void alcubierre_apply_tide(AlcubierreTransit& transit, object* target, ob
 			AlcubierreDamage hit;
 			hit.target = object_h(target);
 			hit.source = source ? object_h(source) : object_h();
+			hit.subsystem_generation = crossing->subsystem_generation;
 			hit.transit_id = transit.id;
 			hit.strain = crossing->peak_strain;
 			hit.amount = static_cast<float>(amount);
@@ -7058,7 +7177,8 @@ static void alcubierre_apply_damage(const SCP_vector<AlcubierreDamage>& damage)
 {
 	for (const auto& hit : damage) {
 		auto* target = hit.target.objp_or_null();
-		if (!target || target->flags[Object::Object_Flags::Should_be_dead]) {
+		if (!target || target->flags[Object::Object_Flags::Should_be_dead] ||
+			alcubierre_crossing_generation(target) != hit.subsystem_generation) {
 			continue;
 		}
 		auto* source = hit.source.objp_or_null();
@@ -7072,7 +7192,8 @@ static void alcubierre_apply_damage(const SCP_vector<AlcubierreDamage>& damage)
 		// repeat would damage its subsystems and run the damage hooks once more for nothing.
 		float hull_last = hull_before;
 		for (int attempt = 0; hit.lethal && attempt < ALCUBIERRE_LETHAL_RETRIES; ++attempt) {
-			if (target->flags[Object::Object_Flags::Should_be_dead] || !(target->hull_strength > 0.0f) ||
+			if (hit.target.objp_or_null() != target || target->flags[Object::Object_Flags::Should_be_dead] ||
+				alcubierre_crossing_generation(target) != hit.subsystem_generation || !(target->hull_strength > 0.0f) ||
 				(target->type == OBJ_SHIP && Ships[target->instance].flags[Ship::Ship_Flags::Dying]) ||
 				(target->type == OBJ_SHIP && Ships[target->instance].ship_guardian_threshold > 0) ||
 				!(target->hull_strength < hull_last)) {
@@ -7103,6 +7224,23 @@ static void alcubierre_rotate_targets(SCP_vector<object_h>& targets, int first)
 	}
 }
 
+static void alcubierre_complete_ready_transit(int id)
+{
+	auto* transit = alcubierre_find(id);
+	if (!transit || !transit->ship_active || !transit->finish_after_mechanics || transit->members.empty()) {
+		return;
+	}
+	auto* objp = transit->members.front().objp_or_null();
+	if (!objp || objp->type != OBJ_SHIP || objp->flags[Object::Object_Flags::Should_be_dead]) {
+		return; // object deletion aborts its active effect
+	}
+	auto& shipp = Ships[objp->instance];
+	auto* effect = transit->arriving ? shipp.warpin_effect.get() : shipp.warpout_effect.get();
+	if (effect && effect->isAlcubierre() && static_cast<const WE_Alcubierre*>(effect)->transitId() == id) {
+		effect->warpEnd();
+	}
+}
+
 void shipfx_alcubierre_process(float frametime)
 {
 	if (frametime <= 0.0f) {
@@ -7128,8 +7266,10 @@ void shipfx_alcubierre_process(float frametime)
 	const unsigned long long steps_start = alc::g_particle_steps;
 
 	SCP_vector<int> finished;
+	bool has_live_transit = false;
 	for (auto& transit : Alcubierre_transits) {
-		if (!transit->ship_active && !transit->final_tide) {
+		has_live_transit = has_live_transit || transit->ship_active;
+		if (!transit->ship_active) {
 			transit->previous_clock = transit->clock;
 			transit->clock += frametime;
 		}
@@ -7143,12 +7283,15 @@ void shipfx_alcubierre_process(float frametime)
 	for (int id : finished) {
 		alcubierre_remove_transit(id);
 	}
+	if (!has_live_transit) {
+		return; // visual tails need clocks, not prediction or a full-world tide scan
+	}
 
 	Alcubierre_tide_cells_used = 0;
 	Alcubierre_tide_deferred = 0;
 	Alcubierre_tide_first_deferred = -1;
 	Alcubierre_catchup_dropped = 0.0;
-	SCP_vector<int> dropouts;
+	SCP_vector<AlcubierreDropout> dropouts;
 	{
 		const std::uint64_t buffer_start = timer_get_microseconds();
 		const std::uint64_t buffer_cycles = alcubierre_perf::cycles_now();
@@ -7158,10 +7301,23 @@ void shipfx_alcubierre_process(float frametime)
 	}
 	alcubierre_buffer_drop_transits(dropouts);
 
+	SCP_vector<AlcubierreTransit*> tiding;
+	SCP_vector<int> ready;
+	for (auto& transit : Alcubierre_transits) {
+		if (transit->ship_active && transit->clock > transit->previous_clock) {
+			tiding.push_back(transit.get());
+		}
+		if (transit->ship_active && transit->finish_after_mechanics) {
+			ready.push_back(transit->id);
+		}
+	}
+
 	SCP_vector<object_h> targets;
-	for (auto* obj = GET_FIRST(&obj_used_list); obj != END_OF_LIST(&obj_used_list); obj = GET_NEXT(obj)) {
-		if (alcubierre_can_affect(obj) && !alcubierre_is_transit_member(obj)) {
-			targets.emplace_back(obj);
+	if (!tiding.empty()) {
+		for (auto* obj = GET_FIRST(&obj_used_list); obj != END_OF_LIST(&obj_used_list); obj = GET_NEXT(obj)) {
+			if (alcubierre_can_affect(obj) && !alcubierre_is_transit_member(obj)) {
+				targets.emplace_back(obj);
+			}
 		}
 	}
 
@@ -7174,12 +7330,6 @@ void shipfx_alcubierre_process(float frametime)
 	// While the budget is short (it skipped cells in the last frame) the transits take it in turn: the order is turned by one place
 	// every frame, and each is allowed its share of what is left (the budget over the transits still to come), so that none of
 	// them waits for another to be done. Otherwise the transits are served in their order and without a limit of their own.
-	SCP_vector<AlcubierreTransit*> tiding;
-	for (auto& transit : Alcubierre_transits) {
-		if (transit->ship_active || transit->final_tide) {
-			tiding.push_back(transit.get());
-		}
-	}
 	const bool short_budget = Alcubierre_tide_pressure && tiding.size() > 1;
 	if (short_budget) {
 		std::rotate(tiding.begin(), tiding.begin() + (Alcubierre_tide_rotation % tiding.size()), tiding.end());
@@ -7194,11 +7344,8 @@ void shipfx_alcubierre_process(float frametime)
 		Alcubierre_tide_transit_deferred = 0;
 		const double t0 = transit->previous_clock;
 		const double t1 = transit->clock;
-		if (t1 <= t0) {
-			transit->final_tide = false;
-			continue;
-		}
 		auto* source = transit->members.empty() ? nullptr : transit->members.front().objp_or_null();
+		SCP_vector<AlcubierreAssemblyMotion> assemblies;
 		for (auto& crossing : transit->crossings) {
 			crossing.seen = false;
 		}
@@ -7209,18 +7356,23 @@ void shipfx_alcubierre_process(float frametime)
 			}
 			if (alcubierre_reaches(*transit, target, t0, t1, alcubierre_tide_prefilter(target)) ||
 				alcubierre_target_owed(*transit, target)) {
-				alcubierre_apply_tide(*transit, target, source, t0, t1, damage);
+				alcubierre_apply_tide(*transit, target, source, t0, t1, damage, assemblies);
 			}
 		}
+		alcubierre_apply_assembly_motion(assemblies);
 		transit->crossings.erase(std::remove_if(transit->crossings.begin(), transit->crossings.end(),
 			alcubierre_crossing_unseen), transit->crossings.end());
 		transit->previous_clock = transit->clock;
-		transit->final_tide = false;
 		if (auto* counters = alcubierre_perf::counters()) {
 			counters->transits.push_back({transit->id, Alcubierre_tide_transit_used, Alcubierre_tide_transit_deferred});
 		}
 	}
 	alcubierre_apply_damage(damage);
+	// Contact and damage hooks may remove or replace a transit; re-resolve each
+	// id instead of calling a cached effect or mutating the registry in its loop.
+	for (const int id : ready) {
+		alcubierre_complete_ready_transit(id);
+	}
 	Alcubierre_tide_resume = Alcubierre_tide_first_deferred;
 	Alcubierre_tide_pressure = Alcubierre_tide_deferred > 0;
 	if (Alcubierre_tide_deferred > 0) {
@@ -7343,6 +7495,18 @@ void WE_Alcubierre::applyPose(AlcubierreTransit& transit, double time)
 	dock_move_docked_objects_to(&obj);
 }
 
+void WE_Alcubierre::setInterceptPose(AlcubierreTransit& transit, double time)
+{
+	applyPose(transit, time);
+	// Ordinary collision resumes at contact; don't sweep Newtonian collision
+	// through the pre-contact part of the carried motion a second time.
+	for (const auto& saved : members) {
+		if (auto* member = saved.handle.objp_or_null()) {
+			member->last_pos = member->pos;
+		}
+	}
+}
+
 int WE_Alcubierre::warpStart()
 {
 	if (!isValid() || active) {
@@ -7374,7 +7538,7 @@ int WE_Alcubierre::warpStart()
 		return 0;
 	}
 	active = true;
-	elapsed = 0.0f;
+	elapsed = 0.0;
 	moving = false;
 	float hull_radius = obj->radius;
 	if (docked) {
@@ -7513,10 +7677,13 @@ int WE_Alcubierre::warpFrame(float frametime)
 		}
 		return 0;
 	}
+	const double step = alcubierre_step_for(frametime);
+	if (transit->finish_after_mechanics || step <= 0.0) {
+		return 1; // never overwrite a pending final interval (including on a paused step)
+	}
 	const bool arriving = m_direction == WarpDirection::WARP_IN;
-	const float lead_time = arriving ? 0.0f : static_cast<float>(alc::kDepartureLeadTime);
-	const float duration = lead_time + static_cast<float>(transit->field.trajectory.leg_time);
-	elapsed = std::min(elapsed + alcubierre_step_for(frametime), duration);
+	const double lead_time = arriving ? 0.0 : alc::kDepartureLeadTime;
+	elapsed = std::min(elapsed + step, transit->leg_end);
 	auto* obj = &Objects[m_objnum];
 	if (!moving && elapsed >= lead_time) {
 		moving = true;
@@ -7534,7 +7701,8 @@ int WE_Alcubierre::warpFrame(float frametime)
 		}
 	}
 	applyPose(*transit, elapsed);
-	return elapsed >= duration ? warpEnd() : 1;
+	transit->finish_after_mechanics = elapsed >= transit->leg_end;
+	return 1;
 }
 
 void WE_Alcubierre::warpAbort()
@@ -7556,17 +7724,31 @@ int WE_Alcubierre::warpEnd()
 	const object_h source(obj);
 	const bool arriving = m_direction == WarpDirection::WARP_IN;
 	const int completed_transit_id = transit_id;
-	if (auto* transit = alcubierre_find(completed_transit_id)) {
-		applyPose(*transit, transit->leg_end);
-		transit->ship_active = false;
-		transit->final_tide = true;
-		transit->despawn_clock = transit->clock;
-		if (!arriving) {
-			alcubierre_snapshot_proxy(*transit);
+	auto* transit = alcubierre_find(completed_transit_id);
+	if (!transit || !transit->finish_after_mechanics || transit->clock != transit->leg_end || transit->previous_clock < transit->clock) {
+		return 0; // only the post-physics pass can commit this completion
+	}
+	if (!membersStillDocked(obj)) {
+		if (arriving) {
+			warpAbort();
+			shipfx_actually_warpin(&Ships[m_shipnum], obj);
+		} else {
+			shipfx_interrupt_alcubierre_warpout(obj);
 		}
-		if (auto* bubble = transit->bubble.objp_or_null()) {
-			fireball_alcubierre_leg_end(bubble);
-		}
+		return 0;
+	}
+	transit->ship_active = false;
+	transit->finish_after_mechanics = false;
+	transit->despawn_clock = transit->clock;
+	for (const auto& crossing : transit->crossings) {
+		alcubierre_log_crossing(crossing);
+	}
+	transit->crossings.clear();
+	if (!arriving) {
+		alcubierre_snapshot_proxy(*transit);
+	}
+	if (auto* bubble = transit->bubble.objp_or_null()) {
+		fireball_alcubierre_leg_end(bubble);
 	}
 	active = false;
 	releaseMembers();

@@ -24,7 +24,12 @@ try {
     $env:ALCUBIERRE_TRACE_FILE = 'sentinel-prior-environment'
     $runRoot = Join-Path $work 'run-output'
     $runCase = Join-Path $testScripts 'run_case.ps1'
-    $summary = & $runCase -Case a -Tag timeout -TimeoutSec 1 -Display 0 -OutRoot $runRoot
+    $timeoutError = $null
+    try { & $runCase -Case a -Tag timeout -TimeoutSec 1 -Display 0 -OutRoot $runRoot } catch { $timeoutError = $_ }
+    $summary = Get-Content -LiteralPath (Join-Path $runRoot 'timeout/run.txt') -Raw
+    if ($timeoutError.Exception.Message -notmatch 'game process exit=.*timed_out=True') {
+        throw "Timed-out direct runner did not fail: $timeoutError"
+    }
     if ($summary -notmatch 'killed=True timed_out=True') { throw "Timeout did not invalidate evidence: $summary" }
     if (-not $mock.Child.WaitForExit(2000)) { throw 'Timed-out child is still running' }
     if (Test-Path (Join-Path $work 'build/alcubierre-run/fs2_open.ini')) { throw 'Transient profile was not cleaned up' }
@@ -32,6 +37,13 @@ try {
     $staleError = $null
     try { & $runCase -Case a -Tag timeout -TimeoutSec 1 -OutRoot $runRoot } catch { $staleError = $_ }
     if ($staleError.Exception.Message -notmatch 'Run already exists') { throw "Reused case destination was accepted: $staleError" }
+
+    . (Join-Path $testScripts 'runner_process.ps1')
+    Set-Content (Join-Path $runRoot 'test-log.txt') @('53.0 f4002 quit scene finished', '52.0 f4000 update error bad script')
+    $problems = @(Get-AlcSceneProblems $runRoot)
+    if ($problems.Count -ne 1 -or $problems[0] -ne 'scene timeout or script error') {
+        throw "A script error followed by completion was not rejected: $problems"
+    }
 
     $matrix = Join-Path $testScripts 'run_matrix.ps1'
     $staleError = $null

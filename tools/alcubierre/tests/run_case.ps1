@@ -251,3 +251,7 @@ foreach ($f in (Get-ChildItem $data -Filter *.txt -ErrorAction SilentlyContinue)
 $summary = "$Tag exit=$exitCode killed=$timedOut timed_out=$timedOut wall=${wall}s exe=$Exe backend=$Backend lensres=$LensRes uncapped=$($Uncapped.IsPresent) display=$Display $winInfo"
 Set-Content -LiteralPath (Join-Path $dest 'run.txt') -Value $summary
 $summary
+
+$problems = @(Get-AlcSceneProblems $dest)
+if ($timedOut -or $exitCode -ne 0) { $problems = @("game process exit=$exitCode timed_out=$timedOut") + $problems }
+if ($problems.Count) { throw "$Tag failed: $($problems -join '; '). Evidence: $dest" }

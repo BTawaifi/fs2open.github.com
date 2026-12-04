@@ -57,7 +57,7 @@ temporary profile or restoring the cache. Inherited `ALCUBIERRE_*` variables are
 afterwards. A missing validity marker or a runner error excludes that run from the summary.
 An incomplete matrix exits unsuccessfully after writing the report. The timing target is still reported separately, not treated as a missing-evidence failure.
 
-The portable tooling regressions run without a game build: `pwsh -File test_runner.ps1` and `python test_mod_generator.py`.
+The portable tooling regressions run without a game build: `pwsh -File test_runner.ps1`, `python test_mod_generator.py`, and `python test_stock_frame_compare.py`. Direct case runs fail on nonzero process exit, either timeout, a script error, or missing completion evidence; evidence is retained for diagnosis.
 
 ## Iterating on shaders without building
 
@@ -107,8 +107,9 @@ The stock fixture is staged from `stock/data` into `build/alcubierre-run/warp-st
 retail FreeSpace 2 assets (a Hercules and six Orions), not Alcubierre ship tables or shader overlays. Set up
 `build/alcubierre-run` as the usual portable game folder with the retail VPs and an `Alver` pilot. Both executables
 run the same fixed view, timing window and capture point. A run fails if the timings or a requested capture are missing,
-and the comparison rejects missing or unbalanced frame sets. Do not compare these numbers to results from a different
-stock fixture.
+and the comparison rejects missing or unbalanced frame sets, mismatched dimensions, unstable same-executable baseline
+captures, or candidate drift above the measured baseline plus a small fixed margin per API. Thresholds are conservative
+starting points for this fixed view, not gameplay-wide visual tolerances. Do not mix captures from different fixtures.
 
 ## Attributing a slow pass with RenderDoc and PresentMon
 

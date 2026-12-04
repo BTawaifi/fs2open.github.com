@@ -59,7 +59,7 @@ $Arrival Location: Hyperspace
 $Arrival Cue: ( false )
 $Departure Location: Hyperspace
 $Departure Cue: ( false )
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout Start Sound: alcubierre_charge
 $Warpout End Sound: alcubierre_release
 $Determination: 10
@@ -87,9 +87,9 @@ $Arrival Location: Hyperspace
 $Arrival Cue: ( has-time-elapsed 3 )
 $Departure Location: Hyperspace
 $Departure Cue: ( has-time-elapsed 13 )
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin radius: 65
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout radius: 65
 $Determination: 10
 +Flags: ( "cargo-known" )
@@ -116,9 +116,9 @@ $Arrival Location: Hyperspace
 $Arrival Cue: ( has-time-elapsed 8 )
 $Departure Location: Hyperspace
 $Departure Cue: ( has-time-elapsed 17 )
-$Warpin type: FSO::Alcubierre
+$Warpin native type: Alcubierre
 $Warpin radius: 65
-$Warpout type: FSO::Alcubierre
+$Warpout native type: Alcubierre
 $Warpout radius: 65
 $Determination: 10
 +Flags: ( "cargo-known" )
@@ -145,8 +145,8 @@ $Arrival Location: Hyperspace
 $Arrival Cue: ( has-time-elapsed 23 )
 $Departure Location: Hyperspace
 $Departure Cue: ( has-time-elapsed 39 )
-$Warpin type: FSO::Alcubierre
-$Warpout type: FSO::Alcubierre
+$Warpin native type: Alcubierre
+$Warpout native type: Alcubierre
 $Determination: 10
 +Flags: ( "cargo-known" )
 +Flags2: ( )
@@ -172,8 +172,8 @@ $Arrival Location: Hyperspace
 $Arrival Cue: ( has-time-elapsed 30 )
 $Departure Location: Hyperspace
 $Departure Cue: ( has-time-elapsed 45 )
-$Warpin type: FSO::Alcubierre
-$Warpout type: FSO::Alcubierre
+$Warpin native type: Alcubierre
+$Warpout native type: Alcubierre
 $Determination: 10
 +Flags: ( "cargo-known" )
 +Flags2: ( )

@@ -5951,8 +5951,11 @@ bool process_ship_subsystems(const ship_registry_entry *ship_entry, bool allow_g
 					// search through all subsystems
 					for (auto ss : list_range(&shipp->subsys_list))
 					{
-						if (generic_type == SUBSYSTEM_ALL || generic_type == ss->system_info->type)
+						if (generic_type == SUBSYSTEM_ALL || generic_type == ss->system_info->type) {
 							f(ProcessSubsystemType::SUBSYSTEM, ss);
+							if (!still_valid())
+								return false;
+						}
 					}
 				}
 				else
@@ -16253,12 +16256,8 @@ void sexp_destroy_subsys_instantly(int n)
 	auto shipp = ship_entry->shipp();
 	n = CDR(n);
 
-	if (MULTIPLAYER_MASTER)
-	{
-		Current_sexp_network_packet.start_callback();
-		Current_sexp_network_packet.send_ship(shipp);
-	}
-
+	SCP_vector<int> committed;
+	const bool replicate = MULTIPLAYER_MASTER;
 	bool any_subsystem = false;
 
 	// process the subsystems, which could be hull, sim hull, or a generic type like <all engines>
@@ -16269,15 +16268,9 @@ void sexp_destroy_subsys_instantly(int n)
 		{
 			// do destruction stuff
 			ss->current_hits = 0;
-			if (!do_subobj_destroyed_stuff(shipp, ss, nullptr, true)) {
+			if (!do_subobj_destroyed_stuff(shipp, ss, nullptr, true, SubsystemDestructionOrigin::Local,
+					replicate ? &committed : nullptr)) {
 				return;
-			}
-
-			if (MULTIPLAYER_MASTER)
-			{
-				int subsys_index = ship_get_subsys_index(ss);
-				Assert(subsys_index >= 0);
-				Current_sexp_network_packet.send_int(subsys_index);
 			}
 
 			any_subsystem = true;
@@ -16288,8 +16281,16 @@ void sexp_destroy_subsys_instantly(int n)
 	if (subsystems_valid && any_subsystem)
 		ship_recalc_subsys_strength(shipp);
 
-	if (MULTIPLAYER_MASTER)
-		Current_sexp_network_packet.end_callback();
+	// Build packets after synchronous Lua hooks finish. Only committed deaths are sent, including
+	// any child deaths, and none get an additional normal explosion packet.
+	if (replicate && subsystems_valid) {
+		for (int subsys_index : committed) {
+			Current_sexp_network_packet.start_callback();
+			Current_sexp_network_packet.send_ship(shipp);
+			Current_sexp_network_packet.send_int(subsys_index);
+			Current_sexp_network_packet.end_callback();
+		}
+	}
 }
 
 void multi_sexp_destroy_subsys_instantly()
@@ -16311,7 +16312,7 @@ void multi_sexp_destroy_subsys_instantly()
 
 		// do destruction stuff
 		ss->current_hits = 0;
-		if (!do_subobj_destroyed_stuff(shipp, ss, nullptr, true)) {
+		if (!do_subobj_destroyed_stuff(shipp, ss, nullptr, true, SubsystemDestructionOrigin::Replicated)) {
 			// Consume remaining indices for the old subsystem list, without touching the replacement.
 			while (Current_sexp_network_packet.get_int(subsys_index)) {}
 			return;
@@ -16700,9 +16701,8 @@ void sexp_set_docked(int n)
 		return;
 	}
 
-	//Set docked
-	dock_orient_and_approach(docker->objp(), docker_point_index, dockee->objp(), dockee_point_index, DOA_DOCK_STAY);
-	ai_do_objects_docked_stuff(docker->objp(), docker_point_index, dockee->objp(), dockee_point_index, true);
+	// This validates the attach before aligning the docker's pose.
+	ai_do_objects_docked_stuff(docker->objp(), docker_point_index, dockee->objp(), dockee_point_index, true, true);
 }
 
 void sexp_cargo_no_deplete(int n)
