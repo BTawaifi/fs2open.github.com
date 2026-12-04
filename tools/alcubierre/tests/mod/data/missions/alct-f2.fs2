@@ -1,0 +1,116 @@
+#Mission Info
+
+$Version: 0.10
+$Name: XSTR("Full against Adaptive at one instant, straddler scene", -1)
+$Author: Alcubierre test mod
+$Created: 12/02/26 at 00:00:00
+$Modified: 12/02/26 at 00:00:00
+$Notes:
+Test mission f2 of the Alcubierre test mod. The camera is scripted and the mission quits by itself.
+$End Notes:
+
+$Mission Desc:
+ XSTR("Full against Adaptive at one instant, straddler scene", -1)
+$end_multi_text
+
++Game Type Flags: 1
++Flags: 1024
+$AI Profile: FS2 RETAIL
+
+#Command Briefing
+
+#Briefing
+$start_briefing
+$num_stages: 1
+
+$start_stage
+$multi_text
+XSTR("Test mission f2.", -1)
+$end_multi_text
+$voice: none
+$camera_pos: 0.0, 0.0, -400.0
+$camera_orient:
+	1.0, 0.0, 0.0,
+	0.0, 1.0, 0.0,
+	0.0, 0.0, 1.0
+$camera_time: 500
+$num_lines: 0
+$num_icons: 0
+$Flags: 0
+$formula: ( true )
+$end_stage
+
+$end_briefing
+
+#Debriefing_info
+$Num stages: 0
+
+#Players
+$Starting Shipname: Alpha 1
+$Ship Choices: (
+    "GTF Hercules" 4
+)
++Weaponry Pool: (
+    "Rockeye" 100
+)
+
+#Objects
+
+$Name: Alpha 1
+$Class: GTF Hercules
+$Team: Friendly
+$Location: 0, 0, 0
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( false )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "player-start" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+#Wings
+
+$Name: Alpha
+$Waves: 1
+$Wave Threshold: 0
+$Special Ship: 0
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Ships: ( "Alpha 1" )
++Hotkey: 0
++Flags: ( )
+
+#Events
+#Goals
+#Waypoints
+#Messages
+#Reinforcements
+
+#Background bitmaps
+$Num stars: 2500
+$Ambient light level: 7895160
+$Sun: SunWhite
++Angles: 0 0 180
++Scale: 1.0
+
+#Asteroid Fields
+#Music
+$Event Music: None
+$Briefing Music: None
+
+#End
