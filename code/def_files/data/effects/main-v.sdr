@@ -114,6 +114,7 @@ uniform modelData {
 	float alphaMult;
 
 	int flags;
+	int warpActive;
 
 #ifdef VULKAN
 	mat4 prevModelMatrix;
@@ -123,6 +124,25 @@ uniform modelData {
 	int prev_transform_stride;
 #endif
 };
+
+// Alcubierre hull image lattice. Compiled only for the draws of a transiting hull; every read is
+// behind warpActive.
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+#ifdef VULKAN
+layout(set = 1, binding = 8, std140)
+#else
+layout(std140)
+#endif
+uniform modelWarpData {
+	vec4 warpCenter;
+	vec4 warpRight;
+	vec4 warpUp;
+	vec4 warpForward;
+	vec4 warpBoxMin;
+	vec4 warpBoxMax;
+	vec4 warpLattice[441];
+};
+#endif
 
 #include "shadow_cascade_params.sdr" //! #include "shadow_cascade_params.sdr"
 
@@ -142,6 +162,7 @@ layout(location = 0) out VertexOutput {
 	float fogDist;
 	vec4 velocityCurClip;
 	vec4 velocityPrevClip;
+	vec2 warpData;
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -167,6 +188,7 @@ out VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
+	vec2 warpData;
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -190,6 +212,45 @@ void getModelTransform(inout mat4 transform, out bool invisible, int id, int mat
 	transform[3].w = 1.0;
 }
 #prereplace ENDIF_FLAG_COMPILED MODEL_SDR_FLAG_TRANSFORM
+#endif
+
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+// Trilinear lookup of the hull image lattice. Each lattice sample holds the displacement of the point's
+// apparent position from its true position, so corners without an image (w <= 0) can be left out of the
+// average without moving the vertex. Returns (frequency ratio g, visibility) and the apparent world position.
+vec2 warpHullImage(vec3 world, out vec4 apparent)
+{
+	vec3 relative = world - warpCenter.xyz;
+	vec3 body = vec3(dot(relative, warpRight.xyz), dot(relative, warpUp.xyz), dot(relative, warpForward.xyz));
+	vec3 boxSize = max(warpBoxMax.xyz - warpBoxMin.xyz, vec3(0.001));
+	vec3 unit = clamp((body - warpBoxMin.xyz) / boxSize, 0.0, 1.0);
+	ivec3 count = ivec3(int(warpRight.w), int(warpUp.w), int(warpForward.w));
+	vec3 grid = unit * vec3(count - ivec3(1));
+	ivec3 base = min(ivec3(floor(grid)), count - ivec3(2));
+	vec3 frac = grid - vec3(base);
+
+	vec3 displacementSum = vec3(0.0);
+	float gSum = 0.0;
+	float weightSum = 0.0;
+	for (int corner = 0; corner < 8; ++corner) {
+		ivec3 offset = ivec3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+		vec3 weights = mix(vec3(1.0) - frac, frac, vec3(offset));
+		float weight = weights.x * weights.y * weights.z;
+		ivec3 index3 = base + offset;
+		vec4 sampleValue = warpLattice[(index3.x * count.y + index3.y) * count.z + index3.z];
+		if (sampleValue.w > 0.0) {
+			displacementSum += sampleValue.xyz * weight;
+			gSum += sampleValue.w * weight;
+			weightSum += weight;
+		}
+	}
+	if (weightSum < 0.0001) {
+		apparent = vec4(world, 1.0);
+		return vec2(1.0, 0.0);
+	}
+	apparent = vec4(world + displacementSum / weightSum, 1.0);
+	return vec2(gSum / weightSum, weightSum);
+}
 #endif
 
 void main()
@@ -233,10 +294,29 @@ void main()
 	// Transform the normal into eye space and normalize the result.
 	normal = normalize(mat3(modelViewMatrix) * mat3(orient) * vertNormal);
 	position = modelViewMatrix * orient * vertex;
-		gl_Position = projMatrix * position;
+	// Alcubierre hull image: the rigid hull is drawn where its light comes from, found by
+	// interpolating the CPU-solved lattice in the transit's body frame.
+	vec3 apparentPosition = position.xyz;
+	vec2 hullImage = vec2(0.0, 1.0);
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	vec4 apparentWorld = vec4(0.0);
+	if (warpActive != 0) {
+		vec4 hullWorld = modelMatrix * orient * vertex;
+		hullImage = warpHullImage(hullWorld.xyz, apparentWorld);
+		apparentPosition = (viewMatrix * vec4(apparentWorld.xyz, 1.0)).xyz;
+	}
+#endif
+	gl_Position = projMatrix * vec4(apparentPosition, position.w);
 #ifdef VULKAN
 	vertOut.velocityCurClip = velocityViewProj * modelMatrix * orient * vertex;
 	vertOut.velocityPrevClip = velocityPrevViewProj * prevModelMatrix * prevOrient * vertex;
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	if (warpActive != 0) {
+		// The apparent hull moves with the field optics, not with the model transform: no object motion vectors.
+		vertOut.velocityCurClip = velocityViewProj * apparentWorld;
+		vertOut.velocityPrevClip = velocityPrevViewProj * apparentWorld;
+	}
+#endif
 #endif
 	#prereplace IF_FLAG MODEL_SDR_FLAG_SHADOWS
 		vec4 shadowPos = shadow_mv_matrix * modelMatrix * orient * vertPosition;
@@ -287,4 +367,5 @@ void main()
 	vertOut.position = position;
 	vertOut.normal = normal;
 	vertOut.texCoord = texCoord;
+	vertOut.warpData = hullImage;
 }

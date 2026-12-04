@@ -1,0 +1,1455 @@
+#Conditional Hooks
+
+/* Alcubierre test driver. The case comes from the mission file name (alct-<case>.fs2). Every case has scripted timing,
+   a scripted camera (or the player's own view for the HUD runs), writes data/test-log.txt and quits by itself.
+   Flag files in the mod's data folder, written by tools/alcubierre/tests/run_case.ps1:
+     test-capture.txt   frame captures are saved as data/alct_<case>_<name>.txt (PNG blobs)
+     test-mode.txt      case option (cases e and f: see the case functions)
+   The script uses only the Lua API. */
+
+$On Mission Start:
+[
+    T = {done = {}, queue = {}, ships = {}, moving = {}, errors = 0, frame = 0, script = nil, started = false}
+    local name = string.lower(mn.getMissionFilename())
+    T.case = string.match(name, "alct%-(%w+)") or "unknown"
+    T.capture = cf.fileExists("test-capture.txt", "data")
+    T.dense = cf.fileExists("test-dense.txt", "data")
+    T.mode = ""
+    if cf.fileExists("test-mode.txt", "data") then
+        local f = cf.openFile("test-mode.txt", "r", "data")
+        if f then
+            T.mode = string.gsub(f:read("*a"), "%s", "")
+            f:close()
+        end
+    end
+
+    -- test-fpscap.txt: the engine frame limiter (option Graphics.FramerateCap, range 15 to 120) is set to that value.
+    function T_set_fps_cap(value)
+        local options = opt.Options
+        for i = 1, #options do
+            local o = options[i]
+            if o.Key == "Graphics.FramerateCap" then
+                o.Value = o:getValueFromRange((value - 15) / 105.0)
+                opt.persistChanges()
+                T_log("frame limiter option now " .. tostring(o.Value.Display))
+                return
+            end
+        end
+        T_log("frame limiter option not found")
+    end
+
+    function T_log(text)
+        local f = cf.openFile("test-log.txt", "a", "data")
+        if f then
+            f:write(string.format("%.4f f%d %s\n", mn.getMissionTime(), T.frame, text))
+            f:close()
+        end
+    end
+
+    if cf.fileExists("test-fpscap.txt", "data") then
+        local f = cf.openFile("test-fpscap.txt", "r", "data")
+        if f then
+            local value = tonumber(f:read("*a"))
+            f:close()
+            if value then
+                T_set_fps_cap(value)
+            end
+        end
+    end
+
+    function T_vec(x, y, z)
+        return ba.createVector(x, y, z)
+    end
+
+    function T_orient(fwd)
+        local f = fwd * (1.0 / fwd:getMagnitude())
+        local up = ba.createVector(0, 1, 0)
+        if math.abs(f:getDotProduct(up)) > 0.99 then
+            up = ba.createVector(0, 0, 1)
+        end
+        local r = up:getCrossProduct(f)
+        r = r * (1.0 / r:getMagnitude())
+        local u = f:getCrossProduct(r)
+        return ba.createOrientationFromVectors(f, u, r)
+    end
+
+    function T_cam(pos, target, fov)
+        if not T.cam then
+            T.cam = gr.createCamera("testcam", pos, T_orient(target - pos))
+        end
+        T.cam.Position = pos
+        T.cam.Orientation = T_orient(target - pos)
+        T.cam.FOV = fov
+        gr.setCamera(T.cam)
+        hu.HUDDrawn = false
+    end
+
+    function T_quit(why)
+        T_log("quit " .. why)
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+        T.finished = true
+    end
+
+    function T_shot(name)
+        if T.capture then
+            table.insert(T.queue, name)
+        end
+    end
+
+    function T_make(name, class, pos, fwd, vel)
+        local cls = tb.ShipClasses[class]
+        local s = mn.createShip(name, cls, T_orient(fwd), pos)
+        if not s:isValid() then
+            T_log("createShip failed " .. name .. " " .. class)
+            return nil
+        end
+        s:giveOrder(ORDER_STAY_STILL)
+        if vel then
+            s.Physics.Velocity = vel
+            s.Physics.VelocityDesired = vel
+            T.moving[name] = vel
+        end
+        T.ships[name] = s
+        T_log("make " .. name .. " " .. class .. " at " .. tostring(pos))
+        return s
+    end
+
+    function T_arrive(name, class, pos, fwd)
+        local s = T_make(name, class, pos, fwd, nil)
+        if s then
+            s:warpIn()
+            T_log("warpIn " .. name)
+        end
+    end
+
+    function T_depart(name)
+        local s = mn.Ships[name]
+        if s:isValid() then
+            s:warpOut()
+            T_log("warpOut " .. name)
+        else
+            T_log("warpOut skipped, no ship " .. name)
+        end
+    end
+
+    function T_clear()
+        for name, s in pairs(T.ships) do
+            local ship = mn.Ships[name]
+            if ship:isValid() then
+                ship:vanish()
+            end
+        end
+        T.ships = {}
+        T.moving = {}
+    end
+
+    function T_time_scale(percent)
+        mn.runSEXP("(set-time-compression " .. tostring(percent) .. ")")
+        T_log("time compression " .. tostring(percent))
+    end
+
+    -- Lens resolution option: 0 Full, 1 Adaptive, 2 Half (Graphics.AlcubierreLensResolution).
+    function T_set_lens(mode)
+        local options = opt.Options
+        for i = 1, #options do
+            local o = options[i]
+            if o.Key == "Graphics.AlcubierreLensResolution" then
+                local values = o:getValidValues()
+                o.Value = values[mode + 1]
+                local unchanged = opt.persistChanges()
+                T.lens = mode
+                T_log("lens option " .. tostring(mode) .. " now " .. tostring(o.Value.Display) .. " unchanged " .. tostring(#unchanged))
+                return true
+            end
+        end
+        T_log("lens option not found")
+        return false
+    end
+
+    function T_get_lens()
+        local options = opt.Options
+        for i = 1, #options do
+            local o = options[i]
+            if o.Key == "Graphics.AlcubierreLensResolution" then
+                return tostring(o.Value.Display)
+            end
+        end
+        return "none"
+    end
+
+    -- Options round trip (test-mode "optset:<res>:<cover>" sets and persists both lens options, "optread" only logs them.
+    -- both log the values read back from the options API at mission start and after the change).
+    function T_find_option(key)
+        local options = opt.Options
+        for i = 1, #options do
+            if options[i].Key == key then
+                return options[i]
+            end
+        end
+        return nil
+    end
+
+    function T_log_lens_options(label)
+        local r = T_find_option("Graphics.AlcubierreLensResolution")
+        local c = T_find_option("Graphics.AlcubierreLensCoverage")
+        T_log("options " .. label .. " resolution " .. (r and tostring(r.Value.Display) or "missing") .. " coverage " .. (c and tostring(c.Value.Display) or "missing"))
+    end
+
+    if string.find(T.mode, "opt", 1, true) then
+        T_log_lens_options("at start")
+        local res, cover = string.match(T.mode, "optset:(%d+):(%d+)")
+        if res then
+            local r = T_find_option("Graphics.AlcubierreLensResolution")
+            local c = T_find_option("Graphics.AlcubierreLensCoverage")
+            if r then
+                r.Value = r:getValidValues()[tonumber(res) + 1]
+            end
+            if c then
+                c.Value = c:getValueFromRange((tonumber(cover) - 0.5) / 99.0)
+            end
+            local unchanged = opt.persistChanges()
+            T_log("options persisted, " .. tostring(#unchanged) .. " unchanged")
+            T_log_lens_options("after set")
+        end
+    end
+
+    function T_pos_line(names)
+        local out = ""
+        for i = 1, #names do
+            local s = mn.Ships[names[i]]
+            if s:isValid() then
+                out = out .. string.format(" %s=(%.1f,%.1f,%.1f)", names[i], s.Position.x, s.Position.y, s.Position.z)
+            end
+        end
+        return out
+    end
+
+    -- A script is a list of {w = frames to wait, f = function}: each step runs w frames after the previous one.
+    function T_run_script(list)
+        T.script = {list = list, idx = 1, wait = list[1].w}
+    end
+
+    function T_script_step()
+        local S = T.script
+        if not S then return end
+        if S.wait > 0 then
+            S.wait = S.wait - 1
+            return
+        end
+        local step = S.list[S.idx]
+        S.idx = S.idx + 1
+        local ok, err = pcall(step.f)
+        if not ok then
+            T_log("script error " .. tostring(err))
+        end
+        if S.idx > #S.list then
+            T.script = nil
+        else
+            S.wait = S.list[S.idx].w
+        end
+    end
+
+    function T_ship_speed(name)
+        local s = mn.Ships[name]
+        if not s:isValid() then return 0 end
+        local now = mn.getMissionTime()
+        local p = s.Position
+        local prev = T.speedprev and T.speedprev[name]
+        if not T.speedprev then T.speedprev = {} end
+        T.speedprev[name] = {t = now, x = p.x, y = p.y, z = p.z}
+        if not prev or now <= prev.t then return 0 end
+        local dx = p.x - prev.x
+        local dy = p.y - prev.y
+        local dz = p.z - prev.z
+        return math.sqrt(dx * dx + dy * dy + dz * dz) / (now - prev.t)
+    end
+
+    --------------------------------------------------------------------------------------------------------------
+    -- Scenes shared by the timing cases (g) and the same-instant cases (f). Positions are those of the showcase.
+    --------------------------------------------------------------------------------------------------------------
+    function Scene_g2_setup()
+        T.B = T_vec(60000, 0, 12000)
+        T_make("Hecate Far", "GTD Hecate", T_vec(60000, 150, 22500), T_vec(0, 0, 1), T_vec(0, 0, 30))
+        T_make("Orion Near", "GTD Orion", T_vec(58000, 0, 17500), T_vec(1, 0, 0), nil)
+    end
+    function Scene_g2_cam(e)
+        return T.B, T.B + T_vec(0, 100, 10000), 0.5
+    end
+    function Scene_g2_depart()
+        T_depart("Orion Near")
+    end
+
+    function Scene_g3_setup()
+        T.B = T_vec(90000, 0, 12000)
+        T_make("Orion Solo", "GTD Orion", T.B, T_vec(-1, 0, 0), nil)
+    end
+    function Scene_g3_cam(e)
+        return T.B + T_vec(1200, 250, -3300), T.B + T_vec(-2600, 0, 0), 0.9
+    end
+    function Scene_g3_depart()
+        T_depart("Orion Solo")
+    end
+
+    function Scene_g6_setup()
+        T.B = T_vec(180000, 0, 12000)
+    end
+    function Scene_g6_cam(e)
+        return T.B + T_vec(0, 14, 730), T.B + T_vec(0, 0, 800), 0.7
+    end
+    function Scene_g6_arrive()
+        T_arrive("Pair A", "GTF Ulysses", T_vec(179970, 0, 12800), T_vec(0, 0, 1))
+        T_arrive("Pair B", "GTF Ulysses", T_vec(180030, 0, 12800), T_vec(0, 0, 1))
+    end
+    function Scene_g6_depart()
+        T_depart("Pair A")
+        T_depart("Pair B")
+    end
+
+    function Scene_g8_setup()
+        T.B = T_vec(210000, 0, 12000)
+        T_make("Neb Mover", "GTD Orion", T_vec(209000, 0, 13800), T_vec(1, 0, 0), nil)
+        T_make("Neb Control", "GTD Orion", T_vec(211500, 0, 16200), T_vec(1, 0, 0), nil)
+    end
+    function Scene_g8_cam(e)
+        return T.B, T.B + T_vec(0, 60, 3400), 0.6
+    end
+    function Scene_g8_depart()
+        T_depart("Neb Mover")
+    end
+
+    T.scenes = {
+        g2 = {setup = Scene_g2_setup, cam = Scene_g2_cam, dur = 20, shots = {12.4, 13.3, 14.1}, events = {{t = 8.0, f = Scene_g2_depart}}},
+        g3 = {setup = Scene_g3_setup, cam = Scene_g3_cam, dur = 20, shots = {9.5, 10.5, 12.0}, events = {{t = 7.0, f = Scene_g3_depart}}},
+        g6 = {setup = Scene_g6_setup, cam = Scene_g6_cam, dur = 22, shots = {6.4, 7.5, 15.0, 16.0},
+              events = {{t = 5.0, f = Scene_g6_arrive}, {t = 14.0, f = Scene_g6_depart}}},
+        g8 = {setup = Scene_g8_setup, cam = Scene_g8_cam, dur = 26, shots = {9.5, 10.5, 12.0}, events = {{t = 7.0, f = Scene_g8_depart}}},
+    }
+    T.scenes.g6t = {setup = Scene_g6_setup, cam = Scene_g6_cam, dur = 22, shots = {17.4, 17.6, 17.8},
+              events = {{t = 5.0, f = Scene_g6_arrive}, {t = 14.0, f = Scene_g6_depart}}}
+    T.scenes.f2 = {setup = Scene_g2_setup, cam = Scene_g2_cam, dur = 30, events = {{t = 8.0, f = Scene_g2_depart}}, freeze_e = 13.3}
+    T.scenes.f3 = {setup = Scene_g3_setup, cam = Scene_g3_cam, dur = 30, events = {{t = 7.0, f = Scene_g3_depart}}, freeze_e = 10.0}
+
+    --------------------------------------------------------------------------------------------------------------
+    -- Cases f2, f3: one frozen instant captured in each lens resolution mode.
+    -- test-mode.txt "fixed": no runtime toggle, the mode comes from ALCUBIERRE_LENS_RES or the options.
+    --------------------------------------------------------------------------------------------------------------
+    function Fz_log_pos(label)
+        local names = {}
+        for name, s in pairs(T.ships) do
+            table.insert(names, name)
+        end
+        table.sort(names)
+        T_log(label .. T_pos_line(names))
+    end
+
+    function Fz_set(mode)
+        if T.mode ~= "fixed" then
+            T_set_lens(mode)
+        end
+    end
+    function Fz_set_full() Fz_set(0) end
+    function Fz_set_adaptive() Fz_set(1) end
+    function Fz_set_half() Fz_set(2) end
+    function Fz_restore()
+        if T.mode ~= "fixed" then
+            T_set_lens(T.lens_orig or 1)
+        end
+    end
+    function Fz_shot_full1() Fz_log_pos("shot full_1") T_shot("full_1") end
+    function Fz_shot_full2() Fz_log_pos("shot full_2") T_shot("full_2") end
+    function Fz_shot_adaptive1() Fz_log_pos("shot adaptive_1") T_shot("adaptive_1") end
+    function Fz_shot_adaptive2() Fz_log_pos("shot adaptive_2") T_shot("adaptive_2") end
+    function Fz_shot_half1() Fz_log_pos("shot half_1") T_shot("half_1") end
+    function Fz_shot_full3() Fz_log_pos("shot full_3") T_shot("full_3") end
+    function Fz_end() T_quit("same-instant finished") end
+
+    function Fz_begin()
+        T_time_scale(0)
+        T.lens_orig = 1
+        local d = T_get_lens()
+        if d == "Full" then T.lens_orig = 0 elseif d == "Half" then T.lens_orig = 2 end
+        T_log("lens option at start " .. d)
+        Fz_log_pos("freeze")
+        T_run_script({
+            {w = 30, f = Fz_set_full},
+            {w = 12, f = Fz_shot_full1},
+            {w = 3, f = Fz_shot_full2},
+            {w = 3, f = Fz_set_adaptive},
+            {w = 12, f = Fz_shot_adaptive1},
+            {w = 3, f = Fz_shot_adaptive2},
+            {w = 3, f = Fz_set_half},
+            {w = 12, f = Fz_shot_half1},
+            {w = 3, f = Fz_set_full},
+            {w = 12, f = Fz_shot_full3},
+            {w = 3, f = Fz_restore},
+            {w = 6, f = Fz_end},
+        })
+    end
+
+    --------------------------------------------------------------------------------------------------------------
+    -- Frozen-frame geometry (cases a, b, c). The camera is placed relative to the frozen bubble centre. Light that
+    -- crosses a bubble is traced through the bubble's history, so a static emitter is seen through the wall only if
+    -- its view ray meets the bubble where the bubble was when the light passed. The script therefore follows the
+    -- analytic trajectory of section 4 of MODEL.md (departure leg) and finds where the view ray of a point enters the
+    -- outer sphere of the retarded bubble (the same test as the entry map of the engine).
+    -- Orion constants from the trace of the g3 run: bubble radius 1654.4, outer radius 1886.0, leg 5.55 s, leg length
+    -- 11094 u, peak speed 4000 u/s. The bubble centre (the anchor of the trace) is the ship position plus 189 u along
+    -- the nose and 78 u to the right.
+    --------------------------------------------------------------------------------------------------------------
+    ORION_ROUT = 1886.0
+    ORION_LEG_TIME = 5.55
+    ORION_LEG_LENGTH = 11094.0
+    ORION_PEAK = 4000.0
+    ORION_LEAD = 1.4
+    LIGHT = 2000.0
+
+    function T_orion_center(s)
+        local o = s.Orientation
+        return s.Position + o:getFvec() * 189.0 + o:getRvec() * 78.0
+    end
+
+    -- Case time at which an Orion that departs at depart_e is at leg fraction u.
+    function T_leg_time(depart_e, u)
+        return depart_e + ORION_LEAD + ORION_LEG_TIME * u
+    end
+
+    function M_add(name, depart_time)
+        local s = mn.Ships[name]
+        local o = s.Orientation
+        local f = o:getFvec()
+        local a = T_orion_center(s)
+        if not T.M then T.M = {} end
+        table.insert(T.M, {name = name, t0 = depart_time, ax = a.x, ay = a.y, az = a.z, hx = f.x, hy = f.y, hz = f.z})
+        T_log(string.format("field %s departs at %.4f anchor (%.1f,%.1f,%.1f) heading (%.2f,%.2f,%.2f)", name, depart_time, a.x, a.y, a.z, f.x, f.y, f.z))
+    end
+
+    function M_travel(m, t)
+        local t1 = m.t0 + ORION_LEAD
+        if t <= t1 then return 0.0 end
+        local u = (t - t1) / ORION_LEG_TIME
+        if u <= 1.0 then
+            return ORION_LEG_LENGTH * (5.0 * u ^ 4 - 6.0 * u ^ 5 + 2.0 * u ^ 6)
+        end
+        return ORION_LEG_LENGTH + ORION_PEAK * (t - t1 - ORION_LEG_TIME)
+    end
+
+    function M_center(m, t)
+        local d = M_travel(m, t)
+        return m.ax + m.hx * d, m.ay + m.hy * d, m.az + m.hz * d
+    end
+
+    -- Distance along the view ray from the origin to the first point inside the retarded outer sphere of the field
+    -- (nil when the ray does not meet it before maxs).
+    function M_entry(m, ox, oy, oz, dx, dy, dz, tobs, maxs)
+        local s = 0.0
+        while s <= maxs do
+            local cx, cy, cz = M_center(m, tobs - s / LIGHT)
+            local px = ox + dx * s - cx
+            local py = oy + dy * s - cy
+            local pz = oz + dz * s - cz
+            if px * px + py * py + pz * pz <= ORION_ROUT * ORION_ROUT then
+                return s
+            end
+            s = s + 2.0
+        end
+        return nil
+    end
+
+    -- True when the point lies behind the entry of any field, as seen from the camera.
+    function M_behind(cam, px, py, pz, tobs)
+        local dx = px - cam.x
+        local dy = py - cam.y
+        local dz = pz - cam.z
+        local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        for i = 1, #T.M do
+            local e = M_entry(T.M[i], cam.x, cam.y, cam.z, dx / dist, dy / dist, dz / dist, tobs, dist)
+            if e then
+                return true, e, dist
+            end
+        end
+        return false, nil, dist
+    end
+
+    function V_point(d, x, y)
+        return T.fz.cam + T_vec(x, y, d)
+    end
+
+    function V_setup(center, dc, fov)
+        T.fz = {c = center, dc = dc, cam = center + T_vec(0, 0, -dc), tobs = mn.getMissionTime()}
+        T.fzcam = {pos = T.fz.cam, target = center, fov = fov}
+        T_time_scale(0)
+    end
+
+    function V_nocollide(s)
+        if s then
+            s.CollisionGroups = 1
+        end
+    end
+
+    -- Lateral positions at which the retarded entry flips along a horizontal line of the plane at depth d, height y.
+    function V_flips(d, y, x0, x1, step)
+        local flips = {}
+        local x = x0
+        local last = nil
+        while x <= x1 do
+            local p = V_point(d, x, y)
+            local behind = M_behind(T.fz.cam, p.x, p.y, p.z, T.fz.tobs)
+            if last ~= nil and behind ~= last then
+                table.insert(flips, x)
+            end
+            last = behind
+            x = x + step
+        end
+        local out = ""
+        for i = 1, #flips do
+            out = out .. string.format(" %d", flips[i])
+        end
+        T_log(string.format("flips at depth %.0f y %.0f:%s", d, y, out))
+        return flips
+    end
+
+    function V_row(depth, y, xs, radius)
+        for i = 1, #xs do
+            gr.createParticle(V_point(depth, xs[i], y), T_vec(0, 0, 0), 400.0, radius, PARTICLE_FIRE)
+        end
+    end
+
+    -- Case a: a hull and rows of sprites across the retarded wall of one bubble, frozen at leg fraction 0.6.
+    -- The camera is 3500 u from the bubble centre, side-on to the path. The sprite plane is 2000 u from the camera.
+    A_DEPTH = 2000.0
+    A_FOV = 0.9
+    function A_setup()
+        T.B = T_vec(30000, 0, 12000)
+        V_nocollide(T_make("Wall Orion", "GTD Orion", T.B, T_vec(1, 0, 0), nil))
+    end
+    function A_cam(e)
+        return T.B + T_vec(0, 0, -3500), T.B, A_FOV
+    end
+    function A_depart()
+        T.dep_time = mn.getMissionTime()
+        T_depart("Wall Orion")
+        M_add("Wall Orion", T.dep_time)
+    end
+    function A_freeze()
+        V_setup(T_orion_center(mn.Ships["Wall Orion"]), 3500.0, A_FOV)
+        T_log(string.format("a centre (%.1f,%.1f,%.1f) camera (%.1f,%.1f,%.1f) t_obs %.4f", T.fz.c.x, T.fz.c.y, T.fz.c.z, T.fz.cam.x, T.fz.cam.y, T.fz.cam.z, T.fz.tobs))
+        T.fz.flips = V_flips(A_DEPTH, 0, -1500, 1500, 10)
+        V_flips(A_DEPTH, -600, -1500, 1500, 10)
+        V_flips(A_DEPTH, 1100, -1500, 1500, 10)
+        T_run_script({
+            {w = 30, f = A_shot_base1},
+            {w = 4, f = A_shot_base2},
+            {w = 4, f = A_hull},
+            {w = 30, f = A_shot_hull1},
+            {w = 4, f = A_shot_hull2},
+            {w = 4, f = A_rows},
+            {w = 30, f = A_shot_rows1},
+            {w = 4, f = A_shot_rows2},
+            {w = 4, f = A_ref},
+            {w = 30, f = A_shot_ref1},
+            {w = 4, f = A_shot_ref2},
+            {w = 4, f = A_end},
+        })
+    end
+    function A_hull()
+        local fl = V_flips(A_DEPTH, -600, -1500, 1500, 10)
+        local cx = fl[1] or 0
+        local s = T_make("Wall Hecate", "GTD Hecate", V_point(A_DEPTH, cx, -600), T_vec(1, 0, 0), nil)
+        V_nocollide(s)
+        if s then
+            T_log("Hecate radius " .. tostring(s.Class.Model.Radius) .. " centred at the first flip " .. tostring(cx))
+        end
+    end
+    function A_shot_base1() T_shot("base_1") end
+    function A_shot_base2() T_shot("base_2") end
+    function A_shot_hull1() T_shot("hull_1") end
+    function A_shot_hull2() T_shot("hull_2") end
+    function A_rows()
+        local fl = T.fz.flips
+        local centre = fl[#fl] or 0
+        local xs = {}
+        local x = -500
+        while x <= 500 do
+            table.insert(xs, centre + x)
+            x = x + 50
+        end
+        V_row(A_DEPTH, 0, xs, 25.0)
+        V_row(A_DEPTH, 1100, xs, 25.0)
+        T_log("rows: " .. tostring(#xs) .. " sprites around the wall flip at x=" .. tostring(centre) .. " (y=0 wall row, y=1100 control row)")
+    end
+    function A_shot_rows1() T_shot("rows_1") end
+    function A_shot_rows2() T_shot("rows_2") end
+    function A_ref()
+        local shift = T_vec(0, 40000, 0)
+        T.fzcam = {pos = T.fz.cam + shift, target = T.fz.c + shift, fov = A_FOV}
+        local cx = V_flips(A_DEPTH, -600, -1500, 1500, 10)[1] or 0
+        local s = T_make("Ref Hecate", "GTD Hecate", V_point(A_DEPTH, cx, -600) + shift, T_vec(1, 0, 0), nil)
+        V_nocollide(s)
+        T_log("reference Hecate at the same pose in the camera frame, shifted 40000 u in y, outside every bubble")
+    end
+    function A_shot_ref1() T_shot("ref_1") end
+    function A_shot_ref2() T_shot("ref_2") end
+    function A_end() T_quit("case a finished") end
+
+    -- Case b: two bubbles 3000 u apart in y, both heading +z (away from the camera), the camera is behind them on the
+    -- axis, 6000 u from the mid point. A ship and a column of sprites lie across the overlap, frozen at leg fraction 0.6.
+    B_FOV = 1.1
+    B_DEPTH = 5200.0
+    function B_setup()
+        V_nocollide(T_make("Orion Upper", "GTD Orion", T_vec(30000, 1500, 12000), T_vec(0, 0, 1), nil))
+        V_nocollide(T_make("Orion Lower", "GTD Orion", T_vec(30000, -1500, 12000), T_vec(0, 0, 1), nil))
+    end
+    function B_cam(e)
+        return T_vec(30000, 0, 6000), T_vec(30000, 0, 12000), B_FOV
+    end
+    function B_depart()
+        T.dep_time = mn.getMissionTime()
+        T_depart("Orion Upper")
+        T_depart("Orion Lower")
+        M_add("Orion Upper", T.dep_time)
+        M_add("Orion Lower", T.dep_time)
+    end
+    function B_freeze()
+        local c1 = T_orion_center(mn.Ships["Orion Upper"])
+        local c2 = T_orion_center(mn.Ships["Orion Lower"])
+        V_setup((c1 + c2) * 0.5, 6000.0, B_FOV)
+        T_log(string.format("b centres (%.1f,%.1f,%.1f) and (%.1f,%.1f,%.1f) separation %.1f t_obs %.4f", c1.x, c1.y, c1.z, c2.x, c2.y, c2.z, (c1 - c2):getMagnitude(), T.fz.tobs))
+        T_run_script({
+            {w = 30, f = B_hull},
+            {w = 30, f = B_shot_hull1},
+            {w = 4, f = B_shot_hull2},
+            {w = 4, f = B_row},
+            {w = 30, f = B_shot_row1},
+            {w = 4, f = B_shot_row2},
+            {w = 4, f = B_end},
+        })
+    end
+    function B_hull()
+        -- The ship is centred where the view ray along the axis (through the overlap of the two bubbles) first enters a
+        -- field, and points obliquely across the view, so that it spans the entry of both fields and is seen from the side.
+        local probe = V_point(B_DEPTH, 0, 0)
+        local behind, entry = M_behind(T.fz.cam, probe.x, probe.y, probe.z, T.fz.tobs)
+        local depth = entry or B_DEPTH
+        local s = T_make("Between Hecate", "GTD Hecate", V_point(depth, 0, 0), T_vec(0.5, 0, 0.866), nil)
+        V_nocollide(s)
+        if s then
+            T_log("Hecate radius " .. tostring(s.Class.Model.Radius) .. " centred at the entry depth " .. tostring(depth) .. " behind " .. tostring(behind))
+        end
+    end
+    function B_shot_hull1() T_shot("hull_1") end
+    function B_shot_hull2() T_shot("hull_2") end
+    function B_row()
+        local n = 0
+        local y = -3400
+        while y <= 3400 do
+            local p = V_point(B_DEPTH - 900, 900, y)
+            local behind = M_behind(T.fz.cam, p.x, p.y, p.z, T.fz.tobs)
+            gr.createParticle(p, T_vec(0, 0, 0), 400.0, 130.0, PARTICLE_FIRE)
+            T_log(string.format("b sprite y %d behind %s", y, tostring(behind)))
+            n = n + 1
+            y = y + 340
+        end
+        T_log("b column made " .. tostring(n))
+    end
+    function B_shot_row1() T_shot("row_1") end
+    function B_shot_row2() T_shot("row_2") end
+    function B_end() T_quit("case b finished") end
+
+    T.scenes.a = {setup = A_setup, cam = A_cam, dur = 20, events = {{t = 3.0, f = A_depart}},
+                  freeze_e = T_leg_time(3.0, 0.6), on_freeze = A_freeze}
+    T.scenes.b = {setup = B_setup, cam = B_cam, dur = 20, events = {{t = 3.0, f = B_depart}},
+                  freeze_e = T_leg_time(3.0, 0.6), on_freeze = B_freeze}
+    --------------------------------------------------------------------------------------------------------------
+    -- Case c (test-mode.txt shield, glass or fireball, default shield): shield impacts, a transparent hull and model fireballs, each once in front of the retarded entry of the
+    -- bubble and once behind it, frozen at leg fraction 0.6. The bubble heads away from the camera along the view axis,
+    -- the camera is 3500 u from the bubble centre, and the view is narrow (0.35) so fighters are large enough to judge.
+    -- Front objects are at depth 220 left of the axis, rear objects at depth 1000 right of it, behind the retarded entry.
+    --------------------------------------------------------------------------------------------------------------
+    C_FOV = 0.35
+    C_FRONT = {d = 220.0, x = -35.0, y = 0.0}
+    C_REAR = {d = 1000.0, x = 120.0, y = 0.0}
+
+    function C_setup()
+        T.B = T_vec(30000, 0, 12000)
+        V_nocollide(T_make("Lens Orion", "GTD Orion", T.B, T_vec(0, 0, 1), nil))
+    end
+    function C_cam(e)
+        return T.B + T_vec(0, 0, -3500), T.B, C_FOV
+    end
+    function C_depart()
+        T.dep_time = mn.getMissionTime()
+        T_depart("Lens Orion")
+        M_add("Lens Orion", T.dep_time)
+    end
+    function C_freeze()
+        V_setup(T_orion_center(mn.Ships["Lens Orion"]), 3500.0, C_FOV)
+        local fbs = tb.FireballClasses
+        local ids = ""
+        for i = 1, #fbs do
+            ids = ids .. " " .. tostring(i) .. "=" .. tostring(fbs[i].UniqueID)
+        end
+        T_log("fireball classes:" .. ids)
+        T_log(string.format("c centre (%.1f,%.1f,%.1f) camera (%.1f,%.1f,%.1f) t_obs %.4f", T.fz.c.x, T.fz.c.y, T.fz.c.z, T.fz.cam.x, T.fz.cam.y, T.fz.cam.z, T.fz.tobs))
+        C_find_rear()
+        C_log_layer("front", C_FRONT)
+        C_log_layer("rear", C_REAR)
+        if T.mode == "glass" then
+            T_run_script({
+                {w = 20, f = C_trans_make},
+                {w = 60, f = C_trans_shot1},
+                {w = 4, f = C_trans_shot2},
+                {w = 4, f = C_end},
+            })
+        elseif T.mode == "fireball" then
+            T_run_script({
+                {w = 20, f = C_fire_make},
+                {w = 60, f = C_fire_shot1},
+                {w = 4, f = C_fire_shot2},
+                {w = 4, f = C_end},
+            })
+        else
+            T_run_script({
+                {w = 20, f = C_shield_make},
+                {w = 40, f = C_shield_fire},
+                {w = 60, f = C_shield_shot1},
+                {w = 4, f = C_shield_shot2},
+                {w = 4, f = C_end},
+            })
+        end
+    end
+    -- The rear layer is the first sprite plane (depth 2500 down to 1200) where some x has a view ray that enters the
+    -- retarded outer sphere before the point: the point is then lensed. The middle of the first run of such x is used.
+    function C_find_rear()
+        local q = V_point(C_REAR.d, C_REAR.x, C_REAR.y)
+        if M_behind(T.fz.cam, q.x, q.y, q.z, T.fz.tobs) then
+            T_log("rear layer default position is behind the entry")
+            return
+        end
+        local depth = 2500.0
+        while depth >= 1200.0 do
+            local first = nil
+            local last = nil
+            local x = -2400
+            while x <= 2400 do
+                local p = V_point(depth, x, 0)
+                if M_behind(T.fz.cam, p.x, p.y, p.z, T.fz.tobs) then
+                    first = first or x
+                    last = x
+                end
+                x = x + 20
+            end
+            if first then
+                C_REAR = {d = depth, x = first + (last - first) * 0.7, y = 0.0}
+                T_log(string.format("rear plane depth %.0f behind for x in [%d, %d]", depth, first, last))
+                return
+            end
+            depth = depth - 300.0
+        end
+        T_log("no behind position found, rear layer stays at its default")
+    end
+    function C_point(layer)
+        return V_point(layer.d, layer.x, layer.y)
+    end
+    function C_log_layer(label, layer)
+        local p = C_point(layer)
+        local behind, entry, dist = M_behind(T.fz.cam, p.x, p.y, p.z, T.fz.tobs)
+        T_log(string.format("c %s object at depth %.0f x %.0f behind the entry: %s (entry %s, distance %.1f)", label, layer.d, layer.x, tostring(behind), tostring(entry), dist))
+    end
+
+    function C_make_pair(prefix)
+        local f = T_make(prefix .. "F", "GTF Ulysses", C_point(C_FRONT), T_vec(1, 0, 0), nil)
+        local r = T_make(prefix .. "R", "GTF Ulysses", C_point(C_REAR), T_vec(1, 0, 0), nil)
+        V_nocollide(f)
+        V_nocollide(r)
+        if f then
+            T_log("fighter radius " .. tostring(f.Class.Model.Radius))
+        end
+    end
+
+    function C_fire_at(name, offset_u, offset_v)
+        local s = mn.Ships[name]
+        if not s:isValid() then
+            T_log("fire: no ship " .. name)
+            return
+        end
+        local target = s.Position
+        local toward = T.fz.cam - target
+        toward = toward * (1.0 / toward:getMagnitude())
+        local start = target + toward * 40.0 + T_vec(0, offset_v, 0) + T_vec(offset_u, 0, 0)
+        local dir = (target - start)
+        dir = dir * (1.0 / dir:getMagnitude())
+        local cls = tb.WeaponClasses["Subach HL-7"]
+        if not cls:isValid() then
+            T_log("weapon class Subach HL-7 invalid")
+            return
+        end
+        local w = mn.createWeapon(cls, T_orient(dir), start, nil, -1)
+        if w:isValid() then
+            w.Physics.Velocity = dir * 200000.0
+            T_log("weapon fired at " .. name)
+        else
+            T_log("weapon create failed for " .. name)
+        end
+    end
+
+    function C_shield_make()
+        C_make_pair("Shield")
+    end
+    function C_shield_fire()
+        C_fire_at("ShieldF", 0, 0)
+        C_fire_at("ShieldF", 4, 3)
+        C_fire_at("ShieldR", 0, 0)
+        C_fire_at("ShieldR", 4, 3)
+    end
+    function C_shield_shot1() T_shot("shield_1") end
+    function C_shield_shot2() T_shot("shield_2") end
+    function C_clear()
+        T_clear()
+    end
+    function C_trans_make()
+        C_make_pair("Glass")
+        local r1 = mn.runSEXP("(when (true) (set-alpha-multiplier 35 \"GlassF\"))")
+        local r2 = mn.runSEXP("(when (true) (set-alpha-multiplier 35 \"GlassR\"))")
+        T_log("alpha multiplier 35 percent set on GlassF and GlassR, sexp results " .. tostring(r1) .. " " .. tostring(r2))
+    end
+    function C_trans_shot1() T_shot("transparent_1") end
+    function C_trans_shot2() T_shot("transparent_2") end
+    function C_fire_make_one(layer, radius)
+        local p = C_point(layer)
+        local ahead = p + T_vec(0, 0, 100)
+        local open = ad.getSoundentry("alcubierre_charge")
+        local close = ad.getSoundentry("alcubierre_release")
+        local fbs = tb.FireballClasses
+        local made = nil
+        for i = 1, #fbs do
+            if fbs[i].UniqueID == "Warp" or made == nil and string.find(string.lower(fbs[i].UniqueID), "warp", 1, true) and not string.find(string.lower(fbs[i].UniqueID), "alcubierre", 1, true) then
+                made = fbs[i]
+            end
+        end
+        if made == nil then
+            made = fbs[3]
+        end
+        T_log("fireball class chosen " .. tostring(made.UniqueID))
+        local fb = mn.createWarpeffect(p, ahead, radius, 8.0, made, open, close, -1, -1, T_vec(0, 0, 0), true)
+        T_log("model warp fireball valid " .. tostring(fb:isValid()))
+    end
+    function C_fire_make()
+        C_fire_make_one(C_FRONT, 25.0)
+        C_fire_make_one(C_REAR, 110.0)
+    end
+    function C_fire_shot1() T_shot("fireball_1") end
+    function C_fire_shot2() T_shot("fireball_2") end
+    function C_end() T_quit("case c finished") end
+
+    T.scenes.c = {setup = C_setup, cam = C_cam, dur = 20, events = {{t = 3.0, f = C_depart}},
+                  freeze_e = T_leg_time(3.0, 0.6), on_freeze = C_freeze}
+
+    --------------------------------------------------------------------------------------------------------------
+    -- Cases d and e: the player's own jump (GS_EVENT_PLAYER_WARPOUT_START).
+    -- e: a moving start. test-mode.txt contains "move" or "ab" (afterburner held from 2.5 s), plus "hud" for the
+    --    player's own view with the HUD drawn (otherwise a fixed external camera). The jump is requested at 3.0 s.
+    -- d: a full nebula (mission alct-d), a camera that rides 30 u behind the ship inside the bubble.
+    --------------------------------------------------------------------------------------------------------------
+    E_JUMP = 3.0
+    function E_update()
+        local t = mn.getMissionTime()
+        local p = mn.Ships["Alpha 1"]
+        if not p:isValid() then return end
+        local hud = string.find(T.mode, "hud", 1, true) ~= nil
+        local ab = string.find(T.mode, "ab", 1, true) ~= nil
+        if T.case == "e" then
+            if t > 1.0 and not T.camset and not hud then
+                T.camset = true
+                T.cam0 = p.Position
+            end
+            if T.camset then
+                T_cam(T.cam0 + T_vec(25, 5, -20), T.cam0 + T_vec(0, 0, 60), 0.9)
+            end
+            if t > 1.0 and t < E_JUMP then
+                p.Physics.Velocity = T_vec(0, 0, 70)
+                p.Physics.VelocityDesired = T_vec(0, 0, 70)
+            end
+            if ab and t > 2.5 and not T.abset then
+                T.abset = true
+                p.Physics.AfterburnerActive = true
+                T_log("afterburner set")
+            end
+        else
+            if t > 1.0 then
+                local o = p.Orientation
+                local pos = p.Position + o:getFvec() * -30.0 + o:getUvec() * 6.0
+                T_cam(pos, p.Position + o:getFvec() * 60.0, 0.9)
+            end
+        end
+        if t > E_JUMP and not T.jumped then
+            T.jumped = true
+            T_log("jump requested")
+            ba.postGameEvent(ba.GameEvents["GS_EVENT_PLAYER_WARPOUT_START"])
+        end
+        if t > 2.0 then
+            local ok, fuel = pcall(E_fuel, p)
+            local sp = p.Physics.Velocity:getMagnitude()
+            T_log(string.format("state speed %.2f fthrust %.3f ab %s fuel %s pos (%.1f,%.1f,%.1f)", sp, p.Physics.ForwardThrust, tostring(p.Physics.AfterburnerActive), tostring(fuel), p.Position.x, p.Position.y, p.Position.z))
+        end
+        local times = E_SHOTS
+        local when = times[(T.shotn or 0) + 1]
+        if when and t >= when then
+            T.shotn = (T.shotn or 0) + 1
+            T_shot(string.format("t%02d", T.shotn))
+            T_log(string.format("shot scheduled for %.2f", when))
+        end
+        if t > E_QUIT then
+            T_quit("player case finished")
+        end
+    end
+    function E_fuel(p)
+        return p.AfterburnerFuelLeft
+    end
+    E_SHOTS = {2.9, 3.3, 3.7, 4.2, 5.0, 6.5, 8.0}
+    E_QUIT = 12.0
+    if T.case == "e" then
+        T.update_case = E_update
+    end
+    if T.case == "d" then
+        E_SHOTS = {2.9, 4.5, 5.5, 6.5, 8.0, 9.5}
+        E_QUIT = 14.0
+        T.update_case = E_update
+    end
+
+    --------------------------------------------------------------------------------------------------------------
+    -- Case h: the first Alcubierre warp of a mission. Warp 1 (a fighter departs) is the first use of the effect in
+    -- the process. Warp 2 (a second fighter) and warp 3 (an arrival) follow as warm controls.
+    --------------------------------------------------------------------------------------------------------------
+    function H_setup()
+        T.B = T_vec(30000, 0, 12000)
+        T_make("Warp One", "GTF Ulysses", T.B, T_vec(1, 0, 0), nil)
+    end
+    function H_cam(e)
+        return T.B + T_vec(-17, 4, -16), T.B, 0.55
+    end
+    function H_depart1() T_depart("Warp One") end
+    function H_depart2()
+        T_make("Warp Two", "GTF Ulysses", T.B + T_vec(0, 0, 4), T_vec(1, 0, 0), nil)
+    end
+    function H_depart2b() T_depart("Warp Two") end
+    function H_arrive3() T_arrive("Warp Three", "GTF Ulysses", T.B + T_vec(0, 0, 4), T_vec(1, 0, 0)) end
+    T.scenes.h = {setup = H_setup, cam = H_cam, dur = 34,
+                  events = {{t = 5.0, f = H_depart1}, {t = 14.0, f = H_depart2}, {t = 14.5, f = H_depart2b}, {t = 25.0, f = H_arrive3}}}
+
+    --------------------------------------------------------------------------------------------------------------
+    -- Case i: the lighting of the hull across the onset of the field (the end of the 1.4 s charge). The Orion of the
+    -- g3 scene departs at e=7.0, the leg starts at e=8.4. From e=8.25 time runs at 5 percent and every eighth frame
+    -- is captured until e=8.55, so the hull brightness can be followed through the onset.
+    --------------------------------------------------------------------------------------------------------------
+    I_SLOW_FROM = 8.25
+    I_SLOW_TO = 8.55
+    function I_tick(e)
+        if e >= I_SLOW_FROM and not T.islow then
+            T.islow = true
+            T.ifrm = 0
+            T_time_scale(5)
+        end
+        if T.islow and not T.idone then
+            T.ifrm = T.ifrm + 1
+            if T.ifrm % 8 == 1 then
+                T.ishot = (T.ishot or 0) + 1
+                T_shot(string.format("p%03d", T.ishot))
+                T_log(string.format("pulse shot %d at e=%.4f", T.ishot, e))
+            end
+            if e >= I_SLOW_TO then
+                T.idone = true
+                T_time_scale(100)
+                T_run_script({{w = 30, f = I_end}})
+            end
+        end
+    end
+    function I_end() T_quit("case i finished") end
+    T.scenes.i = {setup = Scene_g3_setup, cam = Scene_g3_cam, dur = 40, events = {{t = 7.0, f = Scene_g3_depart}},
+                  tick = I_tick, no_auto_quit = true}
+
+
+    --------------------------------------------------------------------------------------------------------------
+    -- Cases j1 to j4 and jg: the static metric buffer (MODEL.md section 13). test-mode.txt:
+    --   "off"   the defender never braces (auto-bracing is switched off through the sexp)
+    --   "on"    the defender is braced by the sexp 2 s before the wall is about to arrive (auto-bracing off): the default
+    --   "auto"  nothing is scripted: the AI braces when it predicts the wall (1.5 s ahead)
+    -- The engine log (stdout.txt) carries the "Alcubierre buffer:" lines of every crossing and brace.
+    --------------------------------------------------------------------------------------------------------------
+    function J_mode()
+        if T.mode == "off" or T.mode == "auto" then
+            return T.mode
+        end
+        return "on"
+    end
+    -- The defender starts with automatic bracing off in the scripted modes, so only the scripted brace acts.
+    -- Shot schedule of a j case: the fixed list, or with test-dense.txt one shot every 0.05 s of mission time over the whole
+    -- run, at 25 % time compression so that the dumps do not stretch the frames. Each shot is logged with the mission time
+    -- at which it was saved.
+    function J_shots(default, dur, lo, hi)
+        if not T.dense then
+            return default
+        end
+        local list = {}
+        local t = 1.0
+        while t <= dur do
+            table.insert(list, t)
+            t = t + 0.05
+        end
+        return list
+    end
+    function J_init(name)
+        if J_mode() ~= "auto" then
+            mn.runSEXP('(alcubierre-brace "' .. name .. '" false false)')
+        end
+    end
+    -- A large static ship far behind the wall as seen from the camera, above the defender on screen, so that the lens ring
+    -- has something to bend and the backdrop does not cover the defender.
+    function J_backdrop(offset)
+        T_make("Back", "GTD Hecate", T.B + offset, T_vec(0, 0, 1), nil)
+    end
+    function J_prepare(name)
+        local mode = J_mode()
+        if mode == "off" then
+            mn.runSEXP('(alcubierre-brace "' .. name .. '" false false)')
+        elseif mode == "on" then
+            mn.runSEXP('(alcubierre-brace "' .. name .. '" false)')
+        end
+        T_log("buffer mode " .. mode .. " for " .. name)
+    end
+    function J_tick(e)
+        if (T.jlog or -1) + 0.25 > e then
+            return
+        end
+        T.jlog = e
+        local d = mn.Ships["Def"]
+        if d:isValid() then
+            local w = d.Physics.RotationalVelocity
+            T_log(string.format("def pos=(%.1f,%.1f,%.1f) hull=%.1f/%.1f wenergy=%.1f canwarp=%s rot=(%.5f,%.5f,%.5f)", d.Position.x, d.Position.y, d.Position.z,
+                d.HitpointsLeft, d.HitpointsMax, d.WeaponEnergyLeft, tostring(d:canWarp()), w.x, w.y, w.z))
+        else
+            T_log("def gone")
+        end
+        local k = mn.Ships["Back"]
+        if k:isValid() then
+            T_log(string.format("back pos=(%.1f,%.1f,%.1f)", k.Position.x, k.Position.y, k.Position.z))
+        end
+    end
+
+    -- j1: the attacker arrives and its wall sweeps a cruiser that lies on the arrival path.
+    function J1_setup()
+        T.B = T_vec(240000, 0, 12000)
+        T_make("Def", "GTC Fenris", T.B + T_vec(0, 0, 1000), T_vec(1, 0, 0), nil)
+        J_init("Def")
+        J_backdrop(T_vec(-3920, -3840, 2800))
+    end
+    function J1_cam(e) return T.B + T_vec(1300, 2600, 2800), T.B + T_vec(0, 0, 2800), 0.9 end
+    function J1_prep() J_prepare("Def") end
+    function J1_arrive() T_arrive("Atk", "GTD Orion", T.B + T_vec(0, 0, 3000), T_vec(0, 0, 1)) end
+    T.scenes.j1 = {setup = J1_setup, cam = J1_cam, dur = 15, shots = J_shots({4.4, 4.9, 5.4, 6.0, 6.8, 7.6}, 12, 4.4, 5.4), tick = J_tick,
+                   events = {{t = 3.0, f = J1_arrive}, {t = 4.4, f = J1_prep}}}
+
+    -- j5: the j1 wall seen from inside the cruiser: the camera sits at the defender and looks back along the attacker's path.
+    function J5_cam(e)
+        local d = mn.Ships["Def"]
+        if d:isValid() then
+            T.j5pos = d.Position
+        end
+        local p = T.j5pos or (T.B + T_vec(0, 0, 1000))
+        return p + T_vec(0, 20, 0), p + T_vec(0, 20, -1000), 0.9
+    end
+    T.scenes.j5 = {setup = J1_setup, cam = J5_cam, dur = 15, shots = J_shots({4.4, 4.9, 5.4, 6.0, 6.8, 7.6}, 12, 4.4, 5.4), tick = J_tick,
+                   events = {{t = 3.0, f = J1_arrive}, {t = 4.4, f = J1_prep}}}
+
+    -- j2: the attacker departs off a cruiser's bow: the cruiser is ahead of it on its heading, inside the bubble.
+    function J2_setup()
+        T.B = T_vec(260000, 0, 12000)
+        T_make("Def", "GTC Fenris", T.B + T_vec(0, 0, 3000), T_vec(1, 0, 0), nil)
+        J_init("Def")
+        J_backdrop(T_vec(-3920, -3840, 3000))
+        T_make("Atk", "GTD Orion", T.B, T_vec(0, 0, 1), nil)
+    end
+    function J2_cam(e) return T.B + T_vec(1300, 2600, 3000), T.B + T_vec(0, 0, 3000), 0.9 end
+    function J2_prep() J_prepare("Def") end
+    function J2_depart() T_depart("Atk") end
+    T.scenes.j2 = {setup = J2_setup, cam = J2_cam, dur = 17, shots = J_shots({5.3, 5.5, 5.65, 5.8, 6.1, 6.8}, 12, 5.2, 6.2), tick = J_tick,
+                   events = {{t = 2.0, f = J2_depart}, {t = 5.0, f = J2_prep}}}
+
+    -- j3: the attacker passes alongside the cruiser: its hull is in the outer part of the wall only.
+    function J3_setup()
+        T.B = T_vec(280000, 0, 12000)
+        T_make("Def", "GTC Fenris", T.B + T_vec(J3_LATERAL, 0, 1500), T_vec(1, 0, 0), nil)
+        J_init("Def")
+        J_backdrop(T_vec(-2830, -3050, 1500))
+        T_make("Atk", "GTD Orion", T.B, T_vec(0, 0, 1), nil)
+    end
+    J3_LATERAL = 1750
+    function J3_cam(e) return T.B + T_vec(3000, 2800, 1500), T.B + T_vec(900, 0, 1500), 0.9 end
+    function J3_prep() J_prepare("Def") end
+    function J3_depart() T_depart("Atk") end
+    T.scenes.j3 = {setup = J3_setup, cam = J3_cam, dur = 17, shots = J_shots({4.9, 5.4, 5.8, 6.2, 6.7, 7.2}, 12, 5.0, 6.0), tick = J_tick,
+                   events = {{t = 2.0, f = J3_depart}, {t = 3.5, f = J3_prep}}}
+
+    -- j4: a frigate in the wall of a destroyer: the demand exceeds the class capacity (overload, lockout).
+    function J4_setup()
+        T.B = T_vec(300000, 0, 12000)
+        T_make("Def", "GTFr Poseidon", T.B + T_vec(0, 0, 3000), T_vec(1, 0, 0), nil)
+        J_init("Def")
+        J_backdrop(T_vec(-3320, -2840, 3000))
+        T_make("Atk", "GTD Orion", T.B, T_vec(0, 0, 1), nil)
+    end
+    function J4_cam(e) return T.B + T_vec(1000, 2000, 3000), T.B + T_vec(0, 0, 3000), 0.9 end
+    function J4_prep() J_prepare("Def") end
+    function J4_depart() T_depart("Atk") end
+    T.scenes.j4 = {setup = J4_setup, cam = J4_cam, dur = 18, shots = J_shots({5.3, 5.65, 6.1}, 14, 5.2, 6.2), tick = J_tick,
+                   events = {{t = 2.0, f = J4_depart}, {t = 5.0, f = J4_prep}}}
+
+    -- k1 to k5: a small (Hercules) or medium (Fenris) ship warps in or out through a GTD Orion at rest, the Orion's buffer
+    -- off or on. The leg of the transit crosses the Orion (k1 to k4); k5 arrives inside its volume. The side camera is the
+    -- same in every case.
+    function K_make(base, mover, class, mode)
+        T.B = T_vec(base, 0, 12000)
+        T_make("Def", "GTD Orion", T.B, T_vec(1, 0, 0), nil)
+        J_init("Def")
+        if mode == "out" then
+            T_make(mover, class, T.B + T_vec(0, 0, -2500), T_vec(0, 0, 1), nil)
+        end
+    end
+    -- a fighter-scale wall (radius about 20 u) is a few pixels across from 4000 u: small movers get a camera close to the
+    -- hull the leg crosses, medium movers a farther one; the same camera in the off and on runs of a case.
+    function K_cam_small(e) return T.B + T_vec(500, 800, 250), T.B + T_vec(0, 0, 150), 0.9 end
+    function K_cam_medium(e) return T.B + T_vec(1500, 2600, 800), T.B + T_vec(0, 0, 800), 0.9 end
+    function K_prep() J_prepare("Def") end
+    function K_scene(setup, event, prep, cam)
+        return {setup = setup, cam = cam, dur = 9, dense_scale = 8, shots = J_shots({3.0, 3.5, 4.0, 5.0, 6.0, 8.0}, 9, 2.0, 5.0), tick = J_tick,
+                events = (prep < 2.0) and {{t = prep, f = K_prep}, {t = 2.0, f = event}} or {{t = 2.0, f = event}, {t = prep, f = K_prep}}}
+    end
+    function K1_setup() K_make(320000, "Mov", "GTF Hercules", "in") end
+    function K1_event() T_arrive("Mov", "GTF Hercules", T.B + T_vec(0, 0, 3000), T_vec(0, 0, 1)) end
+    function K2_setup() K_make(340000, "Mov", "GTF Hercules", "out") end
+    function K2_event() T_depart("Mov") end
+    function K3_setup() K_make(360000, "Mov", "GTC Fenris", "in") end
+    function K3_event() T_arrive("Mov", "GTC Fenris", T.B + T_vec(0, 0, 3000), T_vec(0, 0, 1)) end
+    function K4_setup() K_make(380000, "Mov", "GTC Fenris", "out") end
+    function K4_event() T_depart("Mov") end
+    function K5_setup() K_make(400000, "Mov", "GTF Hercules", "in") end
+    function K5_event() T_arrive("Mov", "GTF Hercules", T.B + T_vec(0, 0, 300), T_vec(0, 0, 1)) end
+    -- k6: the defender is a fighter too: a fighter-scale wall on a fighter hull (the damage of an unbraced hull is the old one).
+    function K6_setup()
+        T.B = T_vec(420000, 0, 12000)
+        T_make("Def", "GTF Hercules", T.B, T_vec(1, 0, 0), nil)
+        J_init("Def")
+    end
+    T.scenes.k6 = K_scene(K6_setup, K1_event, 1.2, K_cam_small)
+    T.scenes.k1 = K_scene(K1_setup, K1_event, 1.2, K_cam_small)
+    T.scenes.k2 = K_scene(K2_setup, K2_event, 3.0, K_cam_small)
+    T.scenes.k3 = K_scene(K3_setup, K3_event, 1.2, K_cam_medium)
+    T.scenes.k4 = K_scene(K4_setup, K4_event, 3.0, K_cam_medium)
+    T.scenes.k5 = K_scene(K5_setup, K5_event, 1.2, K_cam_small)
+
+    -- k5 to kb3 and the following camera: the k scenes with other cameras and backgrounds, same events.
+    -- kf1, kf3: the camera follows the Orion (carried with the wall when braced), at the offsets of the fixed camera of k1 and k3.
+    function KF_cam(offset, aim)
+        return function(e)
+            local d = mn.Ships["Def"]
+            if d:isValid() then
+                T.kfpos = d.Position
+            end
+            local p = T.kfpos or T.B
+            return p + offset, p + aim, 0.9
+        end
+    end
+    T.scenes.kf1 = K_scene(K1_setup, K1_event, 1.2, KF_cam(T_vec(500, 800, 250), T_vec(0, 0, 150)))
+    T.scenes.kf3 = K_scene(K3_setup, K3_event, 1.2, KF_cam(T_vec(1500, 2600, 800), T_vec(0, 0, 800)))
+    -- kb1, kb3: the k1 and k3 scenes in a nebula mission (a bright background behind the Orion for the wall to bend).
+    T.scenes.kb1 = K_scene(K1_setup, K1_event, 1.2, K_cam_small)
+    T.scenes.kb3 = K_scene(K3_setup, K3_event, 1.2, K_cam_medium)
+
+    -- m1: a capital wall over a capital hull: an Orion arrives and its wall sweeps another Orion on the arrival path.
+    function M1_setup()
+        T.B = T_vec(420000, 0, 12000)
+        T_make("Def", "GTD Orion", T.B + T_vec(0, 0, 1000), T_vec(1, 0, 0), nil)
+        J_init("Def")
+        J_backdrop(T_vec(-9000, -7000, 2800))
+    end
+    function M1_cam(e) return T.B + T_vec(5200, 5600, 2800), T.B + T_vec(0, 0, 2000), 0.9 end
+    function M1_arrive() T_arrive("Atk", "GTD Orion", T.B + T_vec(0, 0, 3000), T_vec(0, 0, 1)) end
+    T.scenes.m1 = {setup = M1_setup, cam = M1_cam, dur = 15, dense_scale = 12, shots = J_shots({4.4, 4.9, 5.4, 6.0, 6.8, 7.6}, 12, 4.4, 5.4), tick = J_tick,
+                   events = {{t = 3.0, f = M1_arrive}, {t = 4.4, f = J1_prep}}}
+
+    -- m2: two capital bubbles near each other: an Orion departs while another arrives in the next lane, the fields overlap.
+    function M2_setup()
+        T.B = T_vec(440000, 0, 12000)
+        T_make("Atk", "GTD Orion", T.B, T_vec(0, 0, 1), nil)
+        J_backdrop(T_vec(-9000, -7000, 3000))
+    end
+    function M2_cam(e) return T.B + T_vec(5200, 5600, 3000), T.B + T_vec(1000, 0, 3000), 0.9 end
+    function M2_depart() T_depart("Atk") end
+    function M2_arrive() T_arrive("Atk2", "GTD Orion", T.B + T_vec(2200, 0, 3500), T_vec(0, 0, 1)) end
+    T.scenes.m2 = {setup = M2_setup, cam = M2_cam, dur = 15, dense_scale = 12, shots = J_shots({4.4, 5.0, 5.6, 6.2, 7.0, 8.0}, 12, 4.4, 6.0), tick = J_tick,
+                   events = {{t = 2.0, f = M2_depart}, {t = 2.3, f = M2_arrive}}}
+
+    -- n1: the cell budget of the tide: a stack of 48 Orions that do not collide with each other (hull 100000, buffer off), in the
+    -- wall of an arriving Fenris (R_wall 181 u, cell edge 87 u). The box of every Orion is cut into 4 cells along each axis (section 8),
+    -- so that the wall reaches more than the 256 cells that one frame integrates; the trace carries a "tide budget" line for every frame in which
+    -- cells were deferred, and each crossing line the cells it had deferred.
+    function N1_setup()
+        T.B = T_vec(480000, 0, 12000)
+        for i = 0, 47 do
+            local name = (i == 0) and "Def" or ("Def" .. i)
+            local pos = T.B + T_vec((i % 4 - 1.5) * 60, (math.floor(i / 4) % 4 - 1.5) * 60, 1000 + (math.floor(i / 16) - 1) * 60)
+            V_nocollide(T_make(name, "GTD Orion", pos, T_vec(1, 0, 0), nil))
+            J_init(name)
+        end
+    end
+    function N1_cam(e) return T.B + T_vec(3000, 2500, 1500), T.B + T_vec(0, 0, 1100), 0.9 end
+    function N1_arrive()
+        T_arrive("Atk", "GTC Fenris", T.B + T_vec(0, 0, 3200), T_vec(0, 0, 1))
+        V_nocollide(mn.Ships["Atk"])
+    end
+    T.scenes.n1 = {setup = N1_setup, cam = N1_cam, dur = 9, dense_scale = 8, shots = J_shots({3.0, 3.5, 4.0, 5.0, 6.0, 8.0}, 9, 2.0, 5.0),
+                   tick = J_tick, events = {{t = 2.0, f = N1_arrive}}}
+
+    -- n3: two transits at the same stack as n1: two Fenris arrive on the path through it (their places at the end of the leg are 2200 and
+    -- 2500 u beyond the stack, heading +z), so two walls reach the 48 Orions in the same frames and compete for the cell budget. The per-transit
+    -- counters (ALCUBIERRE_COUNTERS=1, the tide_transits column) show how many cells each wall integrated per frame.
+    function N3_arrive_first()
+        T_arrive("Atk", "GTC Fenris", T.B + T_vec(0, 0, 3200), T_vec(0, 0, 1))
+        V_nocollide(mn.Ships["Atk"])
+    end
+    function N3_arrive_second()
+        T_arrive("Atk2", "GTC Fenris", T.B + T_vec(0, 0, 3500), T_vec(0, 0, 1))
+        V_nocollide(mn.Ships["Atk2"])
+    end
+    T.scenes.n3 = {setup = N1_setup, cam = N1_cam, dur = 9, dense_scale = 8, shots = J_shots({3.0, 3.5, 4.0, 5.0, 6.0, 8.0}, 9, 2.0, 5.0),
+                   tick = J_tick, events = {{t = 2.0, f = N3_arrive_first}, {t = 2.0, f = N3_arrive_second}}}
+
+    -- gd1: the j1 wall over a cruiser with a guardian hull (threshold 10 percent, nothing braces it): the wall's lethal hit leaves the
+    -- hull at the threshold and must not be repeated (ALCUBIERRE_COUNTERS=1: lethal_retries stays 0).
+    function Gd1_setup()
+        J1_setup()
+        mn.runSEXP('(ship-guardian-threshold 10 "Def")')
+    end
+    T.scenes.gd1 = {setup = Gd1_setup, cam = J1_cam, dur = 15, shots = J_shots({4.4, 5.4, 6.0, 6.8, 7.6}, 12, 4.4, 5.4), tick = J_tick,
+                    events = {{t = 3.0, f = J1_arrive}, {t = 4.4, f = J1_prep}}}
+
+    -- n2: a docked pair in the wall: a Fenris (braced by J_prepare) with a Poseidon docked to its bay, the j1 arrival over them. The
+    -- Poseidon is a ship of its own, so without the assembly rule it would take the tide on its own and be torn off the Fenris.
+    function N2_setup()
+        T.B = T_vec(500000, 0, 12000)
+        T_make("Def", "GTC Fenris", T.B + T_vec(0, 0, 1000), T_vec(1, 0, 0), nil)
+        T_make("Cargo", "GTFr Poseidon", T.B + T_vec(0, 0, 1500), T_vec(1, 0, 0), nil)
+        mn.runSEXP('(set-docked "Cargo" "cargo dock" "Def" "Docking bay 1")')
+        J_init("Def")
+        J_init("Cargo")
+    end
+    function N2_cam(e) return T.B + T_vec(1300, 2000, 1800), T.B + T_vec(0, 0, 1100), 0.9 end
+    function N2_tick(e)
+        J_tick(e)
+        if (T.nlog or -1) + 0.25 > e then
+            return
+        end
+        T.nlog = e
+        local c = mn.Ships["Cargo"]
+        if c:isValid() then
+            T_log(string.format("cargo pos=(%.1f,%.1f,%.1f) hull=%.1f/%.1f", c.Position.x, c.Position.y, c.Position.z, c.HitpointsLeft, c.HitpointsMax))
+        else
+            T_log("cargo gone")
+        end
+    end
+    T.scenes.n2 = {setup = N2_setup, cam = N2_cam, dur = 15, shots = J_shots({4.4, 4.9, 5.4, 6.0, 6.8, 7.6}, 12, 4.4, 5.4), tick = N2_tick,
+                   events = {{t = 3.0, f = J1_arrive}, {t = 4.4, f = J1_prep}}}
+
+    -- j6: the j5 cockpit camera as a timing case (no frame captures); j7: the player's own ship (a cruiser with a buffer) in the j1
+    -- wall with the option Game.AlcubierreAutoBrace on ("on") or off ("off", nothing braces), camera outside.
+    T.scenes.j6 = {setup = J1_setup, cam = J5_cam, dur = 15, tick = J_tick, events = {{t = 3.0, f = J1_arrive}, {t = 4.4, f = J1_prep}}}
+    function T_set_autobrace(on)
+        local o = T_find_option("Game.AlcubierreAutoBrace")
+        if not o then
+            T_log("auto-brace option not found")
+            return
+        end
+        local values = o:getValidValues()
+        for i = 1, #values do
+            T_log("auto-brace value " .. i .. " " .. tostring(values[i].Display))
+        end
+        o.Value = values[on and 2 or 1]
+        opt.persistChanges()
+        T_log("auto-brace option now " .. tostring(o.Value.Display))
+    end
+    function J7_setup()
+        T.B = T_vec(0, 0, -1000)
+        T_set_autobrace(J_mode() ~= "off")
+        J_backdrop(T_vec(-3920, -3840, 2800))
+    end
+    function J7_cam(e) return T.B + T_vec(1300, 2600, 2800), T.B + T_vec(0, 0, 2800), 0.9 end
+    function J7_restore() T_set_autobrace(false) end
+    function J7_tick(e)
+        if (T.jlog or -1) + 0.25 > e then
+            return
+        end
+        T.jlog = e
+        local d = mn.Ships["Alpha 1"]
+        if d:isValid() then
+            T_log(string.format("player pos=(%.1f,%.1f,%.1f) hull=%.1f/%.1f canwarp=%s", d.Position.x, d.Position.y, d.Position.z,
+                d.HitpointsLeft, d.HitpointsMax, tostring(d:canWarp())))
+        end
+    end
+    T.scenes.j7 = {setup = J7_setup, cam = J7_cam, dur = 15, shots = J_shots({4.4, 5.4, 6.0, 6.8, 7.6}, 12, 4.4, 5.4), tick = J7_tick,
+                   events = {{t = 3.0, f = J1_arrive}, {t = 14.0, f = J7_restore}}}
+
+    -- j8: j7 with the player's own view and the HUD drawn (the brace gauge); the option is on.
+    T.scenes.j8 = {setup = J7_setup, player_view = true, dur = 15, shots = J_shots({4.6, 5.4, 6.0, 6.8, 7.6, 8.4}, 12, 4.4, 5.4), tick = J7_tick,
+                   events = {{t = 3.0, f = J1_arrive}, {t = 14.0, f = J7_restore}}}
+
+    -- radii: logs the model radius of the ship classes of the campaign buffer table (the classes the loaded mods define).
+    RADII_CLASSES = {"GTC Fenris", "GTC Leviathan", "GTSC Faustus", "GTD Orion", "GTD Hecate", "GTD Hades", "GTVA Colossus", "GTC Aeolus",
+        "GVC Aten", "GVC Mentu", "GVD Typhon", "GVD Hatshepsut", "SC 5", "SC Lilith", "SC Rakshasa", "SC Cain", "SD Demon", "SD Ravana",
+        "SD Lucifer", "SJ Sathanas", "SJD Sathanas", "GTM Hippocrates"}
+    function Radii_setup()
+        T.B = T_vec(0, 0, 0)
+        for i, name in ipairs(RADII_CLASSES) do
+            local c = tb.ShipClasses[name]
+            local s = c and c:isValid() and T_make("R" .. i, name, T_vec(40000 * i, 0, 0), T_vec(0, 0, 1), nil) or nil
+            if s and s:isValid() then
+                T_log(string.format("radius %s %.1f", name, s.Class.Model.Radius))
+            else
+                T_log("radius " .. name .. " unavailable")
+            end
+        end
+    end
+    T.scenes.radii = {setup = Radii_setup, player_view = true, dur = 2, events = {}}
+
+    -- jg: the g2 scene (heavy lens, an Orion departs in front of a Hecate) with a cruiser braced in the Orion's path.
+    function Jg_setup()
+        Scene_g2_setup()
+        T_make("Def", "GTC Fenris", T_vec(61500, 0, 17500), T_vec(1, 0, 0), nil)
+        J_init("Def")
+    end
+    function Jg_prep() J_prepare("Def") end
+    function Jg_cam(e) return T_vec(60500, 1800, 13500), T_vec(60500, 0, 17500), 0.9 end
+    T.scenes.jg = {setup = Jg_setup, cam = Jg_cam, dur = 20, shots = {12.4, 13.3, 14.1}, tick = J_tick,
+                   events = {{t = 8.0, f = Scene_g2_depart}, {t = 9.5, f = Jg_prep}}}
+
+    -- Case update, called every frame
+    --------------------------------------------------------------------------------------------------------------
+    function T_update_scene()
+        local sc = T.scenes[T.case]
+        local t = mn.getMissionTime()
+        if not T.started then
+            if t < 0.5 then return end
+            T.started = true
+            T.t0 = t
+            T_log("scene " .. T.case .. " begin")
+            sc.setup()
+            T.nextEvent = 1
+            if T.dense then
+                T_time_scale(sc.dense_scale or 25)
+            end
+        end
+        local e = t - T.t0
+        if not sc.player_view then
+            local pos, target, fov = sc.cam(e)
+            if T.fzcam then
+                pos, target, fov = T.fzcam.pos, T.fzcam.target, T.fzcam.fov
+            end
+            T_cam(pos, target, fov)
+        end
+        for name, v in pairs(T.moving) do
+            local s = mn.Ships[name]
+            if s:isValid() then
+                s.Physics.Velocity = v
+                s.Physics.VelocityDesired = v
+            end
+        end
+        while T.nextEvent <= #sc.events and e >= sc.events[T.nextEvent].t do
+            local ev = sc.events[T.nextEvent]
+            T.nextEvent = T.nextEvent + 1
+            T_log("event at e=" .. string.format("%.2f", e))
+            ev.f()
+        end
+        if sc.freeze_e and not T.frozen and e >= sc.freeze_e then
+            T.frozen = true
+            if sc.on_freeze then
+                sc.on_freeze()
+            else
+                Fz_begin()
+            end
+        end
+        if sc.shots then
+            local n = (T.shotn or 0) + 1
+            local when = sc.shots[n]
+            if when and e >= when then
+                T.shotn = n
+                T_shot(string.format(T.dense and "shot%03d" or "shot%02d", n))
+                T_log(string.format("shot %d scheduled for e=%.2f", n, when))
+            end
+        end
+        if sc.tick then
+            sc.tick(e)
+        end
+        if not sc.freeze_e and e >= sc.dur and not sc.no_auto_quit then
+            T_quit("scene finished")
+        end
+        if e > sc.dur + 40 then
+            T_quit("scene timeout")
+        end
+    end
+
+    function T_update()
+        T.frame = T.frame + 1
+        local p = mn.Ships["Alpha 1"]
+        if T.case ~= "e" and T.case ~= "d" and p:isValid() then
+            p.Physics.Velocity = ba.createVector(0, 0, 0)
+            p.Physics.VelocityDesired = ba.createVector(0, 0, 0)
+        end
+        T_script_step()
+        if T.scenes[T.case] then
+            T_update_scene()
+        elseif T.update_case then
+            T.update_case()
+        end
+    end
+]
+
+$On Simulation:
+[
+    if not T or T.finished then return end
+    local ok, err = pcall(T_update)
+    if not ok and T.errors < 8 then
+        T.errors = T.errors + 1
+        T_log("update error " .. tostring(err))
+    end
+]
+
+$On HUD Draw:
+[
+    if not T or #T.queue == 0 then return end
+    local name = table.remove(T.queue, 1)
+    local f = cf.openFile("alct_" .. T.case .. "_" .. name .. ".txt", "w", "data")
+    if f then
+        f:write(gr.screenToBlob())
+        f:close()
+        T_log("saved " .. name)
+    end
+]
+
+$On Warp Out Complete:
+[
+    if T then
+        T_log("player warp out complete " .. tostring(hv.Self.Name))
+    end
+]
++Override:
+[
+    return T ~= nil and (T.case == "d" or T.case == "e") and hv.Self.Name == "Alpha 1"
+]
+
+$On State Start:
+[
+    if T and hv.NewState.Name == "GS_STATE_DEBRIEF" then
+        T_log("debrief reached")
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+    end
+]
+
+#End

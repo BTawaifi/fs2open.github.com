@@ -60,6 +60,7 @@ enum class DamageSource {
 	Inferred,
 	Collision,
 	Explosion,
+	WarpTide,
 };
 
 // This gets called to apply damage when something hits a particular point on a ship.

@@ -29,6 +29,9 @@
 #include "render/3d.h"
 #include "render/batching.h"
 #include "ship/ship.h"
+#include "ship/shipfx.h"
+#include "ship/alcubierre_perf.h"
+#include "fireball/fireballs.h"
 #include "tracing/tracing.h"
 #include "weapon/weapon.h"
 #include "decals/decals.h"
@@ -322,20 +325,133 @@ void obj_render_all(const std::function<void(object*)>& render_function, bool *d
 	batching_render_all(true);
 }
 
+// Transiting Alcubierre hulls found while the scene is queued. They are drawn by obj_render_alcubierre_hulls()
+// once the opaque scene is finished; their pixels carry a mark in the scene's alpha that the bubble lensing reads.
+static SCP_vector<object*> Alcubierre_hull_objects;
+
+void obj_render_alcubierre_hulls()
+{
+	if (Alcubierre_hull_objects.empty() && !shipfx_alcubierre_has_proxies()) {
+		return;
+	}
+	GR_DEBUG_SCOPE("Render Alcubierre hulls");
+
+	// Every light of the frame is known by now.
+	shipfx_alcubierre_prepare_hull_lighting();
+
+	alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_HULL_DRAW, alcubierre_perf::GPU_HULL);
+	model_draw_list scene;
+	scene.init();
+	// A script that took over the render of a ship in the first image set has taken over the second as well.
+	SCP_unordered_map<int, bool> overridden;
+	for (int set = 0; set < ALCUBIERRE_IMAGE_SETS; ++set) {
+		shipfx_alcubierre_set_image_set(set);
+		for (object* objp : Alcubierre_hull_objects) {
+			// The render hook runs once per frame, with the first image set.
+			if (set == 0) {
+				overridden[objp->signature] = obj_queue_render(objp, &scene);
+			} else if (!objp->flags[Object::Object_Flags::Should_be_dead] && !overridden[objp->signature]) {
+				ship_render(objp, &scene);
+			}
+		}
+		shipfx_alcubierre_queue_proxies(&scene);
+	}
+	shipfx_alcubierre_set_image_set(0);
+	Alcubierre_hull_objects.clear();
+
+	scene.init_render();
+	gr_reset_lighting();
+	scene.render_all();
+	// The hulls write the scene depth buffer at their displaced vertices but are not in the deferred G-buffer.
+	gr_scene_depth_has_forward_hulls = true;
+
+	gr_zbuffer_set(ZBUFFER_TYPE_READ);
+	gr_zbias(0);
+	gr_set_cull(0);
+	gr_set_fill_mode(GR_FILL_MODE_SOLID);
+
+	// Insignias and electrical arcs follow the hull image.
+	scene.render_insignias();
+	scene.render_arcs();
+
+	gr_zbuffer_set(ZBUFFER_TYPE_READ);
+	gr_zbias(0);
+	gr_set_cull(0);
+	gr_set_fill_mode(GR_FILL_MODE_SOLID);
+	gr_clear_states();
+}
+
+// The first transit of a mission would otherwise build the forward model pipelines of a transiting hull (the model
+// program with the hull optics) on its first frame. Once per mission, on its first rendered frame, one draw of each
+// loaded ship class with an empty hull image (no lattice point has an image, so no fragment is kept) makes the
+// renderer build them. The models sit behind the camera, so nothing reaches the screen.
+static bool Alcubierre_hulls_prewarmed = false;
+
+void obj_render_prewarm_reset()
+{
+	Alcubierre_hulls_prewarmed = false;
+}
+
+void obj_prewarm_alcubierre_hulls()
+{
+	if (Alcubierre_hulls_prewarmed || !shipfx_alcubierre_possible()) {
+		return;
+	}
+	Alcubierre_hulls_prewarmed = true;
+
+	static AlcubierreHullOptics empty_optics;
+	SCP_vector<int> models;
+	for (const ship_info& sip : Ship_info) {
+		if (sip.model_num >= 0 && std::find(models.begin(), models.end(), sip.model_num) == models.end()) {
+			models.push_back(sip.model_num);
+		}
+	}
+	if (models.empty()) {
+		return;
+	}
+	GR_DEBUG_SCOPE("Prewarm Alcubierre hulls");
+	model_draw_list scene;
+	scene.init();
+	for (int model_num : models) {
+		vec3d position;
+		vm_vec_scale_add(&position, &Eye_position, &Eye_matrix.vec.fvec, -(model_get_radius(model_num) + 100.0f));
+		model_render_params render_info;
+		render_info.set_hull_optics(&empty_optics);
+		render_info.set_flags(MR_FULL_DETAIL);
+		model_render_queue(&render_info, &scene, model_num, &vmd_identity_matrix, &position);
+	}
+	scene.init_render();
+	gr_reset_lighting();
+	scene.render_all();
+	gr_zbuffer_set(ZBUFFER_TYPE_READ);
+	gr_zbias(0);
+	gr_set_cull(0);
+	gr_set_fill_mode(GR_FILL_MODE_SOLID);
+	gr_clear_states();
+}
+
 void obj_render_queue_all()
 {
 	GR_DEBUG_SCOPE("Render all objects");
 	TRACE_SCOPE(tracing::RenderScene);
+
+	alcubierre_perf::frame_begin();
+	alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_SCENE, alcubierre_perf::GPU_SCENE);
 
 	object *objp;
 	int i;
 	model_draw_list scene;
 
 	objp = Objects;
+	Alcubierre_hull_objects.clear();
+	gr_scene_depth_has_forward_hulls = false;
 
 	gr_deferred_lighting_begin(false);
 
 	scene.init();
+
+	// Alcubierre transits solve their hull image for this camera before anything is queued.
+	shipfx_alcubierre_prepare_frame();
 
 	bool full_neb = is_full_nebula();
 
@@ -343,7 +459,8 @@ void obj_render_queue_all()
 		if ( (objp->type != OBJ_NONE) && ( objp->flags [Object::Object_Flags::Renders] ) )	{
             objp->flags.remove(Object::Object_Flags::Was_rendered);
 
-			if ( !obj_in_view_cone(objp) ) {
+			// An Alcubierre hull or bubble is drawn away from its true position.
+			if ( !obj_in_view_cone(objp) && !fireball_is_alcubierre(objp) && !shipfx_alcubierre_optics_active(objp) ) {
 				continue;
 			}
 
@@ -357,6 +474,12 @@ void obj_render_queue_all()
 				}
 			}
 
+
+			if ( shipfx_alcubierre_optics_active(objp) ) {
+				objp->flags.set(Object::Object_Flags::Was_rendered);
+				Alcubierre_hull_objects.push_back(objp);
+				continue;
+			}
 
 			if ( (objp->type == OBJ_SHIP) && Ships[objp->instance].shader_effect_timestamp.isValid() ) {
 				effect_ships.push_back(objp);
@@ -391,6 +514,12 @@ void obj_render_queue_all()
 	gr_zbuffer_set(ZBUFFER_TYPE_READ);
 
 	gr_reset_lighting();
+
+	obj_prewarm_alcubierre_hulls();
+
+	// Transiting hulls are drawn into the scene here, so that the transparent meshes, particles, beams and glows
+	// drawn after this point lie over them, and the scene copy that the bubble lensing reads carries their mark.
+	obj_render_alcubierre_hulls();
 
 	// now render transparent meshes
 	scene.render_all(ZBUFFER_TYPE_READ);

@@ -33,6 +33,7 @@ class UniformBufferManager {
 	size_t _active_segment = 0;
 	size_t _segment_size   = 0;
 	size_t _segment_offset = 0; // Offset of the next element to be added to the buffer
+	size_t _generation     = 0; // Counts the buffers allocated; a range from an earlier one no longer belongs to the active buffer
 
 	int _offset_alignment        = -1;
 	bool _use_persistent_mapping = false;
@@ -113,6 +114,13 @@ class UniformBufferManager {
 	 * @return The bytes used in the segment
 	 */
 	size_t getCurrentlyUsedSize();
+
+	/**
+	 * @brief Gets the number of times the active buffer was replaced
+	 * A UniformBuffer taken before a replacement keeps its range in the retired buffer, so a caller that holds one while
+	 * it takes another compares this to UniformBuffer::isCurrent.
+	 */
+	size_t generation() const { return _generation; }
 };
 
 }

@@ -511,7 +511,7 @@ model_draw_list::model_draw_list()
 	reset();
 }
 
-void model_draw_list::add_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> *persistent_arc_points, const color *primary, const color *secondary, float arc_width, ubyte segment_depth)
+void model_draw_list::add_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> *persistent_arc_points, const color *primary, const color *secondary, float arc_width, ubyte segment_depth, const AlcubierreHullOptics* hull_optics)
 {
 	arc_effect new_arc;
 
@@ -523,6 +523,7 @@ void model_draw_list::add_arc(const vec3d *v1, const vec3d *v2, const SCP_vector
 	new_arc.width = arc_width;
 	new_arc.segment_depth = segment_depth;
 	new_arc.persistent_arc_points = persistent_arc_points;
+	new_arc.hull_optics = hull_optics;
 
 	Arcs.push_back(new_arc);
 }
@@ -543,13 +544,16 @@ void model_draw_list::add_buffer_draw(const model_material *render_material, con
 		auto possibly_deferred = draw_data.render_material.get_depth_mode() == ZBUFFER_TYPE_FULL
 			&& gr_is_capable(gr_capability::CAPABILITY_DEFERRED_LIGHTING) && light_deferred_enabled();
 
-		if (possibly_deferred) {
+		// The deferred fog pass fogs what the G-buffer holds; a transiting hull is drawn after it and keeps its own fog.
+		if (possibly_deferred && draw_data.render_material.get_hull_optics() == nullptr) {
 			draw_data.render_material.set_fog();
 		}
 
 		draw_data.render_material.set_deferred_lighting(possibly_deferred ? Deferred_lighting : false);
 		draw_data.render_material.set_high_dynamic_range(High_dynamic_range);
-		draw_data.render_material.set_shadow_receiving(Shadow_quality != ShadowQuality::Disabled);
+		// A transiting hull is lit by the light that reaches it through the bubble wall, which the shadow maps do not describe.
+		draw_data.render_material.set_shadow_receiving(Shadow_quality != ShadowQuality::Disabled &&
+			draw_data.render_material.get_hull_optics() == nullptr);
 	}
 
 	if (tmap_flags & TMAP_FLAG_BATCH_TRANSFORMS && buffer->flags & VB_FLAG_MODEL_ID) {
@@ -590,6 +594,12 @@ void model_draw_list::render_buffer(const queued_buffer_draw &render_elements)
 
 	gr_bind_uniform_buffer(uniform_block_type::ModelData, render_elements.uniform_buffer_offset,
 	                       sizeof(graphics::model_uniform_data), _dataBuffer.bufferHandle());
+
+	// A draw without a lattice leaves the binding as it is: the shaders read the block only when warp_active is set.
+	if (render_elements.warp_buffer_offset != INVALID_SIZE) {
+		gr_bind_uniform_buffer(uniform_block_type::ModelWarp, render_elements.warp_buffer_offset,
+		                       sizeof(graphics::model_warp_data), _warpBuffer.bufferHandle());
+	}
 
 	gr_render_model(const_cast<model_material*>(&render_elements.render_material), const_cast<indexed_vertex_source*>(render_elements.vert_src), const_cast<vertex_buffer*>(render_elements.buffer), render_elements.texi);
 }
@@ -646,6 +656,13 @@ void model_draw_list::render_all(gr_zbuffer_type depth_mode)
 
 void model_draw_list::render_arc(const arc_effect &arc)
 {
+	// A transiting hull's arc is displaced in world space, so it is drawn without the model's instance matrix.
+	if (arc.hull_optics) {
+		model_render_arc(&arc.v1, &arc.v2, arc.persistent_arc_points, &arc.primary, &arc.secondary, arc.width,
+			arc.segment_depth, &arc.transform, arc.hull_optics);
+		return;
+	}
+
 	g3_start_instance_matrix(&arc.transform);	
 
 	model_render_arc(&arc.v1, &arc.v2, arc.persistent_arc_points, &arc.primary, &arc.secondary, arc.width, arc.segment_depth);
@@ -676,6 +693,7 @@ void model_draw_list::add_insignia(const model_render_params *params, const poly
 	new_insignia.clip = params->is_clip_plane_set();
 	new_insignia.clip_normal = params->get_clip_plane_normal();
 	new_insignia.clip_position = params->get_clip_plane_pos();
+	new_insignia.hull_optics = params->get_hull_optics();
 
 	Insignias.push_back(new_insignia);
 }
@@ -693,6 +711,12 @@ void model_draw_list::render_insignia(const insignia_draw_data &insignia_info)
 		if ( vm_vec_dot(&tmp, &insignia_info.clip_normal) < 0.0f) {
 			return;
 		}
+	}
+
+	// A transiting hull's insignia is displaced in world space, so it is drawn without the model's instance matrix.
+	if (insignia_info.hull_optics) {
+		model_render_insignias(&insignia_info);
+		return;
 	}
 
 	g3_start_instance_matrix(&insignia_info.transform);	
@@ -796,12 +820,31 @@ bool model_draw_list::sort_draw_pair(int a, int b) const
 
 	return draw_call_a->lights.index_start < draw_call_b->lights.index_start;
 }
+static size_t count_hull_optics_draws(const SCP_vector<queued_buffer_draw>& elements, const SCP_vector<int>& keys)
+{
+	size_t count = 0;
+	for (const int render_index : keys) {
+		if (elements[render_index].render_material.get_hull_optics() != nullptr) {
+			++count;
+		}
+	}
+	return count;
+}
+
 void model_draw_list::build_uniform_buffer() {
 	GR_DEBUG_SCOPE("Build model uniform buffer");
 
 	TRACE_SCOPE(tracing::BuildModelUniforms);
 
-	_dataBuffer = gr_get_uniform_buffer(uniform_block_type::ModelData, _keys.size());
+	const size_t warp_draws = count_hull_optics_draws(_elements, _keys);
+
+	// The second request can make the manager switch to a larger buffer, which leaves the first range in the retired
+	// one; asking for the first again lets both ranges come from the same buffer.
+	do {
+		_dataBuffer = gr_get_uniform_buffer(uniform_block_type::ModelData, _keys.size());
+		_warpBuffer = warp_draws > 0 ? gr_get_uniform_buffer(uniform_block_type::ModelWarp, warp_draws)
+		                             : graphics::util::UniformBuffer();
+	} while (!_dataBuffer.isCurrent());
 
 	for (auto render_index : _keys) {
 		auto& queued_draw = _elements[render_index];
@@ -821,11 +864,21 @@ void model_draw_list::build_uniform_buffer() {
 												   queued_draw.prev_transform,
 												   queued_draw.prev_transform_stride);
 		queued_draw.uniform_buffer_offset = _dataBuffer.getCurrentAlignerOffset();
+
+		queued_draw.warp_buffer_offset = INVALID_SIZE;
+		if (const AlcubierreHullOptics* optics = queued_draw.render_material.get_hull_optics()) {
+			auto warp = _warpBuffer.aligner().addTypedElement<graphics::model_warp_data>();
+			graphics::uniforms::convert_model_warp(warp, *optics);
+			queued_draw.warp_buffer_offset = _warpBuffer.getCurrentAlignerOffset();
+		}
 	}
 
 	TRACE_SCOPE(tracing::UploadModelUniforms);
 
 	_dataBuffer.submitData();
+	if (warp_draws > 0) {
+		_warpBuffer.submitData();
+	}
 }
 model_draw_list::~model_draw_list() {
 	reset();
@@ -912,7 +965,7 @@ void model_render_add_lightning(model_draw_list *scene, const model_render_param
 
 		// render the actual arc segment
 		if (width > 0.0f)
-			scene->add_arc(&arc.endpoint_1, &arc.endpoint_2, arc.persistent_arc_points, &primary, &secondary, width, arc.segment_depth);
+			scene->add_arc(&arc.endpoint_1, &arc.endpoint_2, arc.persistent_arc_points, &primary, &secondary, width, arc.segment_depth, interp->get_hull_optics());
 	}
 }
 
@@ -1573,6 +1626,7 @@ void submodel_render_queue(const model_render_params *render_info, model_draw_li
 		}
 	}
 
+	rendering_material.set_hull_optics(render_info->get_hull_optics());
 	if ( render_info->get_animated_effect_num() >= 0 ) {
 		tmap_flags |= TMAP_ANIMATED_SHADER;
 		rendering_material.set_animated_effect(render_info->get_animated_effect_num(), render_info->get_animated_effect_timer());
@@ -1649,6 +1703,37 @@ void submodel_render_queue(const model_render_params *render_info, model_draw_li
 }
 
 //Renders the sprite for a glowpoint.
+// The hull image of the transiting ship whose glow points are being queued, or null.
+static const AlcubierreHullOptics* Glowpoint_hull_optics = nullptr;
+
+// A glow sprite sits on the hull, so it follows the hull image: it moves to the apparent position the lattice gives
+// for its world position and takes the frequency shift there. The shifted colour of a white source is split into
+// a brightness (its largest channel, which goes in the alpha of the sprite) and a tint of at most 1 per channel, so
+// that a redshifted glow loses its blue and a blueshifted one its red. Returns false when the point has no image.
+// Without optics the position, brightness and tint are unchanged.
+bool model_alcubierre_follow_glow(const AlcubierreHullOptics* optics, vec3d& world_pos, float& brightness, float (&tint)[3])
+{
+	brightness = 1.0f;
+	tint[0] = tint[1] = tint[2] = 1.0f;
+	if (!optics) {
+		return true;
+	}
+	vec3d apparent;
+	float g;
+	if (!alcubierre_displace_point(*optics, world_pos, apparent, g)) {
+		return false;
+	}
+	float rgb[3] = {1.0f, 1.0f, 1.0f};
+	shipfx_alcubierre_tint(g, rgb[0], rgb[1], rgb[2]);
+	const float peak = std::max(std::max(rgb[0], rgb[1]), std::max(rgb[2], 1.0e-4f));
+	brightness = std::min(peak, 4.0f);
+	for (int i = 0; i < 3; ++i) {
+		tint[i] = std::clamp(rgb[i] / peak, 0.0f, 1.0f);
+	}
+	world_pos = apparent;
+	return true;
+}
+
 void model_render_glowpoint_bitmap(int point_num, const vec3d *pos, const matrix *orient, const glow_point_bank *bank, const glow_point_bank_override *gpo, const polymodel *pm, const polymodel_instance *pmi, const ship* shipp, bool use_depth_buffer)
 {
 	glow_point *gpt = &bank->points[point_num];
@@ -1712,6 +1797,14 @@ void model_render_glowpoint_bitmap(int point_num, const vec3d *pos, const matrix
 			if (pulse == 0.0f)
 				return;
 
+			float hull_image_brightness = 1.0f;
+			float hull_image_tint[3];
+			if (!model_alcubierre_follow_glow(Glowpoint_hull_optics, world_pnt, hull_image_brightness, hull_image_tint)) {
+				return;
+			}
+			pulse *= hull_image_brightness;
+			batching_tint_scope hull_tint(hull_image_tint[0], hull_image_tint[1], hull_image_tint[2]);
+
 			if ( IS_VEC_NULL(&world_norm) ) {
 				d = 1.0f;	//if given a nul vector then always show it
 			} else {
@@ -1764,6 +1857,28 @@ void model_render_glowpoint_bitmap(int point_num, const vec3d *pos, const matrix
 			vec3d fvec, top1, bottom1, top2, bottom2, start, end;
 
 			vm_vec_add2(&loc_norm, &loc_offset);
+
+			if (Glowpoint_hull_optics) {
+				// Both ends of the strip move to their apparent positions on the hull image.
+				vec3d ends[2] = {loc_offset, loc_norm};
+				for (vec3d& local_end : ends) {
+					vec3d world_end;
+					vm_vec_unrotate(&world_end, &local_end, orient);
+					vm_vec_add2(&world_end, pos);
+					const vec3d true_end = world_end;
+					float strip_brightness;
+					float strip_tint[3];
+					if (!model_alcubierre_follow_glow(Glowpoint_hull_optics, world_end, strip_brightness, strip_tint)) {
+						return;
+					}
+					vec3d shift;
+					vm_vec_sub(&shift, &world_end, &true_end);
+					vm_vec_rotate(&shift, &shift, orient);
+					vm_vec_add2(&local_end, &shift);
+				}
+				loc_offset = ends[0];
+				loc_norm = ends[1];
+			}
 
 			vm_vec_rotate(&start, &loc_offset, orient);
 			vm_vec_rotate(&end, &loc_norm, orient);
@@ -2275,6 +2390,13 @@ void model_queue_render_thrusters(const model_render_params *interp, const polym
 					continue;
 			}
 
+			float hull_image_brightness = 1.0f;
+			float hull_image_tint[3];
+			if (!model_alcubierre_follow_glow(interp->get_hull_optics(), world_pnt, hull_image_brightness, hull_image_tint)) {
+				continue;
+			}
+			batching_tint_scope hull_tint(hull_image_tint[0], hull_image_tint[1], hull_image_tint[2]);
+
 			vm_vec_sub(&tempv, &View_position, &world_pnt);
 			vm_vec_normalize(&tempv);
 			vm_vec_unrotate(&world_norm, &loc_norm, orient);
@@ -2320,6 +2442,7 @@ void model_queue_render_thrusters(const model_render_params *interp, const polym
 			vm_vec_unrotate(&npnt, &gpt->pnt, orient);
 			vm_vec_add2(&npnt, pos);
 			nebula_handle_alpha(fog_int, &npnt, Neb2_fog_visibility_thruster);
+			fog_int *= thruster_info.intensity * hull_image_brightness;
 			d *= fog_int;
 
 			// Scale the thrusters so they always appears at least some configured amount of pixels wide.
@@ -2392,7 +2515,7 @@ void model_queue_render_thrusters(const model_render_params *interp, const polym
 						float mag = vm_vec_mag(&gpt->pnt); 
 						mag -= (float)((int)mag);//Valathil - Get a fairly random but constant number to offset the distortion texture
 
-						batching_add_distortion_beam(dist_bitmap, &pnt, &norm2, wVal*thruster_info.distortion_rad_factor*0.5f, 1.0f, mag);
+						batching_add_distortion_beam(dist_bitmap, &pnt, &norm2, wVal*thruster_info.distortion_rad_factor*0.5f, thruster_info.intensity, mag);
 					}
 				}
 			}
@@ -2434,6 +2557,35 @@ void model_queue_render_thrusters(const model_render_params *interp, const polym
 	}
 }
 
+// Colour of a surface of a transiting hull with world normal `normal`, lit by the light that reaches the hull
+// through the bubble wall, then Doppler-shifted by g. Returns the colour in 0-255 units.
+static void model_render_hull_color(const AlcubierreHullOptics& optics, const vec3d& world_pos, const vec3d& normal,
+	float g, ubyte& red, ubyte& green, ubyte& blue)
+{
+	float rgb[3];
+	if (optics.interior_lit) {
+		const float ambient = 0.25f * optics.ambient_scale;
+		rgb[0] = rgb[1] = rgb[2] = ambient;
+		for (int i = 0; i < optics.interior_light_count; ++i) {
+			const auto& light = optics.interior_lights[i];
+			const float lambert = std::max(0.0f, vm_vec_dot(&normal, &light.direction));
+			rgb[0] += light.color.xyz.x * lambert;
+			rgb[1] += light.color.xyz.y * lambert;
+			rgb[2] += light.color.xyz.z * lambert;
+		}
+	} else {
+		ubyte lit[3];
+		light_apply_rgb(&lit[0], &lit[1], &lit[2], &world_pos, &normal, 1.5f);
+		for (int i = 0; i < 3; ++i) {
+			rgb[i] = static_cast<float>(lit[i]) / 255.0f;
+		}
+	}
+	shipfx_alcubierre_tint(g, rgb[0], rgb[1], rgb[2]);
+	red = static_cast<ubyte>(std::min(255.0f, rgb[0] * 255.0f));
+	green = static_cast<ubyte>(std::min(255.0f, rgb[1] * 255.0f));
+	blue = static_cast<ubyte>(std::min(255.0f, rgb[2] * 255.0f));
+}
+
 void model_render_insignias(const insignia_draw_data *insignia_data)
 {
 	auto pm = insignia_data->pm;
@@ -2462,6 +2614,12 @@ void model_render_insignias(const insignia_draw_data *insignia_data)
 		insignia_material.set_clip_plane(insignia_data->clip_normal, insignia_data->clip_position);
 	}
 
+	const AlcubierreHullOptics* optics = insignia_data->hull_optics;
+	matrix transform_orient = vmd_identity_matrix;
+	if (optics) {
+		vm_matrix4_get_orientation(&transform_orient, &insignia_data->transform);
+	}
+
 	// otherwise render them	
 	for(idx=0; idx<pm->num_ins; idx++){	
 		// skip insignias not on our detail level
@@ -2479,6 +2637,38 @@ void model_render_insignias(const insignia_draw_data *insignia_data)
 			vm_vec_add(&t1, &pm->ins[idx].vecs[i1], &pm->ins[idx].offset);
 			vm_vec_add(&t2, &pm->ins[idx].vecs[i2], &pm->ins[idx].offset);
 			vm_vec_add(&t3, &pm->ins[idx].vecs[i3], &pm->ins[idx].offset);
+
+			if (optics) {
+				// World space: the vertices move to where the hull's light comes from, and a face with a corner
+				// that has no image is left out, as the hull shader does for its own fragments.
+				const vec3d* corners[3] = {&t1, &t2, &t3};
+				vec3d world[3];
+				vec3d apparent[3];
+				float g[3];
+				bool visible = true;
+				for (int k = 0; k < 3; ++k) {
+					vm_vec_transform(&world[k], corners[k], &insignia_data->transform);
+					visible &= alcubierre_displace_point(*optics, world[k], apparent[k], g[k]);
+				}
+				if (!visible) {
+					continue;
+				}
+				vec3d normal;
+				vm_vec_unrotate(&normal, &pm->ins[idx].norm[s_idx], &transform_orient);
+				for (int k = 0; k < 3; ++k) {
+					g3_transfer_vertex(&vecs[k], &apparent[k]);
+					model_render_hull_color(*optics, world[k], normal, g[k], vecs[k].r, vecs[k].g, vecs[k].b);
+				}
+				vecs[0].texture_position.u = pm->ins[idx].u[s_idx][0];
+				vecs[0].texture_position.v = pm->ins[idx].v[s_idx][0];
+				vecs[1].texture_position.u = pm->ins[idx].u[s_idx][1];
+				vecs[1].texture_position.v = pm->ins[idx].v[s_idx][1];
+				vecs[2].texture_position.u = pm->ins[idx].u[s_idx][2];
+				vecs[2].texture_position.v = pm->ins[idx].v[s_idx][2];
+				vecs[0].a = vecs[1].a = vecs[2].a = 255;
+				g3_render_primitives_colored_textured(&insignia_material, vecs, 3, PRIM_TYPE_TRIFAN, false);
+				continue;
+			}
 
 			g3_transfer_vertex(&vecs[0], &t1);
 			g3_transfer_vertex(&vecs[1], &t2);
@@ -2507,7 +2697,7 @@ void model_render_insignias(const insignia_draw_data *insignia_data)
 
 SCP_vector<vec3d> Arc_segment_points;
 
-void model_render_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> *persistent_arc_points, const color *primary, const color *secondary, float arc_width, ubyte depth_limit)
+void model_render_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> *persistent_arc_points, const color *primary, const color *secondary, float arc_width, ubyte depth_limit, const matrix4* transform, const AlcubierreHullOptics* hull_optics)
 {
 	int size;
 	const vec3d *pvecs;
@@ -2531,10 +2721,47 @@ void model_render_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> 
 	// use primary color for fist pass
 	Assert( primary );
 
-	g3_render_rod(primary, size, pvecs, arc_width);
+	color primary_color = *primary;
+	color secondary_color;
+	if (secondary) {
+		secondary_color = *secondary;
+	}
+
+	// A transiting hull's arc follows the hull image: every point moves to its apparent position (an arc with
+	// a point that has no image is left out) and the colours take the frequency shift of the arc's middle.
+	SCP_vector<vec3d> displaced;
+	if (hull_optics && transform) {
+		float g_sum = 0.0f;
+		displaced.resize(size);
+		for (int i = 0; i < size; ++i) {
+			vec3d world;
+			float g;
+			vm_vec_transform(&world, &pvecs[i], transform);
+			if (!alcubierre_displace_point(*hull_optics, world, displaced[i], g)) {
+				return;
+			}
+			g_sum += g;
+		}
+		pvecs = displaced.data();
+		const float g_mean = size > 0 ? g_sum / static_cast<float>(size) : 1.0f;
+		float rgb[3] = {primary_color.red / 255.0f, primary_color.green / 255.0f, primary_color.blue / 255.0f};
+		shipfx_alcubierre_tint(g_mean, rgb[0], rgb[1], rgb[2]);
+		primary_color.red = static_cast<ubyte>(std::min(255.0f, rgb[0] * 255.0f));
+		primary_color.green = static_cast<ubyte>(std::min(255.0f, rgb[1] * 255.0f));
+		primary_color.blue = static_cast<ubyte>(std::min(255.0f, rgb[2] * 255.0f));
+		if (secondary) {
+			float srgb[3] = {secondary_color.red / 255.0f, secondary_color.green / 255.0f, secondary_color.blue / 255.0f};
+			shipfx_alcubierre_tint(g_mean, srgb[0], srgb[1], srgb[2]);
+			secondary_color.red = static_cast<ubyte>(std::min(255.0f, srgb[0] * 255.0f));
+			secondary_color.green = static_cast<ubyte>(std::min(255.0f, srgb[1] * 255.0f));
+			secondary_color.blue = static_cast<ubyte>(std::min(255.0f, srgb[2] * 255.0f));
+		}
+	}
+
+	g3_render_rod(&primary_color, size, pvecs, arc_width);
 
 	if (secondary) {
-		g3_render_rod(secondary, size, pvecs, arc_width * 0.33f);
+		g3_render_rod(&secondary_color, size, pvecs, arc_width * 0.33f);
 	}
 }
 
@@ -2785,6 +3012,7 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 		rendering_material.set_desaturation(true);
 	}
 
+	rendering_material.set_hull_optics(interp->get_hull_optics());
 	if ( interp->get_animated_effect_num() >= 0 ) {
 		rendering_material.set_animated_effect(interp->get_animated_effect_num(), interp->get_animated_effect_timer());
 	}
@@ -3016,13 +3244,20 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 
 	scene->pop_transform();
 
+	// The glow sprites, glow lights and thruster glow of a ship are queued once per frame, with the first hull image.
+	const bool first_hull_image = shipfx_alcubierre_image_set() == 0;
+	// Emitters on a transiting hull are not bent by the hull's own field.
+	batching_emitter_scope hull_emitters(interp->get_hull_optics() ? interp->get_hull_optics()->transit_id : -1);
+
 	// start rendering glow points -Bobboau
-	if ( (pm->n_glow_point_banks) && !is_outlines_only && !is_outlines_only_htl && !Glowpoint_override ) {
+	if ( (pm->n_glow_point_banks) && !is_outlines_only && !is_outlines_only_htl && !Glowpoint_override && first_hull_image ) {
+		Glowpoint_hull_optics = interp->get_hull_optics();
 		model_render_glow_points(pm, pmi, shipp, orient, pos, Glowpoint_use_depth_buffer);
+		Glowpoint_hull_optics = nullptr;
 	}
 
 	// Draw the thruster glow
-	if ( !is_outlines_only && !is_outlines_only_htl ) {
+	if ( !is_outlines_only && !is_outlines_only_htl && first_hull_image ) {
 		if ( ( model_flags & MR_AUTOCENTER ) && set_autocen ) {
 			vec3d autoback_rotated;
 

@@ -15,6 +15,7 @@
 #include "lighting/lighting.h"
 #include "math/vecmat.h"
 #include "model/model.h"
+#include "ship/alcubierre_render.h"
 #include "mission/missionparse.h"
 #include "graphics/util/UniformBuffer.h"
 #include "utils/boost/hash_combine.h"
@@ -102,6 +103,8 @@ class model_render_params
 	int Animated_effect;
 	float Animated_timer;
 
+	const AlcubierreHullOptics* Hull_optics = nullptr;
+
 	mst_info Thruster_info;
 
 	float Outline_thickness = -1.0f;
@@ -135,6 +138,8 @@ public:
 	void set_thruster_info(const mst_info &info);
 	void set_outline_thickness(float thick);
 	void set_alpha_mult(float alpha);
+	void set_hull_optics(const AlcubierreHullOptics* optics) { Hull_optics = optics; }
+	const AlcubierreHullOptics* get_hull_optics() const { return Hull_optics; }
 
 	bool is_clip_plane_set() const;
 	bool is_team_color_set() const;
@@ -205,6 +210,7 @@ struct arc_effect
 	ubyte segment_depth;
 
 	const SCP_vector<vec3d> *persistent_arc_points;
+	const AlcubierreHullOptics* hull_optics = nullptr;	// the arc is drawn where the transiting hull's light comes from
 };
 
 struct insignia_draw_data
@@ -218,12 +224,15 @@ struct insignia_draw_data
 	bool clip;
 	vec3d clip_normal;
 	vec3d clip_position;
+
+	const AlcubierreHullOptics* hull_optics = nullptr;	// the insignia is drawn where the transiting hull's light comes from
 };
 
 struct queued_buffer_draw
 {
 	size_t transform_buffer_offset = 0;
 	size_t uniform_buffer_offset = 0;
+	size_t warp_buffer_offset = INVALID_SIZE;	// the draw's hull image lattice block; INVALID_SIZE for a draw without one
 
 	model_material render_material;
 
@@ -269,6 +278,8 @@ class model_draw_list : public render_queue<model_draw_list, queued_buffer_draw>
 	SCP_vector<insignia_draw_data> Insignias;
 	SCP_vector<outline_draw> Outlines;
 
+	graphics::util::UniformBuffer _warpBuffer;	// hull image lattices of the transiting hulls in the list
+
 	void build_uniform_buffer();
 	void render_buffer(const queued_buffer_draw &render_elements);
 	bool sort_draw_pair(int a, int b) const;
@@ -286,7 +297,7 @@ public:
 
 	vec3d get_view_position() const;
 
-	void add_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> *persistent_arc_points, const color *primary, const color *secondary, float arc_width, ubyte segment_depth);
+	void add_arc(const vec3d *v1, const vec3d *v2, const SCP_vector<vec3d> *persistent_arc_points, const color *primary, const color *secondary, float arc_width, ubyte segment_depth, const AlcubierreHullOptics* hull_optics = nullptr);
 	void render_arcs();
 
 	void add_insignia(const model_render_params *params, const polymodel *pm, int detail_level, int bitmap_num);
@@ -301,6 +312,9 @@ public:
 };
 
 void model_render_only_glowpoint_lights(const model_render_params* interp, int model_num, int model_instance_num, const matrix* orient, const vec3d* pos);
+
+// Moves a glow position onto the hull image of a transiting ship and returns the brightness of the frequency shift there.
+bool model_alcubierre_follow_glow(const AlcubierreHullOptics* optics, vec3d& world_pos, float& brightness, float (&tint)[3]);
 float model_render_get_point_activation(const glow_point_bank* bank, const glow_point_bank_override* gpo);
 void model_render_glowpoint_add_light(int point_num, const vec3d* pos, const matrix* orient, const glow_point_bank* bank, const glow_point_bank_override* gpo, const polymodel* pm, const polymodel_instance* pmi, const ship* shipp);
 void model_render_immediate(const model_render_params* render_info, int model_num, const matrix* orient, const vec3d* pos, int render = MODEL_RENDER_ALL, bool sort = true);
@@ -311,7 +325,7 @@ void submodel_render_immediate(const model_render_params* render_info, const pol
 void submodel_render_queue(const model_render_params* render_info, model_draw_list* scene, const polymodel* pm, const polymodel_instance* pmi, int submodel_num, const matrix* orient, const vec3d* pos);
 void model_render_buffers(model_draw_list* scene, model_material* rendering_material, const model_render_params* interp, const vertex_buffer* buffer, const polymodel* pm, int mn, int detail_level, uint tmap_flags);
 bool model_render_check_detail_box(const vec3d* view_pos, const polymodel* pm, int submodel_num, uint64_t flags);
-void model_render_arc(const vec3d* v1, const vec3d* v2, const SCP_vector<vec3d> *persistent_arc_points, const color* primary, const color* secondary, float arc_width, ubyte depth_limit);
+void model_render_arc(const vec3d* v1, const vec3d* v2, const SCP_vector<vec3d> *persistent_arc_points, const color* primary, const color* secondary, float arc_width, ubyte depth_limit, const matrix4* transform = nullptr, const AlcubierreHullOptics* hull_optics = nullptr);
 void model_render_insignias(const insignia_draw_data* insignia);
 void model_render_set_wireframe_color(const color* clr);
 float model_render_determine_depth(int obj_num, int model_num, const matrix* orient, const vec3d* pos, int detail_level_locked, const vec3d* eye_pos = nullptr);

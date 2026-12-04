@@ -49,6 +49,9 @@ extern int gr_zbuffering, gr_zbuffering_mode;
 extern int gr_global_zbuffering;
 
 extern bool Gr_enable_soft_particles;
+// True while the scene depth buffer holds geometry that is not in the deferred G-buffer (the forward-drawn hulls of
+// Alcubierre transits). Soft particles then read the depth buffer instead of the G-buffer position.
+extern bool gr_scene_depth_has_forward_hulls;
 
 FLAG_LIST(FramebufferEffects){Thrusters = 0, Shockwaves, NUM_VALUES};
 extern flagset<FramebufferEffects> Gr_framebuffer_effects;
@@ -272,6 +275,8 @@ enum shader_type {
 // Shader flags
 #define SDR_FLAG_PARTICLE_POINT_GEN			(1<<0)
 
+#define SDR_FLAG_DISTORT_ALCUBIERRE		(1<<0)
+
 #define SDR_FLAG_BLUR_HORIZONTAL			(1<<0)
 #define SDR_FLAG_BLUR_VERTICAL				(1<<1)
 
@@ -314,6 +319,7 @@ enum class uniform_block_type {
 	GenericData = 8,
 	ShadowMapData = 9,
 	ShadowCascadeParams = 10,
+	ModelWarp = 11,
 
 	NUM_BLOCK_TYPES
 };

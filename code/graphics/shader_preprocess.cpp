@@ -121,6 +121,7 @@ SCP_string shader_load_source(const SCP_string& filename)
 			content.resize(len);
 			cfread(content.data(), len + 1, 1, cf_shader);
 			cfclose(cf_shader);
+			mprintf(("Shader: external source %s\n", filename.c_str()));
 			return content;
 		}
 	}

@@ -14,6 +14,8 @@ size_t getElementSize(uniform_block_type type)
 		return sizeof(graphics::deferred_light_data);
 	case uniform_block_type::ModelData:
 		return sizeof(graphics::model_uniform_data);
+	case uniform_block_type::ModelWarp:
+		return sizeof(graphics::model_warp_data);
 	case uniform_block_type::ShadowMapData:
 		return sizeof(graphics::shadow_uniform_data);
 	case uniform_block_type::NanoVGData:
@@ -41,6 +43,7 @@ size_t getHeaderSize(uniform_block_type type)
 	case uniform_block_type::DecalInfo:
 		return sizeof(graphics::decal_globals);
 	case uniform_block_type::ModelData:
+	case uniform_block_type::ModelWarp:
 	case uniform_block_type::ShadowMapData:
 	case uniform_block_type::NanoVGData:
 	case uniform_block_type::Matrices:
@@ -198,6 +201,7 @@ void UniformBufferManager::changeSegmentSize(size_t new_size)
 	}
 
 	_active_segment = 0;
+	++_generation;
 	_segment_size   = new_size;
 	_segment_offset = 0;
 }

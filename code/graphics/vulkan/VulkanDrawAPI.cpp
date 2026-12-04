@@ -26,6 +26,7 @@
 #include "graphics/util/primitives.h"
 #include "graphics/util/uniform_structs.h"
 #include "graphics/shadows.h"
+#include "graphics/uniforms.h"
 #include "lighting/lighting.h"
 #include "graphics/util/UniformBuffer.h"
 
@@ -394,6 +395,30 @@ void vulkan_render_primitives(material* material_info,
 	drawManager->renderPrimitives(material_info, prim_type, layout, offset, n_verts, buffer_handle, buffer_offset);
 }
 
+// The entry map of the per-fragment emitter layering (alcubierre-layer.sdr, set 1 binding 6). The scene is drawn with a
+// flipped viewport, which the shader is told by bit 2 of the filter code.
+static int vulkan_layer_code(const material* material_info)
+{
+	const int filter = material_info->get_layer_filter();
+	return filter != 0 ? (filter | 4) : 0;
+}
+
+static vk::DescriptorImageInfo vulkan_entry_map_info(const material* material_info)
+{
+	auto* texMgr = getTextureManager();
+	vk::DescriptorImageInfo info = getDescriptorManager()->getFallbacks().texture2DArray;
+	if (material_info->get_layer_filter() != 0 && material_info->get_layer_map() >= 0) {
+		auto* slot = texMgr->getTextureSlot(material_info->get_layer_map());
+		if (slot && slot->imageView) {
+			info.imageView = slot->imageView;
+			info.sampler = texMgr->getSampler(vk::Filter::eNearest, vk::Filter::eNearest,
+				vk::SamplerAddressMode::eClampToEdge, false, 0.0f, false);
+			info.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+		}
+	}
+	return info;
+}
+
 void vulkan_render_primitives_particle(particle_material* material_info,
 	primitive_type prim_type,
 	vertex_layout* layout,
@@ -408,6 +433,7 @@ void vulkan_render_primitives_particle(particle_material* material_info,
 	// In deferred mode, once the G-buffer pass has ended the position texture
 	// (view-space XYZ) is in eShaderReadOnlyOptimal and free to sample.
 	bool usePosTexture = light_deferred_enabled()
+	                     && !gr_scene_depth_has_forward_hulls
 	                     && !renderer->isUsingGbufRenderPass()
 	                     && pp && pp->deferred().isInitialized();
 
@@ -433,6 +459,7 @@ void vulkan_render_primitives_particle(particle_material* material_info,
 		data->farZ          = Max_draw_distance;
 		data->srgb          = High_dynamic_range ? 1 : 0;
 		data->blend_alpha   = material_info->get_blend_mode() != ALPHA_BLEND_ADDITIVE ? 1 : 0;
+		data->layer_filter  = vulkan_layer_code(material_info);
 		// In deferred mode, bind the G-buffer position texture (view-space XYZ)
 		// so linear_depth=1 reads .z directly (matches OpenGL behavior).
 		// Otherwise use the NDC conversion path with the hardware depth copy.
@@ -461,10 +488,12 @@ void vulkan_render_primitives_particle(particle_material* material_info,
 			{nearestSampler, pp->getSceneDepthCopyView(), vk::ImageLayout::eShaderReadOnlyOptimal});
 	}
 
+	drawManager->setDistMapOverride(vulkan_entry_map_info(material_info));
 	drawManager->renderPrimitivesParticle(material_info, prim_type, layout, offset, n_verts, buffer_handle);
 
 	// Clear the override
 	drawManager->clearDepthTextureOverride();
+	drawManager->clearDistortionOverrides();
 }
 
 void vulkan_render_primitives_distortion(distortion_material* material_info,
@@ -480,7 +509,21 @@ void vulkan_render_primitives_distortion(distortion_material* material_info,
 	// Set up matrices
 	gr_matrix_set_uniforms();
 
-	// Set effect_distort_data GenericData UBO (16 bytes)
+	// A bubble reads the environment cubemap for light that comes from outside the render target.
+	vk::DescriptorImageInfo environment;
+	if (material_info->get_warp_bubble() != nullptr && ENVMAP > 0) {
+		auto* texMgr = getTextureManager();
+		auto* descManager = getDescriptorManager();
+		if (texMgr && descManager && texMgr->ensureCubemapUploaded(ENVMAP)) {
+			auto* slot = texMgr->getTextureSlot(ENVMAP);
+			if (slot && slot->imageView && slot->isCubemap) {
+				environment = descManager->getFallbacks().textureCube;
+				environment.imageView = slot->imageView;
+			}
+		}
+	}
+
+	// Set effect_distort_data GenericData UBO
 	{
 		auto buffer = gr_get_uniform_buffer(uniform_block_type::GenericData, 1,
 		                                     sizeof(graphics::generic_data::effect_distort_data));
@@ -489,6 +532,12 @@ void vulkan_render_primitives_distortion(distortion_material* material_info,
 		data->window_width  = static_cast<float>(getStateTracker()->getRenderArea().width);
 		data->window_height = static_cast<float>(getStateTracker()->getRenderArea().height);
 		data->use_offset    = material_info->get_thruster_rendering() ? 1.0f : 0.0f;
+		data->warp_bubble   = 0.0f;
+		if (const auto* bubble = material_info->get_warp_bubble()) {
+			data->warp_bubble = 1.0f;
+			graphics::uniforms::convert_warp_bubble(data, *bubble, *material_info);
+			data->warp_misc.xyzw.z = (environment.imageView && graphics::uniforms::warp_environment_usable()) ? 1.0f : 0.0f;
+		}
 
 		buffer.submitData();
 		gr_bind_uniform_buffer(uniform_block_type::GenericData, buffer.getBufferOffset(0),
@@ -496,7 +545,12 @@ void vulkan_render_primitives_distortion(distortion_material* material_info,
 	}
 
 	// Set scene color override (binding 5) — snapshot of scene color for distortion sampling
-	if (pp) drawManager->setSceneColorOverride(pp->getSceneEffectTextureInfo());
+	if (pp) {
+		drawManager->setSceneColorOverride(material_info->get_warp_bubble() != nullptr ? pp->getLensSourceTextureInfo()
+		                                                                             : pp->getSceneEffectTextureInfo());
+	}
+
+	if (environment.imageView) drawManager->setEnvMapOverride(environment);
 
 	// Set distortion map override (binding 6) — ping-pong noise texture for thrusters
 	if (material_info->get_thruster_rendering() && pp)
@@ -573,13 +627,18 @@ void vulkan_render_primitives_batched(batched_bitmap_material* material_info,
 	auto* data = buffer.aligner().addTypedElement<graphics::generic_data::batched_data>();
 	data->intensity = material_info->get_color_scale();
 	data->color     = material_info->get_color();
+	data->layer_filter = static_cast<float>(vulkan_layer_code(material_info));
+	data->layer_width  = static_cast<float>(getStateTracker()->getRenderArea().width);
+	data->layer_height = static_cast<float>(getStateTracker()->getRenderArea().height);
 	gr_get_velocity_uniforms(&data->velocity);
 	buffer.submitData();
 	gr_bind_uniform_buffer(uniform_block_type::GenericData, buffer.getBufferOffset(0),
 	                       sizeof(graphics::generic_data::batched_data), buffer.bufferHandle());
 
 	auto* drawManager = getDrawManager();
+	drawManager->setDistMapOverride(vulkan_entry_map_info(material_info));
 	drawManager->renderPrimitivesBatched(material_info, prim_type, layout, offset, n_verts, buffer_handle);
+	drawManager->clearDistortionOverrides();
 }
 
 void vulkan_render_rocket_primitives(interface_material* material_info,

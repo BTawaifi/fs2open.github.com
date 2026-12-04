@@ -354,7 +354,8 @@ int Normal_key_set[] = {
 	COMMS_MENU_MOVE_DOWN,
 	COMMS_MENU_SELECT,
 
-	VR_RECENTER
+	VR_RECENTER,
+	BRACE_METRIC_BUFFER
 };
 
 int Dead_key_set[] = {
@@ -508,7 +509,8 @@ int Non_critical_key_set[] = {
 	COMMS_MENU_MOVE_DOWN,
 	COMMS_MENU_SELECT,
 
-	VR_RECENTER
+	VR_RECENTER,
+	BRACE_METRIC_BUFFER
 };
 
 int Ignored_keys[CCFG_MAX];
@@ -1689,7 +1691,7 @@ void game_process_keys()
 			
 			case KEY_ESC:
 				if ( Player->control_mode != PCM_NORMAL )	{
-					if ( Player->control_mode == PCM_WARPOUT_STAGE1 )	{
+					if ( Player->control_mode == PCM_WARPOUT_STAGE1 || shipfx_alcubierre_charging(Player_obj) )	{
 						gameseq_post_event( GS_EVENT_PLAYER_WARPOUT_STOP );
 					} else {
 						// too late to abort warp out!
@@ -2537,6 +2539,9 @@ int button_function(int n)
 			{
 				gamesnd_play_iface(InterfaceSounds::GENERAL_FAIL);
 				HUD_printf("%s", XSTR( "** WARNING ** Collision danger.  Subspace drive not activated.", 39));
+			} else if (shipfx_alcubierre_buffer_blocks_warp(Player_ship)) {
+				gamesnd_play_iface(InterfaceSounds::GENERAL_FAIL);
+				HUD_printf("%s", XSTR("Metric buffer braced or locked out.  Cannot engage subspace drive.", -1));
 			} else if (!ship_engine_ok_to_warp(Player_ship)) {
 				gamesnd_play_iface(InterfaceSounds::GENERAL_FAIL);
 				HUD_printf("%s", XSTR("Engine failure.  Cannot engage subspace drive.", 40));
@@ -2638,6 +2643,10 @@ int button_function(int n)
 
 		case VR_RECENTER:
 			openxr_request_recenter();
+			break;
+
+		case BRACE_METRIC_BUFFER:
+			shipfx_alcubierre_buffer_brace(Player_obj);
 			break;
 
 		case HUD_TARGETBOX_TOGGLE_WIREFRAME:
@@ -2952,6 +2961,9 @@ int button_function(int n)
 			{
 				gamesnd_play_iface(InterfaceSounds::GENERAL_FAIL);
 				HUD_printf("%s", XSTR( "** WARNING ** Collision danger.  Subspace drive not activated.", 39));
+			} else if (shipfx_alcubierre_buffer_blocks_warp(Player_ship)) {
+				gamesnd_play_iface(InterfaceSounds::GENERAL_FAIL);
+				HUD_printf("%s", XSTR("Metric buffer braced or locked out.  Cannot engage subspace drive.", -1));
 			} else if (!ship_engine_ok_to_warp(Player_ship)) {
 				gamesnd_play_iface(InterfaceSounds::GENERAL_FAIL);
 				HUD_printf("%s", XSTR("Engine failure.  Cannot engage subspace drive.", 40));

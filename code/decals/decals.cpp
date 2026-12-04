@@ -8,6 +8,7 @@
 #include "parse/parselo.h"
 #include "tracing/tracing.h"
 #include "ship/ship.h"
+#include "ship/shipfx.h"
 
 namespace decals {
 
@@ -418,6 +419,11 @@ static matrix4 getDecalTransform(const Decal& decal, float alpha) {
 }
 
 inline static void renderDecal(graphics::decal_draw_list& draw_list, const Decal& decal) {
+	// Decals are projected onto the true hull, which is not where an Alcubierre transit draws it.
+	if (const auto* host = decal.object.objp_or_null(); host && shipfx_alcubierre_optics_active(host)) {
+		return;
+	}
+
 	auto mission_time = f2fl(Missiontime);
 
 	int diffuse_bm = -1;

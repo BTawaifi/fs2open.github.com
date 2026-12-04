@@ -566,7 +566,7 @@ const std::shared_ptr<Hook<ShipDamageConditions>> OnShipDamage = Hook<ShipDamage
 		{"Target", "ship", "The ship that took the damage."},
 		{"Source", "object", "The weapon, beam, shockwave, or other object that caused the damage. Could be nil."},
 		{"Attacker", "object", "The source ship or parent object, if available."},
-		{"SourceKind", "string", "NON_BEAM_WEAPON, BEAM, SHOCKWAVE, COLLISION, EXPLOSION, WASH, SELF (the ship damaged itself, such as a self-destruct), or OTHER."},
+		{"SourceKind", "string", "NON_BEAM_WEAPON, BEAM, SHOCKWAVE, COLLISION, EXPLOSION, WARP_TIDE, WASH, SELF (the ship damaged itself, such as a self-destruct), or OTHER."},
 		{"DamageType", "string", "The damage type, or UNKNOWN if none is defined."},
 		{"ShieldDamage", "number", "Actual total shield strength removed by this damage application."},
 		{"HullDamage", "number", "Actual hull strength removed, clamped to the target's remaining hull."},

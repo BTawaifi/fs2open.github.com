@@ -2,6 +2,11 @@
 precision highp float;
 precision highp sampler2D;
 precision highp sampler2DArray;
+precision highp samplerCube;
+#endif
+
+#ifdef FLAG_ALCUBIERRE
+#include "alcubierre-spectrum.sdr"
 #endif
 
 layout(location = 0) out vec4 fragOut0;
@@ -10,20 +15,30 @@ layout(location = 0) out vec4 fragOut0;
 layout(location = 0) in vec4 fragTexCoord;
 layout(location = 1) in vec4 fragColor;
 layout(location = 2) in float fragOffset;
+layout(location = 3) in vec3 warpViewRay;
+layout(location = 4) in vec2 warpProj;
 
 layout(set = 1, binding = 1) uniform sampler2DArray baseMap;
 layout(set = 1, binding = 4) uniform sampler2D depthMap;
 layout(set = 1, binding = 5) uniform sampler2D frameBuffer;
 layout(set = 1, binding = 6) uniform sampler2D distMap;
+#ifdef FLAG_ALCUBIERRE
+layout(set = 0, binding = 3) uniform samplerCube alcEnvmap;
+#endif
 #else
 in vec4 fragTexCoord;
 in vec4 fragColor;
 in float fragOffset;
+in vec3 warpViewRay;
+in vec2 warpProj;
 
 uniform sampler2DArray baseMap;
 uniform sampler2D depthMap;
 uniform sampler2D distMap;
 uniform sampler2D frameBuffer;
+#ifdef FLAG_ALCUBIERRE
+uniform samplerCube alcEnvmap;
+#endif
 #endif
 
 #ifdef VULKAN
@@ -35,11 +50,359 @@ uniform genericData {
 	float window_width;
 	float window_height;
 	float use_offset;
+	float warp_bubble;
+
+	vec4 warp_anchor;
+	vec4 warp_heading;
+	vec4 warp_right;
+	vec4 warp_up;
+	vec4 warp_clock;
+	vec4 warp_view_x;
+	vec4 warp_view_y;
+	vec4 warp_view_z;
+	vec4 warp_misc;
+	vec4 warp_grid;
+	vec4 warp_buf_a;   // x defender bubble radius R_D (0: no buffer on this bubble), y hull radius, z strength, w age of the oldest history sample
+	vec4 warp_buf_b;   // x bubble clock of the turn-on, y of the turn-off
+	vec4 warp_buf_c[32]; // defender centre at bubble clock - age[k], relative to the field-frame origin; w matched flow
+	vec4 warp_buf_t;     // x age in seconds of the last of the fine samples (the first 20 are equally spaced from age 0 to it, the other 12 up to warp_buf_a.w)
 };
+
+
+#ifdef FLAG_ALCUBIERRE
+#include "alcubierre-lens.sdr"
+
+vec3 alcSrgbToLinear(vec3 c)
+{
+	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+// Limits the anisotropy of a texture footprint to `limit` samples: the shorter gradient is lengthened to a limit-th of the
+// longer one, which selects a coarser mip level instead of more samples along the long axis.
+void alcLimitAnisotropy(inout vec2 gradX, inout vec2 gradY, vec2 texSize, float limit)
+{
+	float lengthX = length(gradX * texSize);
+	float lengthY = length(gradY * texSize);
+	float minimumLength = max(lengthX, lengthY) / limit;
+	if (lengthX < minimumLength) {
+		gradX *= minimumLength / max(lengthX, 1.0e-12);
+	}
+	if (lengthY < minimumLength) {
+		gradY *= minimumLength / max(lengthY, 1.0e-12);
+	}
+}
+
+// The footprint of the lens source is the most expensive part of a pixel where the field compresses the sky (the
+// footprint is then a long strip): while the lens takes long (warp_misc.y, the effort of the governor and of Half) at most
+// eight samples are taken along it.
+float alcAnisotropyLimit()
+{
+	return warp_misc.y > 0.5 ? 8.0 : 16.0;
+}
+
+// Vulkan chooses the filter level of the scene copy and of the cubemap here, from the footprint of the screen pixel
+// (a trilinear lookup at the level of the longer gradient), instead of leaving it to a gradient lookup: a driver that
+// filters such a lookup anisotropically on its own takes a time that grows with the stretch of the footprint, which
+// reaches tens of milliseconds on a screen where the field compresses the sky into strips.
+vec4 alcSampleScene(vec2 uv, vec2 gradX, vec2 gradY)
+{
+#ifdef VULKAN
+	vec2 size = vec2(textureSize(frameBuffer, 0));
+	float footprint = max(length(gradX * size), length(gradY * size));
+	return textureLod(frameBuffer, uv, log2(footprint >= 1.0 ? footprint : 1.0));
+#else
+	return textureGrad(frameBuffer, uv, gradX, gradY);
+#endif
+}
+
+vec4 alcSampleEnvironment(vec3 world, vec3 dWorldX, vec3 dWorldY)
+{
+#ifdef VULKAN
+	float footprint = max(length(dWorldX), length(dWorldY)) * 0.5 * float(textureSize(alcEnvmap, 0).x);
+	return textureLod(alcEnvmap, world, log2(footprint >= 1.0 ? footprint : 1.0));
+#else
+	return textureGrad(alcEnvmap, world, dWorldX, dWorldY);
+#endif
+}
+
+// The light that arrives from one escape direction. A source direction that is inside the render target is read from
+// the scene copy; one that is not (outside the border, or behind the camera) is read from the environment cubemap
+// in the direction it escapes to. The escaped light never saw a hull inside its own bubble, and what lies behind
+// that hull is unknown, so a source pixel on a hull is read from the environment cubemap like one that is off
+// screen. The w component is 0 where there is no source (no cubemap is loaded and the direction is behind the camera).
+// The source is filtered over the footprint of the screen pixel: dSkyX and dSkyY are the change of the escape
+// direction over one pixel in each screen direction and dUVx, dUVy the change of the view ray's own source position;
+// the gradients that follow from them select the mip level of the scene copy and of the cubemap.
+vec4 alcSource(vec3 sky, vec2 screenUV, vec2 scale, vec3 dSkyX, vec3 dSkyY, vec2 dUVx, vec2 dUVy)
+{
+	bool inFront = sky.z > 0.05;
+	vec2 sourceUV = vec2(-1.0);
+	vec2 gradX = vec2(0.0);
+	vec2 gradY = vec2(0.0);
+	if (inFront) {
+		vec2 escaped = sky.xy / sky.z;
+		sourceUV = screenUV + (escaped - warpViewRay.xy) / scale;
+		float inverseZ = 1.0 / sky.z;
+		vec2 dEscapedX = (dSkyX.xy - escaped * dSkyX.z) * inverseZ;
+		vec2 dEscapedY = (dSkyY.xy - escaped * dSkyY.z) * inverseZ;
+		gradX = dUVx + dEscapedX / scale;
+		gradY = dUVy + dEscapedY / scale;
+	}
+	bool onScreen = inFront && all(greaterThanEqual(sourceUV, vec2(0.0))) && all(lessThanEqual(sourceUV, vec2(1.0)));
+	if (onScreen && warp_misc.z < 0.5) {
+		// Without an environment cubemap the lens fades out to the unbent view over the border band of the scene copy
+		// (below), so that the rectangle the copy covers has no edge where it meets what is outside it.
+		vec2 inner = min(sourceUV, 1.0 - sourceUV);
+		onScreen = min(inner.x, inner.y) >= 0.075;
+	}
+
+	vec4 sourceSample = vec4(0.0);
+	if (onScreen) {
+		alcLimitAnisotropy(gradX, gradY, vec2(textureSize(frameBuffer, 0)), alcAnisotropyLimit());
+		sourceSample = alcSampleScene(sourceUV, gradX, gradY);
+		onScreen = warp_misc.z < 0.5 || textureLod(frameBuffer, sourceUV, 0.0).a >= -ALC_HULL_THRESHOLD;
+	}
+
+	if (onScreen) {
+		return vec4(sourceSample.rgb, 1.0);
+	}
+	if (warp_misc.z > 0.5) {
+		vec3 world = warp_view_x.xyz * sky.x + warp_view_y.xyz * sky.y + warp_view_z.xyz * sky.z;
+		vec3 dWorldX = warp_view_x.xyz * dSkyX.x + warp_view_y.xyz * dSkyX.y + warp_view_z.xyz * dSkyX.z;
+		vec3 dWorldY = warp_view_x.xyz * dSkyY.x + warp_view_y.xyz * dSkyY.y + warp_view_z.xyz * dSkyY.z;
+		// A gradient of a radian or more per pixel (or one that is not finite, which fails the comparison) is already
+		// the coarsest filter; an anisotropic cube lookup with such a footprint is far slower than any other.
+		if (!(dot(dWorldX, dWorldX) <= 1.0 && dot(dWorldY, dWorldY) <= 1.0)) {
+			dWorldX = vec3(1.0, 0.0, 0.0);
+			dWorldY = vec3(0.0, 1.0, 0.0);
+		}
+		float footprintX = length(dWorldX);
+		float footprintY = length(dWorldY);
+		float minimumFootprint = max(footprintX, footprintY) / alcAnisotropyLimit();
+		dWorldX *= footprintX < minimumFootprint ? minimumFootprint / max(footprintX, 1.0e-12) : 1.0;
+		dWorldY *= footprintY < minimumFootprint ? minimumFootprint / max(footprintY, 1.0e-12) : 1.0;
+		return vec4(alcSrgbToLinear(alcSampleEnvironment(world, dWorldX, dWorldY).rgb), 1.0);
+	}
+	// No environment cubemap is loaded: the scene copy is all there is, so lensing fades out at its border.
+	if (!inFront) {
+		return vec4(0.0);
+	}
+	vec2 border = min(sourceUV, 1.0 - sourceUV);
+	float available = smoothstep(0.0, 0.075, min(border.x, border.y));
+	return vec4(alcSampleScene(mix(screenUV, sourceUV, available), gradX, gradY).rgb, 1.0);
+}
+
+// Every pixel the field touches shows the light that reaches it. The hull is drawn into the scene before this
+// pass and keeps its own pixels; its pixels are not part of the lensed source.
+vec4 alcShade(AlcTrace trace, vec2 screenUV, vec2 scale, vec3 dSkyX, vec3 dSkyY, vec2 dUVx, vec2 dUVy, bool checkHull)
+{
+	if (trace.kind == 0 || trace.kind == 4) {
+		return vec4(0.0);
+	}
+	// A transiting hull already drawn at this pixel stays as it is.
+	if (checkHull && textureLod(frameBuffer, screenUV, 0.0).a < -ALC_HULL_THRESHOLD) {
+		return vec4(0.0);
+	}
+
+	vec4 source = alcSource(trace.sky, screenUV, scale, dSkyX, dSkyY, dUVx, dUVy);
+	if (source.w < 0.5) {
+		return vec4(0.0);
+	}
+	return vec4(alcubierreSpectrum(source.rgb, trace.g), 1.0);
+}
+
+// Depth, in the units of the view axis, at which the view ray of the current pixel first reaches the field.
+float alcEntryDepth = 0.0;
+
+// A lens map texel is (escape direction x, escape direction y, entry distance, +-g): the sign of w is the sign of the
+// escape direction's z, and w = 0 where the ray never touches the field.
+vec4 alcPackTrace(AlcTrace trace)
+{
+	if (trace.kind == 0 || trace.kind == 4) {
+		return vec4(0.0);
+	}
+	float g = max(trace.g, 1.0e-6);
+	return vec4(trace.sky.xy, trace.entry, trace.sky.z < 0.0 ? -g : g);
+}
+
+vec3 alcUnpackSky(vec4 texel)
+{
+	float z = sqrt(max(0.0, 1.0 - dot(texel.xy, texel.xy)));
+	return vec3(texel.xy, texel.w < 0.0 ? -z : z);
+}
+
+// The weights of the cubic through four equally spaced samples, for a point at fraction t between the middle two.
+vec4 alcCubicWeights(float t)
+{
+	return vec4(-t * (t - 1.0) * (t - 2.0) / 6.0, (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0,
+		-(t + 1.0) * t * (t - 2.0) / 2.0, (t + 1.0) * t * (t - 1.0) / 6.0);
+}
+
+// The lens map holds the traced ray of every second pixel in each direction: see alcPackTrace. A pixel reads it where the sixteen nearest entries agree on
+// touched or untouched and the escape direction and g are smooth over them: the largest second difference of the
+// direction along either axis (the error of the bilinear interpolation is an eighth of it) is within the tolerance in
+// pixels and the largest second difference of g is at most 1 % of it times the tolerance in pixels, at least 1 (the same
+// eighth of error for both). Where the second difference is larger, up to four times the tolerance, the sixteen entries
+// are read as a cubic when their largest third difference is within the tolerance (a cubic is exact for what has no
+// fourth difference).
+bool alcReadLensMap(vec3 viewDirection, vec2 mapUV, float pixelsPerRadian, out AlcTrace trace)
+{
+	ivec2 size = ivec2(warp_grid.yz);
+	vec2 position = mapUV * warp_grid.yz - 0.5;
+	ivec2 base = ivec2(floor(position));
+	vec2 fraction = position - floor(position);
+	vec4 texel[16];
+	for (int y = 0; y < 4; ++y) {
+		for (int x = 0; x < 4; ++x) {
+			ivec2 at = clamp(base + ivec2(x - 1, y - 1), ivec2(0), size - 1);
+			texel[y * 4 + x] = texelFetch(baseMap, ivec3(at.x, at.y, 0), 0);
+		}
+	}
+	vec3 sky[16];
+	bool touched = texel[5].w != 0.0;
+	float gMax = abs(texel[5].w);
+	float entryMax = texel[5].z;
+	for (int k = 0; k < 16; ++k) {
+		if ((texel[k].w != 0.0) != touched) {
+			return false;
+		}
+		sky[k] = alcUnpackSky(texel[k]);
+		texel[k].w = abs(texel[k].w);
+		gMax = max(gMax, texel[k].w);
+		entryMax = max(entryMax, texel[k].z);
+	}
+	if (!touched) {
+		trace.kind = 0;
+		trace.g = 1.0;
+		trace.sky = viewDirection;
+		trace.entry = 0.0;
+		return true;
+	}
+	float second = 0.0;
+	for (int row = 0; row < 4; ++row) {
+		for (int k = 0; k < 2; ++k) {
+			second = max(second, length(sky[row * 4 + k] - 2.0 * sky[row * 4 + k + 1] + sky[row * 4 + k + 2]));
+			second = max(second, length(sky[k * 4 + row] - 2.0 * sky[(k + 1) * 4 + row] + sky[(k + 2) * 4 + row]));
+		}
+	}
+	float gSecond = 0.0;
+	float entrySecond = 0.0;
+	for (int row = 0; row < 4; ++row) {
+		for (int k = 0; k < 2; ++k) {
+			gSecond = max(gSecond, abs(texel[row * 4 + k].w - 2.0 * texel[row * 4 + k + 1].w + texel[row * 4 + k + 2].w));
+			gSecond = max(gSecond, abs(texel[k * 4 + row].w - 2.0 * texel[(k + 1) * 4 + row].w + texel[(k + 2) * 4 + row].w));
+			entrySecond = max(entrySecond, abs(texel[row * 4 + k].z - 2.0 * texel[row * 4 + k + 1].z + texel[row * 4 + k + 2].z));
+			entrySecond = max(entrySecond, abs(texel[k * 4 + row].z - 2.0 * texel[(k + 1) * 4 + row].z + texel[(k + 2) * 4 + row].z));
+		}
+	}
+	// Where the entry map exists (pass 4) the entry depth is traced exactly for every pixel, so its smoothness over the
+	// map is not needed.
+	bool entrySmooth = warp_grid.x > 3.5 || !(entrySecond > 0.01 * entryMax + 1.0);
+	if (gSecond > 0.01 * gMax * max(1.0, warp_grid.w) || !entrySmooth) {
+		return false;
+	}
+	bool cubic = second * pixelsPerRadian > warp_grid.w;
+	if (cubic) {
+		if (second * pixelsPerRadian > 4.0 * warp_grid.w) {
+			return false;
+		}
+		float third = 0.0;
+		for (int row = 0; row < 4; ++row) {
+			third = max(third, length(sky[row * 4 + 3] - 3.0 * sky[row * 4 + 2] + 3.0 * sky[row * 4 + 1] - sky[row * 4]));
+			third = max(third, length(sky[12 + row] - 3.0 * sky[8 + row] + 3.0 * sky[4 + row] - sky[row]));
+		}
+		if (third * pixelsPerRadian > warp_grid.w) {
+			return false;
+		}
+	}
+	trace.kind = 1;
+	if (cubic) {
+		vec4 wx = alcCubicWeights(fraction.x);
+		vec4 wy = alcCubicWeights(fraction.y);
+		vec3 skyMixed = vec3(0.0);
+		vec2 gEntry = vec2(0.0);
+		for (int y = 0; y < 4; ++y) {
+			skyMixed += (sky[y * 4] * wx.x + sky[y * 4 + 1] * wx.y + sky[y * 4 + 2] * wx.z + sky[y * 4 + 3] * wx.w) * wy[y];
+			gEntry += (vec2(texel[y * 4].w, texel[y * 4].z) * wx.x + vec2(texel[y * 4 + 1].w, texel[y * 4 + 1].z) * wx.y +
+				vec2(texel[y * 4 + 2].w, texel[y * 4 + 2].z) * wx.z + vec2(texel[y * 4 + 3].w, texel[y * 4 + 3].z) * wx.w) * wy[y];
+		}
+		trace.g = max(gEntry.x, 1.0e-6);
+		trace.sky = normalize(skyMixed);
+		trace.entry = gEntry.y;
+		return true;
+	}
+	vec4 mixed = mix(mix(texel[5], texel[6], fraction.x), mix(texel[9], texel[10], fraction.x), fraction.y);
+	trace.g = mixed.w;
+	trace.sky = normalize(mix(mix(sky[5], sky[6], fraction.x), mix(sky[9], sky[10], fraction.x), fraction.y));
+	trace.entry = mixed.z;
+	return true;
+}
+
+vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
+{
+	// Screen-space derivatives must be taken before any per-pixel branch.
+	vec2 scale = vec2(dFdx(warpViewRay.x), dFdy(warpViewRay.y)) * screenSize;
+	float pixelsPerRadian = length(warpViewRay) / max(abs(dFdx(warpViewRay.x)), 1.0e-9);
+	vec2 dUVx = dFdx(screenUV) - dFdx(warpViewRay.xy) / scale;
+	vec2 dUVy = dFdy(screenUV) - dFdy(warpViewRay.xy) / scale;
+	vec3 viewDirection = normalize(warpViewRay);
+	if (warp_grid.x > 2.5 && warp_grid.x < 3.5) {
+		// Entry map: the view depth at which this ray first reaches the field, w = 1 where it does.
+		AlcTrace reached = alcTrace(viewDirection, true);
+		return reached.kind == 0 ? vec4(0.0) : vec4(reached.entry * viewDirection.z, 0.0, 0.0, 1.0);
+	}
+	if (warp_grid.x < 1.5) {
+		AlcTrace written = alcTrace(viewDirection, false);
+		if (warp_grid.x > 0.5) {
+			return alcPackTrace(written);
+		}
+		alcEntryDepth = written.entry * viewDirection.z;
+		vec3 dWrittenX = dFdx(written.sky);
+		vec3 dWrittenY = dFdy(written.sky);
+		return alcShade(written, screenUV, scale, dWrittenX, dWrittenY, dUVx, dUVy, true);
+	}
+	AlcTrace trace;
+	bool fromMap = alcReadLensMap(viewDirection, vec2(fragTexCoord.x, 1.0 - fragTexCoord.y), pixelsPerRadian, trace);
+	if (!fromMap) {
+		trace = alcTrace(viewDirection, false);
+	}
+	alcEntryDepth = trace.entry * viewDirection.z;
+	if (warp_grid.x > 3.5 && fromMap) {
+		// The entry map of the emitters that straddle the field is traced exactly, one ray per pixel. The lens map
+		// interpolates the entry, so the depth this pass writes is traced the same way to match it. A pixel that
+		// the map did not serve was traced in full above, which gives the same entry.
+		AlcTrace reached = alcTrace(viewDirection, true);
+		alcEntryDepth = reached.entry * viewDirection.z;
+	}
+	vec3 dSkyX = dFdx(trace.sky);
+	vec3 dSkyY = dFdy(trace.sky);
+	return alcShade(trace, screenUV, scale, dSkyX, dSkyY, dUVx, dUVy, true);
+}
+
+#endif // FLAG_ALCUBIERRE
 
 void main()
 {
-	vec2 depthCoord = vec2(gl_FragCoord.x / window_width, gl_FragCoord.y / window_height);
+	vec2 screenSize = vec2(window_width, window_height);
+	vec2 depthCoord = gl_FragCoord.xy / screenSize;
+#ifdef FLAG_ALCUBIERRE
+	gl_FragDepth = gl_FragCoord.z;
+	if (warp_bubble > 0.5) {
+		fragOut0 = renderWarpBubble(depthCoord, screenSize);
+		if (warp_grid.x < 0.5 || (warp_grid.x > 1.5 && warp_grid.x < 2.5) || warp_grid.x > 3.5) {
+			// The depth test sees the lens at the depth where its ray first reaches the field, so scene geometry
+			// nearer than that point, pixel by pixel, is left alone. It is never nearer than the carrying plane.
+			float depth = max(alcEntryDepth, warp_misc.x);
+			float ndc = (warpProj.y - warpProj.x * depth) / depth;
+#ifdef VULKAN
+			gl_FragDepth = clamp(ndc, 0.0, 1.0);
+#else
+			gl_FragDepth = clamp(ndc * 0.5 + 0.5, 0.0, 1.0);
+#endif
+		}
+		return;
+	}
+#endif
 	vec4 fragmentColor = texture(baseMap, fragTexCoord.xyz) * fragColor.a;
 	vec2 distortion = texture(distMap, fragTexCoord.xy+vec2(0.0, fragOffset)).rg;
 	float alpha = clamp(dot(fragmentColor.rgb,vec3(0.3333))*10.0,0.0,1.0);

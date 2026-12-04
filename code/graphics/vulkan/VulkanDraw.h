@@ -268,7 +268,12 @@ class VulkanDrawManager {
 	void setDistMapOverride(vk::DescriptorImageInfo info);
 
 	/**
-	 * @brief Clear distortion texture overrides (bindings 5 and 6, reverts to fallback)
+	 * @brief Set the environment cubemap read by Alcubierre bubble lensing (Global set, binding 3)
+	 */
+	void setEnvMapOverride(vk::DescriptorImageInfo info);
+
+	/**
+	 * @brief Clear distortion texture overrides (bindings 5 and 6, and the environment cubemap; reverts to fallback)
 	 */
 	void clearDistortionOverrides();
 
@@ -495,6 +500,7 @@ class VulkanDrawManager {
 	vk::DescriptorSet m_cachedGlobalSet = nullptr;
 	bool m_globalSetDirty = true;
 	bool m_cachedGlobalHadShadow = false; // shadow-init state the cached set was built with
+	vk::ImageView m_cachedGlobalEnvView;  // environment cubemap view the cached set was built with
 
 	// ---- Material (Set 1) previous-set memoization ----
 	// Reuse the previous draw's Material set when EVERY input is unchanged
@@ -514,11 +520,12 @@ class VulkanDrawManager {
 		vk::DescriptorImageInfo depthInfo;
 		vk::DescriptorImageInfo sceneColorInfo;
 		vk::DescriptorImageInfo distMapInfo;
-		// Pending Material UBOs (index 0 = ModelData, 1 = DecalGlobals)
-		int uboHandle[2] = {-1, -1};
-		vk::DeviceSize uboOffset[2] = {0, 0};
-		vk::DeviceSize uboSize[2] = {0, 0};
-		bool uboValid[2] = {false, false};
+		// Pending Material UBOs (index 0 = ModelData, 1 = DecalGlobals, 2 = ModelWarp)
+		static constexpr int NUM_MATERIAL_UBOS = 3;
+		int uboHandle[NUM_MATERIAL_UBOS] = {-1, -1, -1};
+		vk::DeviceSize uboOffset[NUM_MATERIAL_UBOS] = {0, 0, 0};
+		vk::DeviceSize uboSize[NUM_MATERIAL_UBOS] = {0, 0, 0};
+		bool uboValid[NUM_MATERIAL_UBOS] = {false, false, false};
 
 		static bool imgEq(const vk::DescriptorImageInfo& a, const vk::DescriptorImageInfo& b)
 		{
@@ -529,7 +536,7 @@ class VulkanDrawManager {
 			for (int i = 0; i < 7; ++i) {
 				if (texHandles[i] != o.texHandles[i]) return false;
 			}
-			for (int i = 0; i < 2; ++i) {
+			for (int i = 0; i < NUM_MATERIAL_UBOS; ++i) {
 				if (uboHandle[i] != o.uboHandle[i] || uboOffset[i] != o.uboOffset[i] ||
 				    uboSize[i] != o.uboSize[i] || uboValid[i] != o.uboValid[i]) return false;
 			}
@@ -607,6 +614,7 @@ class VulkanDrawManager {
 	vk::DescriptorImageInfo m_depthTextureInfo; // binding 4: depth/position for soft particles
 	vk::DescriptorImageInfo m_sceneColorInfo;   // binding 5: scene color for distortion
 	vk::DescriptorImageInfo m_distMapInfo;      // binding 6: distortion map
+	vk::DescriptorImageInfo m_envMapInfo;       // Global set binding 3 while an Alcubierre bubble is drawn
 
 	// Pre-built sphere mesh for draw_sphere / deferred light volumes
 	gr_buffer_handle m_sphereVBO;

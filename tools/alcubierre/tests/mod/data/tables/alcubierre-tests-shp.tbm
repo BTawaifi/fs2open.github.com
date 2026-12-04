@@ -1,0 +1,66 @@
+#Ship Classes
+
+$Name: GTF Ulysses
++nocreate
+$Warpin type: Alcubierre
+$Warpin Start Sound: alcubierre_charge
+$Warpin End Sound: alcubierre_release
+$Warpout type: Alcubierre
+$Warpout Start Sound: alcubierre_charge
+$Warpout End Sound: alcubierre_release
+
+$Name: GTF Hercules
++nocreate
+$Warpin type: Alcubierre
+$Warpin Start Sound: alcubierre_charge
+$Warpin End Sound: alcubierre_release
+$Warpout type: Alcubierre
+$Warpout Start Sound: alcubierre_charge
+$Warpout End Sound: alcubierre_release
+
+$Name: GTD Orion
++nocreate
+$Warpin type: Alcubierre
+$Warpin Start Sound: alcubierre_charge
+$Warpin End Sound: alcubierre_release
+$Warpout type: Alcubierre
+$Warpout Start Sound: alcubierre_charge
+$Warpout End Sound: alcubierre_release
+$Alcubierre Buffer: YES
++Capacity: 5000
++Duration: 5
++Energy Drain: 20
++Lockout: 25
+
+$Name: GTD Hecate
++nocreate
+$Warpin type: Alcubierre
+$Warpin Start Sound: alcubierre_charge
+$Warpin End Sound: alcubierre_release
+$Warpout type: Alcubierre
+$Warpout Start Sound: alcubierre_charge
+$Warpout End Sound: alcubierre_release
+
+$Name: GTC Fenris
++nocreate
+$Warpin type: Alcubierre
+$Warpin Start Sound: alcubierre_charge
+$Warpin End Sound: alcubierre_release
+$Warpout type: Alcubierre
+$Warpout Start Sound: alcubierre_charge
+$Warpout End Sound: alcubierre_release
+$Alcubierre Buffer: YES
++Capacity: 400
++Duration: 5
++Energy Drain: 20
++Lockout: 25
+
+$Name: GTFr Poseidon
++nocreate
+$Alcubierre Buffer: YES
++Capacity: 0.05
++Duration: 5
++Energy Drain: 20
++Lockout: 25
+
+#End

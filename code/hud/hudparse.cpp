@@ -157,7 +157,7 @@ static auto RearmTimerOption __UNUSED = options::OptionBuilder<bool>("HUD.RearmT
 	.finish();
 
 //WARNING: If you add gauges to this array, make sure to bump Num_builtin_gauges!
-const int Num_builtin_gauges = 42;
+const int Num_builtin_gauges = 43;
 static int Builtin_gauges[Num_builtin_gauges] = {
 	HUD_OBJECT_MESSAGES,
 	HUD_OBJECT_TRAINING_MESSAGES,
@@ -200,7 +200,8 @@ static int Builtin_gauges[Num_builtin_gauges] = {
 	HUD_OBJECT_MISSILE_TRI,
 	HUD_OBJECT_KILLS,
 	HUD_OBJECT_FIXED_MESSAGES,
-	HUD_OBJECT_ETS_RETAIL
+	HUD_OBJECT_ETS_RETAIL,
+	HUD_OBJECT_ALCUBIERRE_BUFFER
 };
 
 Legacy_HUD_gauge_pair Legacy_HUD_gauges[NUM_HUD_GAUGES] =
@@ -302,7 +303,8 @@ flag_def_list Hud_gauge_types[] = {
 	{ "Hardpoints",			HUD_OBJECT_HARDPOINTS,			0},		// Not in legacy list
 	{ "Primary weapons",	HUD_OBJECT_PRIMARY_WEAPONS,		0},		// Not in legacy list
 	{ "Secondary weapons",	HUD_OBJECT_SECONDARY_WEAPONS,	0},		// Not in legacy list
-	{ "Scripting",			HUD_OBJECT_SCRIPTING,			0}		// Not in legacy list
+	{ "Scripting",			HUD_OBJECT_SCRIPTING,			0},		// Not in legacy list
+	{ "Metric buffer",		HUD_OBJECT_ALCUBIERRE_BUFFER,	0}		// Not in legacy list
 };
 int Num_hud_gauge_types = sizeof(Hud_gauge_types)/sizeof(flag_def_list);
 
@@ -1292,6 +1294,9 @@ int parse_gauge_type()
 
 	if ( optional_string("+Scripted Gauge:") )
 		return HUD_OBJECT_SCRIPTING;
+
+	if ( optional_string("+Metric Buffer:") )
+		return HUD_OBJECT_ALCUBIERRE_BUFFER;
 	
 	return -1;
 }
@@ -1469,6 +1474,9 @@ void load_gauge(int gauge, gauge_settings* settings)
 		break;
 	case HUD_OBJECT_SCRIPTING:
 		load_gauge_scripting(settings);
+		break;
+	case HUD_OBJECT_ALCUBIERRE_BUFFER:
+		load_gauge_alcubierre_buffer(settings);
 		break;
 	default:
 		// It's either -1, indicating we're ignoring a parse error, or it's a coding error.
@@ -5590,6 +5598,25 @@ void load_gauge_warhead_count(gauge_settings* settings)
 	hud_gauge->initMaxSymbols(max_icons);
 	hud_gauge->initMaxColumns(max_columns);
 	hud_gauge->initTextAlign(alignment);
+
+	gauge_assign_common(settings, std::move(hud_gauge));
+}
+
+// The static metric buffer gauge (MODEL.md section 13): two lines of text, drawn only for a ship class with a buffer.
+void load_gauge_alcubierre_buffer(gauge_settings* settings)
+{
+	settings->origin[0] = 0.5f;
+	settings->origin[1] = 0.0f;
+
+	if (gr_screen.res == GR_640) {
+		settings->offset[0] = -85;
+		settings->offset[1] = 70;
+	} else {
+		settings->offset[0] = -105;
+		settings->offset[1] = 112;
+	}
+
+	auto hud_gauge = gauge_load_common<HudGaugeAlcubierreBuffer>(settings);
 
 	gauge_assign_common(settings, std::move(hud_gauge));
 }

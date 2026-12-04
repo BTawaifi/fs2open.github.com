@@ -1,0 +1,414 @@
+#Mission Info
+
+$Version: 0.10
+$Name: XSTR("Alcubierre Warp Showcase: Nebula", -1)
+$Author: FreeSpace Open mod example
+$Created: 12/01/26 at 00:00:00
+$Modified: 12/01/26 at 00:00:00
+$Notes:
+The nebula part of the Alcubierre showcase: a full nebula, with a ship that jumps out next to one that does not.
+The camera is taken from you.
+$End Notes:
+
+$Mission Desc:
+ XSTR("The Alcubierre warp drive in a full nebula.", -1)
+$end_multi_text
+
++Game Type Flags: 1
++Flags: 1028
++NebAwacs: 6000.000000
+$AI Profile: FS2 RETAIL
+
+#Command Briefing
+
+#Briefing
+$start_briefing
+$num_stages: 1
+
+$start_stage
+$multi_text
+XSTR("An Alcubierre drive does not push a ship through space. It bends space: space ahead of a bubble is compressed and space behind it is stretched, so the ship sits at rest inside a bubble that the field carries along. Light speed in this mission is 2000 units per second and a jump peaks at twice that, so the bubble outruns light.
+
+Everything you will see is computed from that one field. Stars behind the bubble are bent and change colour where their light crosses the bubble wall. The hull is drawn where its light comes from, so it appears late, stretched and shifted. Engines are off while the field carries a ship. Nothing is painted on.
+
+What to watch for: nothing at all during the 1.4 second charge, then lensing and colour shifts at departure; a capital ship passing in front of another one; a ship's image settling onto its true place after arrival; two ships jumping together. In the last part you jump yourself. Press ESC during the charge to cancel, or let it run.", -1)
+$end_multi_text
+$voice: none
+$camera_pos: 0.0, 0.0, -400.0
+$camera_orient:
+	1.0, 0.0, 0.0,
+	0.0, 1.0, 0.0,
+	0.0, 0.0, 1.0
+$camera_time: 500
+$num_lines: 0
+$num_icons: 0
+$Flags: 0
+$formula: ( true )
+$end_stage
+
+$end_briefing
+
+#Debriefing_info
+$Num stages: 0
+
+#Players
+$Starting Shipname: Alpha 1
+$Ship Choices: (
+    "GTF Hercules" 4
+)
++Weaponry Pool: (
+    "Rockeye" 100
+)
+
+#Objects
+
+$Name: Alpha 1
+$Class: GTF Hercules
+$Team: Friendly
+$Location: 0, 0, 0
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
++Subsystem: Pilot
+$Arrival Location: Hyperspace
+$Arrival Cue: ( false )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "player-start" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Scout
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: 30000, 0, 12000
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Hecate Far
+$Class: GTD Hecate
+$Team: Friendly
+$Location: 60000, 150, 22500
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 30
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Orion Near
+$Class: GTD Orion
+$Team: Friendly
+$Location: 58000, 0, 17500
+$Orientation:
+    0, 0, -1,
+    0, 1, 0,
+    1, 0, 0
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Orion Solo
+$Class: GTD Orion
+$Team: Friendly
+$Location: 90000, 0, 12000
+$Orientation:
+    0, 0, 1,
+    0, 1, 0,
+    -1, 0, 0
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Arrival
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: 120000, 0, 12450
+$Orientation:
+    0, 0, 1,
+    0, 1, 0,
+    -1, 0, 0
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Visitor
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: 150000, 0, 12450
+$Orientation:
+    0, 0, 1,
+    0, 1, 0,
+    -1, 0, 0
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Pair A
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: 179850, 0, 12800
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Pair B
+$Class: GTF Ulysses
+$Team: Friendly
+$Location: 180150, 0, 12800
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Orion Left
+$Class: GTD Orion
+$Team: Friendly
+$Location: -1000, 150, 3800
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Hecate Right
+$Class: GTD Hecate
+$Team: Friendly
+$Location: 1200, 200, 5200
+$Orientation:
+    1, 0, 0,
+    0, 1, 0,
+    0, 0, 1
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Neb Mover
+$Class: GTD Orion
+$Team: Friendly
+$Location: 209000, 0, 13800
+$Orientation:
+    0, 0, -1,
+    0, 1, 0,
+    1, 0, 0
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+$Name: Neb Control
+$Class: GTD Orion
+$Team: Friendly
+$Location: 211500, 0, 16200
+$Orientation:
+    0, 0, -1,
+    0, 1, 0,
+    1, 0, 0
+$AI Behavior: None
+$Cargo 1: XSTR("Nothing", -1)
++Initial Velocity: 0
++Initial Hull: 100
+$Arrival Location: Hyperspace
+$Arrival Cue: ( has-time-elapsed 100000 )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Determination: 10
++Flags: ( "cargo-known" "no-arrival-warp" )
++Flags2: ( )
++Respawn priority: 0
++Group: 0
++Use Table Score:
++Score: 0
+
+#Wings
+
+$Name: Alpha
+$Waves: 1
+$Wave Threshold: 0
+$Special Ship: 0
+$Arrival Location: Hyperspace
+$Arrival Cue: ( true )
+$Departure Location: Hyperspace
+$Departure Cue: ( false )
+$Ships: ( "Alpha 1" )
++Hotkey: 0
++Flags: ( )
+
+#Events
+#Goals
+#Waypoints
+#Messages
+#Reinforcements
+
+#Background bitmaps
+$Num stars: 2500
+$Ambient light level: 0
++Neb2: nbackblue1
+
++Neb2Flags: 48
+
+$Sun: SunWhite
++Angles: 0 0 180
++Scale: 1.0
+
+#Asteroid Fields
+#Music
+$Event Music: None
+$Briefing Music: None
+
+#End

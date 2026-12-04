@@ -45,6 +45,7 @@
 #include "render/3d.h"
 #include "ship/afterburner.h"
 #include "ship/ship.h"
+#include "ship/shipfx.h"
 #include "starfield/starfield.h"
 #include "tracing/tracing.h"
 #include "weapon/beam.h"
@@ -710,6 +711,16 @@ void obj_delete(int objnum)
 		mprintf(("obj_delete() called for already deleted object %d.\n", objnum));
 		return;
 	};	
+
+	if (objp->type == OBJ_SHIP) {
+		auto& ship = Ships[objp->instance];
+		if (ship.warpin_effect) {
+			ship.warpin_effect->warpAbort();
+		}
+		if (ship.warpout_effect) {
+			ship.warpout_effect->warpAbort();
+		}
+	}
 
 	// Remove all object pairs
 	obj_remove_collider(objnum);
@@ -1466,6 +1477,10 @@ void obj_move_all_post(object *objp, float frametime)
 				if ( (r == 0.0f) && (g == 0.0f) && (b == 0.0f) )
 					break;
 
+				// The Alcubierre bubble is a lens, not a light source
+				if ( fireball_is_alcubierre(objp) )
+					break;
+
 				// Make explosions cast light
 				float p = fireball_lifeleft_percent(objp);
 				if (p > 0.0f) {
@@ -1798,6 +1813,8 @@ void obj_move_all(float frametime)
 		}
 	}
 
+	shipfx_alcubierre_process(frametime);
+
 	if (!cmeasure_list.empty())
 		find_homing_object_cmeasures(cmeasure_list);	//	If any cmeasures are active, maybe steer away homing missiles
 
@@ -1920,11 +1937,11 @@ void raw_pof_render(object* obj, model_draw_list* scene) {
 	model_render_queue(&render_info, scene, Pof_objects[obj->instance].model_num, &obj->orient, &obj->pos);
 }
 
-void obj_queue_render(object* obj, model_draw_list* scene)
+bool obj_queue_render(object* obj, model_draw_list* scene)
 {
 	TRACE_SCOPE(tracing::QueueRender);
 
-	if ( obj->flags[Object::Object_Flags::Should_be_dead] ) return;
+	if ( obj->flags[Object::Object_Flags::Should_be_dead] ) return false;
 
 	if (scripting::hooks::OnObjectRender->isActive()) {
 		scripting::api::Current_scene = scene;
@@ -1940,7 +1957,7 @@ void obj_queue_render(object* obj, model_draw_list* scene)
 
 		if (skip_render) {
 			// Script said that it want's to skip rendering
-			return;
+			return true;
 		}
 	}
 
@@ -1952,7 +1969,7 @@ void obj_queue_render(object* obj, model_draw_list* scene)
 #endif
 		break;
 	case OBJ_WEAPON:
-		if ( Cmdline_dis_weapons ) return;
+		if ( Cmdline_dis_weapons ) return false;
 		weapon_render(obj, scene);
 		break;
 	case OBJ_SHIP:
@@ -2000,6 +2017,7 @@ void obj_queue_render(object* obj, model_draw_list* scene)
 	default:
 		Error( LOCATION, "Unhandled obj type %d in obj_render", obj->type );
 	}
+	return false;
 }
 
 void obj_init_all_ships_physics()

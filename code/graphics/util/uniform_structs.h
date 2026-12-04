@@ -1,6 +1,7 @@
 #pragma once
 
 #include "globalincs/pstypes.h"
+#include "ship/alcubierre_render.h"
 
 #include <cstddef>
 
@@ -147,13 +148,25 @@ struct model_uniform_data {
 	int sMiscmapIndex;
 	float alphaMult;
 	int flags;
-	float pad;
+	int warp_active;   // 1 for a draw that carries a model_warp_data block, 0 for every other draw
 
 	// Only the Vulkan shaders declare these, and they're past the end of the OpenGL block.
 	matrix4 prevModelMatrix;
 	velocity_camera_data velocity;
 	int prev_transform_stride;
 	float pad2;
+};
+
+// Hull image lattice for Alcubierre transits (MODEL.md section 6). It has its own uniform block, bound only for the
+// draws of a transiting hull; model_uniform_data::warp_active says whether a draw has one.
+struct model_warp_data {
+	vec4 warp_center;
+	vec4 warp_right;   // xyz, w = lattice size X
+	vec4 warp_up;      // xyz, w = lattice size Y
+	vec4 warp_forward; // xyz, w = lattice size Z
+	vec4 warp_box_min;
+	vec4 warp_box_max;
+	vec4 warp_lattice[ALCUBIERRE_LATTICE_MAX];
 };
 
 const size_t model_uniform_data_size = sizeof(model_uniform_data);
@@ -443,7 +456,7 @@ struct effect_data {
 	int srgb;
 	int blend_alpha;
 
-	float pad[1];
+	int layer_filter;
 
 	// Past the end of the OpenGL block
 	velocity_camera_data velocity;
@@ -455,7 +468,24 @@ struct effect_distort_data {
 	float window_height;
 	float use_offset;
 
-	float pad[1];
+	float warp_bubble;
+
+	// Alcubierre bubble, in view space (MODEL.md sections 4 and 6). Only read when warp_bubble > 0.5.
+	vec4 warp_anchor;  // xyz field-frame origin, w bubble radius
+	vec4 warp_heading; // xyz, w light speed
+	vec4 warp_right;   // xyz, w history window
+	vec4 warp_up;      // xyz, w 1 for arrival
+	vec4 warp_clock;   // x bubble time, y lead time, z leg time, w peak speed
+	vec4 warp_view_x;  // the camera's view axes in world coordinates (view space to environment map space)
+	vec4 warp_view_y;
+	vec4 warp_view_z;
+	vec4 warp_misc;    // x depth plane, y 1 for a reduced lens effort, z 1 when the environment cubemap is bound
+	vec4 warp_grid;    // x lens pass (0 every pixel traced, 1 write the lens map, 2 read it); y, z lens map size; w smoothness tolerance in pixels
+	// Static metric buffer of a braced defender that overlaps this bubble (MODEL.md section 13); warp_buf_a.x == 0: none.
+	vec4 warp_buf_a;   // x defender bubble radius, y hull radius, z strength, w age of the oldest history sample in seconds
+	vec4 warp_buf_b;   // x bubble clock of the turn-on, y of the turn-off, z extra radius of the capsule test, w 1 when the flow is negligible
+	vec4 warp_buf_c[32]; // xyz defender centre at bubble clock - age[k], relative to the field-frame origin; w matched flow along the heading
+	vec4 warp_buf_t;     // x age in seconds of the last of the fine samples (the first 20 are equally spaced from age 0 to it, the other 12 up to warp_buf_a.w)
 };
 
 struct batched_data {
@@ -463,7 +493,9 @@ struct batched_data {
 
 	float intensity;
 
-	float pad[3];
+	float layer_filter;   // 0, 1 or 2 (material::set_layer_filter)
+	float layer_width;    // size of the render area, for reading the entry map
+	float layer_height;
 
 	// Past the end of the OpenGL block
 	velocity_camera_data velocity;

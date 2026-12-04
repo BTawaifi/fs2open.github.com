@@ -9,6 +9,7 @@
 #include "backends/imgui_impl_vulkan.h"
 #include "graphics/2d.h"
 #include "graphics/matrix.h"
+#include "graphics/render_target_return.h"
 #include "lighting/lighting.h"
 
 extern float flFrametime;
@@ -633,6 +634,7 @@ void VulkanRenderer::restoreSceneDepth()
 
 void VulkanRenderer::beginRenderTarget(tcache_slot_vulkan* ts, int face)
 {
+	m_renderTargetReturnsToScene = Render_target_returns_to_scene;
 	// End current render pass (swap chain or previous RT face)
 	m_currentCommandBuffer.endRenderPass();
 
@@ -669,6 +671,8 @@ void VulkanRenderer::endRenderTarget(tcache_slot_vulkan* ts)
 	// End the RT render pass (finalLayout transitions mip 0 to eShaderReadOnlyOptimal)
 	m_currentCommandBuffer.endRenderPass();
 	m_renderTargetActive = false;
+	const bool returnToScene = m_renderTargetReturnsToScene;
+	m_renderTargetReturnsToScene = false;
 
 	// Render passes only ever draw into mip 0 (each face's framebuffer is a
 	// single-mip view), so higher mips are otherwise left uninitialized.
@@ -694,7 +698,11 @@ void VulkanRenderer::endRenderTarget(tcache_slot_vulkan* ts)
 		vulkan_generate_mipmap_chain(m_currentCommandBuffer, ts->image, ts->width, ts->height, ts->mipLevels, layers);
 	}
 
-	resumeSwapChainPass();
+	if (returnToScene) {
+		resumeScenePassAfterDepthCopy();
+	} else {
+		resumeSwapChainPass();
+	}
 }
 
 void VulkanRenderer::resumeSwapChainPass()

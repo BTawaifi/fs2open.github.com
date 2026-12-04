@@ -90,6 +90,7 @@ layout (std140) uniform modelData {
 	float alphaMult;
 
 	int flags;
+	int warpActive;
 };
 
 in VertexOutput {
@@ -102,6 +103,7 @@ in VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
+	vec2 warpData;
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -122,6 +124,7 @@ out VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
+	vec2 warpData;
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -163,6 +166,7 @@ out VertexOutput {
 				vertOut.position = vertIn[vert].position;
 				vertOut.normal = vertIn[vert].normal;
 				vertOut.texCoord = vertIn[vert].texCoord;
+				vertOut.warpData = vertIn[vert].warpData;
 
                 #prereplace IF_FLAG MODEL_SDR_FLAG_NORMAL
                 	vertOut.tangentMatrix = vertIn[vert].tangentMatrix;
