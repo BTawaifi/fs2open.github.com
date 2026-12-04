@@ -342,18 +342,10 @@ const std::shared_ptr<Hook<>> OnDebrisDeath = Hook<>::Factory(
 	});
 
 const std::shared_ptr<Hook<SubsystemDeathConditions>> OnSubsystemDestroyed = Hook<SubsystemDeathConditions>::Factory("On Subsystem Destroyed",
-	"Called after subsystem destruction is registered in the mission log and ship state, before model blow-off.",
+	"Called when a subsystem is destroyed.",
 	{
 		{"Ship", "ship", "The ship that held the subsystem."},
 		{"Subsystem", "subsystem", "The subsystem that has been destroyed."},
-	});
-
-const std::shared_ptr<Hook<SubsystemDeathConditions>> OnSubsystemDestroying = Hook<SubsystemDeathConditions>::Factory("On Subsystem Destroying",
-	"Called before local subsystem destruction commits, when Alcubierre interfaces are enabled. "
-	"Restoring positive hitpoints prevents destruction. In multiplayer only the host can run this hook.",
-	{
-		{"Ship", "ship", "The ship that holds the subsystem."},
-		{"Subsystem", "subsystem", "The subsystem about to be destroyed."},
 	});
 
 const std::shared_ptr<Hook<ShipDepartConditions>> OnShipDepart = Hook<ShipDepartConditions>::Factory("On Ship Depart",
@@ -574,7 +566,7 @@ const std::shared_ptr<Hook<ShipDamageConditions>> OnShipDamage = Hook<ShipDamage
 		{"Target", "ship", "The ship that took the damage."},
 		{"Source", "object", "The weapon, beam, shockwave, or other object that caused the damage. Could be nil."},
 		{"Attacker", "object", "The source ship or parent object, if available."},
-		{"SourceKind", "string", "NON_BEAM_WEAPON, BEAM, SHOCKWAVE, COLLISION, EXPLOSION, WARP_TIDE, WASH, SELF (the ship damaged itself, such as a self-destruct), or OTHER."},
+		{"SourceKind", "string", "NON_BEAM_WEAPON, BEAM, SHOCKWAVE, COLLISION, EXPLOSION, WASH, SELF (the ship damaged itself, such as a self-destruct), or OTHER."},
 		{"DamageType", "string", "The damage type, or UNKNOWN if none is defined."},
 		{"ShieldDamage", "number", "Actual total shield strength removed by this damage application."},
 		{"HullDamage", "number", "Actual hull strength removed, clamped to the target's remaining hull."},

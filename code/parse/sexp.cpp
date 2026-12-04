@@ -5909,25 +5909,15 @@ const char *special_subsystem_string(ProcessSubsystemType type)
  * If any of the booleans are true, ss will be nullptr.
  */
 template <typename Function>
-bool process_ship_subsystems(const ship_registry_entry *ship_entry, bool allow_generic_subsystems, int node, bool iterate_nodes, const char *sexp_operator_name, Function f)
+void process_ship_subsystems(const ship_registry_entry *ship_entry, bool allow_generic_subsystems, int node, bool iterate_nodes, const char *sexp_operator_name, Function f)
 {
 	Assertion(sexp_operator_name, "sexp_operator_name must not be null!");
 	if (node < 0)
-		return false;
+		return;
 
 	if (!ship_entry || !ship_entry->has_shipp())
-		return false;
+		return;
 	auto shipp = ship_entry->shipp();
-	const object_h target(ship_entry->objp());
-	const auto generation = ship_subsystem_generation(shipp);
-	const auto still_valid = [&] {
-		const auto* live = target.objp_or_null();
-		return live && live->type == OBJ_SHIP && !live->flags[Object::Object_Flags::Should_be_dead] &&
-			ship_subsystem_generation(shipp) == generation;
-	};
-	if (!still_valid()) {
-		return false;
-	}
 
 	// handle the subsystem node(s)
 	for (int n = node; n >= 0; n = CDR(n))
@@ -5961,11 +5951,8 @@ bool process_ship_subsystems(const ship_registry_entry *ship_entry, bool allow_g
 					// search through all subsystems
 					for (auto ss : list_range(&shipp->subsys_list))
 					{
-						if (generic_type == SUBSYSTEM_ALL || generic_type == ss->system_info->type) {
+						if (generic_type == SUBSYSTEM_ALL || generic_type == ss->system_info->type)
 							f(ProcessSubsystemType::SUBSYSTEM, ss);
-							if (!still_valid())
-								return false;
-						}
 					}
 				}
 				else
@@ -5982,15 +5969,10 @@ bool process_ship_subsystems(const ship_registry_entry *ship_entry, bool allow_g
 			}
 		}
 
-		if (!still_valid()) {
-			return false;
-		}
-
 		// some operators have only one subsystem node
 		if (!iterate_nodes)
 			break;
 	}
-	return true;
 }
 
 // ----------------------------------------------------------------------------------- 
@@ -15937,7 +15919,7 @@ void sexp_end_campaign(int n)
 	}
 }
 
-static bool set_subsys_strength_and_maybe_ancestors(ship *shipp, ship_subsys *ss, polymodel *pm, const int *assign_percent, const int *repair_percent, const int *sabotage_percent, bool do_submodel_repair, bool repair_ancestors)
+void set_subsys_strength_and_maybe_ancestors(ship *shipp, ship_subsys *ss, polymodel *pm, const int *assign_percent, const int *repair_percent, const int *sabotage_percent, bool do_submodel_repair, bool repair_ancestors)
 {
 	Assertion(shipp != nullptr && ss != nullptr, "Ship and subsys must not be null!");
 	Assertion(assign_percent != nullptr || repair_percent != nullptr || sabotage_percent != nullptr, "Either assign_percent or repair_percent or sabotage_percent must not be null!");
@@ -15957,8 +15939,8 @@ static bool set_subsys_strength_and_maybe_ancestors(ship *shipp, ship_subsys *ss
 		ss->current_hits = ss->max_hits * ((float)percentage / 100.0f);
 
 		// maybe blow up subsys
-		if (ss->current_hits <= 0 && !originally_zero && !do_subobj_destroyed_stuff(shipp, ss, nullptr))
-			return false;
+		if (ss->current_hits <= 0 && !originally_zero)
+			do_subobj_destroyed_stuff(shipp, ss, nullptr);
 	}
 	else if (repair_percent != nullptr)
 	{
@@ -15983,11 +15965,11 @@ static bool set_subsys_strength_and_maybe_ancestors(ship *shipp, ship_subsys *ss
 			ss->current_hits = 0.0f;
 
 		// maybe blow up subsys
-		if (ss->current_hits <= 0 && !originally_zero && !do_subobj_destroyed_stuff(shipp, ss, nullptr))
-			return false;
+		if (ss->current_hits <= 0 && !originally_zero)
+			do_subobj_destroyed_stuff(shipp, ss, nullptr);
 	}
 	else
-		return true;
+		return;
 
 	// and now see if we are repairing from zero
 	if (originally_zero && ss->current_hits > 0 && do_submodel_repair)
@@ -16021,7 +16003,7 @@ static bool set_subsys_strength_and_maybe_ancestors(ship *shipp, ship_subsys *ss
 						if (parent_destroyed)
 						{
 							// ...repair the parent in the same way
-							return set_subsys_strength_and_maybe_ancestors(shipp, parent_ss, pm, assign_percent, repair_percent, sabotage_percent, do_submodel_repair, repair_ancestors);
+							set_subsys_strength_and_maybe_ancestors(shipp, parent_ss, pm, assign_percent, repair_percent, sabotage_percent, do_submodel_repair, repair_ancestors);
 						}
 
 						// only one parent
@@ -16031,7 +16013,6 @@ static bool set_subsys_strength_and_maybe_ancestors(ship *shipp, ship_subsys *ss
 			}
 		}
 	}
-	return true;
 }
 
 /**
@@ -16068,7 +16049,7 @@ void sexp_sabotage_subsystem(int n)
 	bool any_subsystem = false;
 
 	// process the single subsystem, which could be hull, sim hull, or a generic type like <all engines>
-	const bool subsystems_valid = process_ship_subsystems(ship_entry, true, subsystem_node, false, "sabotage-subsystem", [&](ProcessSubsystemType type, ship_subsys *ss) {
+	process_ship_subsystems(ship_entry, true, subsystem_node, false, "sabotage-subsystem", [&](ProcessSubsystemType type, ship_subsys *ss) {
 		if (type == ProcessSubsystemType::HULL) {
 			float ihs;
 			auto objp = ship_entry->objp();
@@ -16098,7 +16079,7 @@ void sexp_sabotage_subsystem(int n)
 	});
 
 	// recalculate when done
-	if (subsystems_valid && any_subsystem)
+	if (any_subsystem)
 		ship_recalc_subsys_strength(shipp);
 }
 
@@ -16145,7 +16126,7 @@ void sexp_repair_subsystem(int n)
 	bool any_subsystem = false;
 
 	// process the single subsystem, which could be hull, sim hull, or a generic type like <all engines>
-	const bool subsystems_valid = process_ship_subsystems(ship_entry, true, subsystem_node, false, "repair-subsystem", [&](ProcessSubsystemType type, ship_subsys *ss) {
+	process_ship_subsystems(ship_entry, true, subsystem_node, false, "repair-subsystem", [&](ProcessSubsystemType type, ship_subsys *ss) {
 		if (type == ProcessSubsystemType::HULL) {
 			float ihs;
 			auto objp = ship_entry->objp();
@@ -16177,7 +16158,7 @@ void sexp_repair_subsystem(int n)
 	});
 
 	// recalculate when done
-	if (subsystems_valid && any_subsystem)
+	if (any_subsystem)
 		ship_recalc_subsys_strength(shipp);
 }
 
@@ -16224,7 +16205,7 @@ void sexp_set_subsystem_strength(int n)
 	bool any_subsystem = false;
 
 	// process the single subsystem, which could be hull, sim hull, or a generic type like <all engines>
-	const bool subsystems_valid = process_ship_subsystems(ship_entry, true, subsystem_node, false, "set-subsystem-strength", [&](ProcessSubsystemType type, ship_subsys *ss) {
+	process_ship_subsystems(ship_entry, true, subsystem_node, false, "set-subsystem-strength", [&](ProcessSubsystemType type, ship_subsys *ss) {
 		if (type == ProcessSubsystemType::HULL) {
 			float ihs;
 			auto objp = ship_entry->objp();
@@ -16253,7 +16234,7 @@ void sexp_set_subsystem_strength(int n)
 	});
 
 	// recalculate when done
-	if (subsystems_valid && any_subsystem)
+	if (any_subsystem)
 		ship_recalc_subsys_strength(shipp);
 }
 
@@ -16266,21 +16247,29 @@ void sexp_destroy_subsys_instantly(int n)
 	auto shipp = ship_entry->shipp();
 	n = CDR(n);
 
-	SCP_vector<int> committed;
-	const bool replicate = MULTIPLAYER_MASTER;
+	if (MULTIPLAYER_MASTER)
+	{
+		Current_sexp_network_packet.start_callback();
+		Current_sexp_network_packet.send_ship(shipp);
+	}
+
 	bool any_subsystem = false;
 
 	// process the subsystems, which could be hull, sim hull, or a generic type like <all engines>
-	const bool subsystems_valid = process_ship_subsystems(ship_entry, true, n, true, "destroy-subsys-instantly", [&](ProcessSubsystemType type, ship_subsys *ss)
+	process_ship_subsystems(ship_entry, true, n, true, "destroy-subsys-instantly", [&](ProcessSubsystemType type, ship_subsys *ss)
 	{
 		// this sexp is only for subsystems
 		if (type == ProcessSubsystemType::SUBSYSTEM)
 		{
 			// do destruction stuff
 			ss->current_hits = 0;
-			if (!do_subobj_destroyed_stuff(shipp, ss, nullptr, true, SubsystemDestructionOrigin::Local,
-					&committed)) {
-				return;
+			do_subobj_destroyed_stuff(shipp, ss, nullptr, true);
+
+			if (MULTIPLAYER_MASTER)
+			{
+				int subsys_index = ship_get_subsys_index(ss);
+				Assert(subsys_index >= 0);
+				Current_sexp_network_packet.send_int(subsys_index);
 			}
 
 			any_subsystem = true;
@@ -16288,24 +16277,11 @@ void sexp_destroy_subsys_instantly(int n)
 	});
 
 	// recalculate when done
-	if (subsystems_valid && any_subsystem)
+	if (any_subsystem)
 		ship_recalc_subsys_strength(shipp);
 
-	// Build packets after synchronous Lua hooks finish. Only committed deaths are sent, including
-	// any child deaths, and none get an additional normal explosion packet.
-	if (replicate && subsystems_valid) {
-		// Keep related deaths in one callback when possible, leaving enough room for the
-		// packet envelope. A client-side class change invalidates the rest of that callback.
-		constexpr size_t batch_size = 64;
-		for (size_t first = 0; first < committed.size(); first += batch_size) {
-			Current_sexp_network_packet.start_callback();
-			Current_sexp_network_packet.send_ship(shipp);
-			for (size_t i = first; i < std::min(first + batch_size, committed.size()); ++i) {
-				Current_sexp_network_packet.send_int(committed[i]);
-			}
-			Current_sexp_network_packet.end_callback();
-		}
-	}
+	if (MULTIPLAYER_MASTER)
+		Current_sexp_network_packet.end_callback();
 }
 
 void multi_sexp_destroy_subsys_instantly()
@@ -16327,11 +16303,7 @@ void multi_sexp_destroy_subsys_instantly()
 
 		// do destruction stuff
 		ss->current_hits = 0;
-		if (!do_subobj_destroyed_stuff(shipp, ss, nullptr, true, SubsystemDestructionOrigin::Replicated)) {
-			// Consume remaining indices for the old subsystem list, without touching the replacement.
-			while (Current_sexp_network_packet.get_int(subsys_index)) {}
-			return;
-		}
+		do_subobj_destroyed_stuff(shipp, ss, nullptr, true);
 	}
 
 	// recalculate when done
@@ -25149,9 +25121,7 @@ void sexp_subsys_set_random(int node)
 
 			// randomize its hit points
 			rand = rand_internal(low, high);
-			if (!set_subsys_strength_and_maybe_ancestors(shipp, subsys, nullptr, &rand, nullptr, nullptr, true, true)) {
-				return;
-			}
+			set_subsys_strength_and_maybe_ancestors(shipp, subsys, nullptr, &rand, nullptr, nullptr, true, true);
 		}
 	}
 

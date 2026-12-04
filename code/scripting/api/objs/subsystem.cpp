@@ -9,7 +9,6 @@
 #include "ship_bank.h"
 #include "vecmath.h"
 #include "hud/hudtarget.h"
-#include "mod_table/mod_table.h"
 #include "ship/shiphit.h"
 #include "modelinstance.h"
 
@@ -24,19 +23,9 @@ namespace scripting {
 namespace api {
 
 ship_subsys_h::ship_subsys_h() : objh(), ss(nullptr) {}
-ship_subsys_h::ship_subsys_h(object* objp_in, ship_subsys* sub) : objh(objp_in), ss(sub)
-{
-	if (objp_in && objp_in->type == OBJ_SHIP && ss) {
-		generation = ship_subsystem_generation(&Ships[objp_in->instance]);
-	}
-}
+ship_subsys_h::ship_subsys_h(object* objp_in, ship_subsys* sub) : objh(objp_in), ss(sub) {}
 
-bool ship_subsys_h::isValid() const
-{
-	const auto* live = objh.objp_or_null();
-	return live && live->type == OBJ_SHIP && ss != nullptr &&
-		ship_subsystem_generation(&Ships[live->instance]) == generation;
-}
+bool ship_subsys_h::isValid() const { return objh.isValid() && objh.objp()->type == OBJ_SHIP && ss != nullptr; }
 
 void ship_subsys_h::serialize(lua_State* /*L*/, const scripting::ade_table_entry& /*tableEntry*/, const luacpp::LuaValue& value, ubyte* data, int& packet_size) {
 	ship_subsys_h subsys;
@@ -285,21 +274,14 @@ ADE_VIRTVAR(HitpointsLeft, l_Subsystem, "number", "Subsystem hitpoints left", "n
 
 	if(ADE_SETTING_VAR)
 	{
-		ship* shipp = &Ships[sso->objh.objp()->instance];
-		if (Enable_alcubierre_interfaces && ship_subsystem_replicated_death_in_progress(shipp, sso->ss)) {
-			// A client callback observes a committed host death. Do not temporarily repair it,
-			// restore its submodels, or reset ship physics before the notification completes.
-			return ade_set_args(L, "f", sso->ss->current_hits);
-		}
 		bool was_destroyed = (sso->ss->current_hits <= 0.0f);
 
 		//Only go down to 0 hits
 		sso->ss->current_hits = MAX(0.0f, f);
 
+		ship *shipp = &Ships[sso->objh.objp()->instance];
 		if (f <= -1.0f && sso->ss->current_hits <= 0.0f) {
-			if (!do_subobj_destroyed_stuff(shipp, sso->ss, nullptr)) {
-				return ade_set_error(L, "f", 0.0f);
-			}
+			do_subobj_destroyed_stuff(shipp, sso->ss, NULL);
 		} else if (was_destroyed && sso->ss->current_hits > 0.0f && sso->ss->max_hits > 0.0f) {
 			restore_subsystem_submodels(shipp, sso->ss);
 		}

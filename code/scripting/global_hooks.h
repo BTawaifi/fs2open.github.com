@@ -62,7 +62,6 @@ extern const std::shared_ptr<Hook<>>									OnBeamDeath;
 extern const std::shared_ptr<Hook<>>									OnAsteroidDeath;
 extern const std::shared_ptr<Hook<>>									OnDebrisDeath;
 extern const std::shared_ptr<Hook<SubsystemDeathConditions>>			OnSubsystemDestroyed;
-extern const std::shared_ptr<Hook<SubsystemDeathConditions>>			OnSubsystemDestroying;
 
 extern const std::shared_ptr<Hook<ShipDepartConditions>>				OnShipDepart;
 extern const std::shared_ptr<Hook<WeaponDeathConditions>>				OnWeaponDelete;

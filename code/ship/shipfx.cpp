@@ -5598,12 +5598,9 @@ static bool alcubierre_can_affect(const object* target)
 	}
 }
 
-static void alcubierre_damage(object* target, object* source, const vec3d& center, float damage)
+static void alcubierre_damage(object* target, object* source, float damage)
 {
 	switch (target->type) {
-		case OBJ_SHIP:
-			ship_apply_global_damage(target, source, &center, damage, -1, DamageSource::WarpTide);
-			break;
 		case OBJ_ASTEROID:
 			asteroid_hit(target, nullptr, nullptr, damage, nullptr);
 			break;
@@ -7176,7 +7173,7 @@ static void alcubierre_apply_damage(const SCP_vector<AlcubierreDamage>& damage)
 			alcubierre_logged_strain(hit.strain), alcubierre_strain_saturated(hit.strain), hit.amount, hit.lethal ? " lethal" : "",
 			target->type == OBJ_SHIP ? Ships[target->instance].ship_name : "object");
 		const float hull_before = target->hull_strength;
-		alcubierre_damage(target, source, target->pos, hit.amount);
+		alcubierre_damage(target, source, hit.amount);
 		// A lethal hit is repeated with what the hull has left until the target is dead: the kill path runs on hull <= 0. A hull
 		// that did not go down by the hit (a guardian hull, which the hit leaves at its threshold) is not hit again: every
 		// repeat would damage its subsystems and run the damage hooks once more for nothing.
@@ -7192,7 +7189,7 @@ static void alcubierre_apply_damage(const SCP_vector<AlcubierreDamage>& damage)
 			hull_last = target->hull_strength;
 			const float amount = target->hull_strength + 1.0f;
 			alcubierre_trace("tide transit %d lethal retry %d damage %.2f\n", hit.transit_id, attempt + 1, amount);
-			alcubierre_damage(target, source, target->pos, amount);
+			alcubierre_damage(target, source, amount);
 			if (auto* counters = alcubierre_perf::counters()) {
 				++counters->lethal_retries;
 			}

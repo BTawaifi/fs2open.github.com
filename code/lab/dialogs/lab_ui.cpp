@@ -1132,14 +1132,7 @@ void LabUi::build_subsystem_list(object* objp, ship* shipp) const {
 			SCP_string subsys_name;
 			sprintf(subsys_name, "%s (%i)", subsys_name_tmp, (int)subsys_index);
 
-			const object_h target(objp);
-			const auto generation = ship_subsystem_generation(shipp);
 			build_subsystem_list_entry(subsys_name, show_subsys, subsys_index, cur_subsys, objp, shipp);
-			const auto* live = target.objp_or_null();
-			if (!live || live->type != OBJ_SHIP || live->flags[Object::Object_Flags::Should_be_dead] ||
-				ship_subsystem_generation(shipp) != generation) {
-				break;
-			}
 
 			subsys_index++;
 		}

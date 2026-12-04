@@ -15801,9 +15801,7 @@ void ship_set_subsystem_strength( ship *shipp, int type, float strength )
 
 			// maybe blow up subsys
 			if (ssp->current_hits <= 0) {
-				if (!do_subobj_destroyed_stuff(shipp, ssp, nullptr)) {
-					return;
-				}
+				do_subobj_destroyed_stuff(shipp, ssp, nullptr);
 			} else if (was_destroyed) {
 				restore_subsystem_submodels(shipp, ssp);
 			}
