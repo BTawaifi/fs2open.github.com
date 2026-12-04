@@ -28,6 +28,8 @@ public:
 	void drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
 	SceneTargets& beginScene(bool clear);
 	void endScene();
+	const SwapChain::Recording* activeFrame() const noexcept { return _active ? &*_active : nullptr; }
+	std::optional<SceneTargets::WritableViews> activeSceneGeometry() const;
 	const Device& device() const noexcept { return _device; }
 	FrameUpload& transientUpload() noexcept { return _uploads; }
 	FrameDescriptors& transientDescriptors() noexcept { return _descriptors; }

@@ -54,7 +54,10 @@ ranges. A separate development pipeline now binds the real stock forward
 diffuse ModelData block, texture array and depth, with a native Windows
 pixel fixture for 16/32-bit indexed geometry, texture layers, ordered depth
 and alpha cutout. The fixture is not a stock-game start; model variants and
-the game dispatch are not yet registered.
+the game selector are not yet registered. An engine-facing callback now
+joins the native forward pipeline to the shared indexed group, bitmap and
+uniform interfaces; unsupported variants fail explicitly. Its projection
+input names the source depth convention and does not alter stock backends.
 
 Texture state now commits when the native queue accepts a command list, not
 when a copy is recorded or when the subsequent swap succeeds. Dropping a

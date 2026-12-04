@@ -130,6 +130,14 @@ DXGI_FORMAT SceneTargets::colorFormat(Color color)
 	return Formats.at(static_cast<UINT>(color));
 }
 
+SceneTargets::WritableViews SceneTargets::sceneGeometryViews(ID3D12GraphicsCommandList* list) const
+{
+	if (!list || _active != list) {
+		throw std::logic_error("D3D12 scene render targets require their active command list");
+	}
+	return {_colorHandles[static_cast<UINT>(Color::Scene)], _depthHandle, _width, _height};
+}
+
 void SceneTargets::colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const
 {
 	if (_active) {

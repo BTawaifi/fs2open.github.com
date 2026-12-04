@@ -138,6 +138,14 @@ SceneTargets& ViewportRenderer::beginScene(bool clear)
 	return *_scene;
 }
 
+std::optional<SceneTargets::WritableViews> ViewportRenderer::activeSceneGeometry() const
+{
+	if (!_active || !_sceneOpen) {
+		return std::nullopt;
+	}
+	return _scene->sceneGeometryViews(_active->commands);
+}
+
 void ViewportRenderer::endScene()
 {
 	if (!_active || !_sceneOpen) {

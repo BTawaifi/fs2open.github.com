@@ -24,6 +24,13 @@ public:
 	// Only if the calling command list was discarded and never submitted.
 	void abandonGeometry() noexcept { _active = nullptr; }
 
+	struct WritableViews {
+		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
+		UINT width, height;
+	};
+	// Only valid during the active scene pass. Use colorView/depthView
+	// after endGeometry for read-only shader descriptors.
+	WritableViews sceneGeometryViews(ID3D12GraphicsCommandList* list) const;
 	void colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
 	void depthView(D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
 	static DXGI_FORMAT colorFormat(Color color);

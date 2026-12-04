@@ -1,0 +1,50 @@
+#pragma once
+
+#include "engine_bitmaps.h"
+#include "engine_uniforms.h"
+#include "forward_model.h"
+
+#include <optional>
+
+namespace graphics::directx12 {
+
+// Development model callback for a forward scene target. The complete
+// backend must route other material families before exposing this dispatch.
+class EngineForwardModels {
+public:
+	enum class ClipDepth { OpenGL, ZeroToOne };
+	struct ShaderPair { D3D12_SHADER_BYTECODE vertex, pixel; };
+	struct Frame {
+		const SwapChain::Recording& recording;
+		FrameUpload& upload;
+		FrameDescriptors& descriptors;
+		ForwardModel::Target target;
+		DXGI_FORMAT colorFormat;
+		DXGI_FORMAT depthFormat;
+		ClipDepth sourceClipDepth;
+	};
+	using ActiveFrame = std::function<std::optional<Frame>()>;
+
+	EngineForwardModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
+		EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ActiveFrame activeFrame);
+	void install(screen& dispatch);
+
+private:
+	struct Cached {
+		vertex_layout layout;
+		ForwardModel::Format format;
+		bool hdr;
+		std::unique_ptr<ForwardModel> pipeline;
+	};
+	const ForwardModel& pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr);
+	Microsoft::WRL::ComPtr<ID3D12Device> _device;
+	BufferStore& _buffers;
+	EngineUniforms& _uniforms;
+	EngineBitmaps& _bitmaps;
+	struct ShaderStorage { std::vector<std::uint8_t> vertex, pixel; };
+	ShaderStorage _diffuse, _diffuseHdr;
+	ActiveFrame _activeFrame;
+	std::vector<Cached> _pipelines;
+};
+
+} // namespace graphics::directx12

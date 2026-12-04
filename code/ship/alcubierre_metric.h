@@ -355,10 +355,10 @@ inline double buffer_intercept_time(const Trajectory& tr, Vec3 defender_begin, V
 		const Vec3 segment = b - a;
 		const double segment_sq = dot(segment, segment);
 		const double closest = segment_sq > 0.0 ? std::clamp(-dot(a, segment) / segment_sq, 0.0, 1.0) : 0.0;
-		const Vec3 near = a + segment * closest;
+		const Vec3 nearestPoint = a + segment * closest;
 		const double span = hi - lo;
 		const double bend = acceleration_bound(lo, hi) * span * span / 8.0;
-		if (dot(near, near) >= (radius + bend) * (radius + bend)) {
+		if (dot(nearestPoint, nearestPoint) >= (radius + bend) * (radius + bend)) {
 			return -1.0;
 		}
 		const auto split = [&]() {

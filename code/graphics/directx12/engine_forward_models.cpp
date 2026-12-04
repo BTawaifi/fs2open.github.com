@@ -1,0 +1,166 @@
+#include "engine_forward_models.h"
+
+#include "bmpman/bmpman.h"
+#include "geometry.h"
+#include "graphics/material.h"
+#include "graphics/shader_types.h"
+#include "graphics/tmapper.h"
+#include "graphics/util/uniform_structs.h"
+#include "graphics/uniforms.h"
+
+namespace graphics::directx12 {
+namespace {
+
+#define MODEL_SDR_FLAG_MODE_CPP
+#include "def_files/data/effects/model_shader_flags.h"
+#undef MODEL_SDR_FLAG_MODE_CPP
+#undef SDR_FLAG
+
+using ModelData = graphics::model_uniform_data;
+static_assert(offsetof(ModelData, modelViewMatrix) == 0);
+static_assert(offsetof(ModelData, projMatrix) == 192);
+static_assert(offsetof(ModelData, textureMatrix) == 256);
+static_assert(offsetof(ModelData, color) == 320);
+static_assert(offsetof(ModelData, lights) == 336);
+static_assert(offsetof(ModelData, clip_equation) == 864);
+static_assert(offsetof(ModelData, effect_num) == 952);
+static_assert(offsetof(ModelData, sBasemapIndex) == 956);
+static_assert(offsetof(ModelData, flags) == 1048);
+static_assert(offsetof(ModelData, prevModelMatrix) == 1056);
+static_assert(offsetof(ModelData, velocity) == 1120);
+static_assert(offsetof(ModelData, prev_transform_stride) + sizeof(int) == ForwardModel::ModelDataBytes);
+
+std::vector<std::uint8_t> shaderBytes(D3D12_SHADER_BYTECODE code)
+{
+	if (!code.pShaderBytecode || code.BytecodeLength < 4 ||
+		std::memcmp(code.pShaderBytecode, "DXBC", 4) != 0) {
+		throw std::invalid_argument("Missing translated D3D12 forward model shader");
+	}
+	const auto* bytes = static_cast<const std::uint8_t*>(code.pShaderBytecode);
+	return {bytes, bytes + code.BytecodeLength};
+}
+
+void validateMaterial(const model_material& material)
+{
+	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR;
+	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
+	const auto depth = material.get_depth_mode();
+	const auto& mask = material.get_color_mask();
+	if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported) || material.get_hull_optics() ||
+		material.uses_thick_outlines() || material.is_shadow_casting() || material.get_animated_effect() >= 0 ||
+		material.get_blend_mode() != ALPHA_BLEND_NONE || material.has_buffer_blend_modes() ||
+		material.get_fill_mode() != GR_FILL_MODE_SOLID || !mask.x || !mask.y || !mask.z || !mask.w ||
+		material.get_depth_bias() || material.is_stencil_enabled() ||
+		(depth != ZBUFFER_TYPE_FULL && depth != ZBUFFER_TYPE_READ)) {
+		throw std::invalid_argument("Material requires a D3D12 model pipeline outside the opaque forward subset");
+	}
+}
+
+D3D12_SAMPLER_DESC samplerFor(const model_material& material)
+{
+	D3D12_SAMPLER_DESC sampler{};
+	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+	const auto addressing = material.get_texture_addressing();
+	switch (addressing) {
+	case TMAP_ADDRESS_WRAP: sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP; break;
+	case TMAP_ADDRESS_CLAMP: sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; break;
+	case TMAP_ADDRESS_MIRROR: sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_MIRROR; break;
+	default: throw std::invalid_argument("Unsupported native model sampler addressing");
+	}
+	sampler.AddressV = sampler.AddressW = sampler.AddressU;
+	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+	sampler.MaxAnisotropy = 1;
+	sampler.MaxLOD = D3D12_FLOAT32_MAX;
+	return sampler;
+}
+
+} // namespace
+
+EngineForwardModels::EngineForwardModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
+	EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ActiveFrame activeFrame)
+	: _device(device), _buffers(buffers), _uniforms(uniforms), _bitmaps(bitmaps),
+	  _diffuse{shaderBytes(diffuse.vertex), shaderBytes(diffuse.pixel)},
+	  _diffuseHdr{shaderBytes(diffuseHdr.vertex), shaderBytes(diffuseHdr.pixel)},
+	  _activeFrame(std::move(activeFrame))
+{
+	if (!_device || !_activeFrame) {
+		throw std::invalid_argument("Native model draws require a device and scene target provider");
+	}
+}
+
+const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr)
+{
+	for (const auto& entry : _pipelines) {
+		const auto& f = entry.format;
+		if (entry.hdr == hdr && f.color == format.color && f.depth == format.depth &&
+			f.depthWrite == format.depthWrite && f.cull == format.cull &&
+			f.frontCounterClockwise == format.frontCounterClockwise && entry.layout == mesh.layout) {
+			return *entry.pipeline;
+		}
+	}
+	constexpr UINT Attributes = (1u << VATTRIB_POSITION) | (1u << VATTRIB_TEXCOORD) |
+		(1u << VATTRIB_NORMAL) | (1u << VATTRIB_TANGENT);
+	const auto layout = describeInput(mesh.layout, Attributes);
+	if (layout.fallbackInputs || layout.rgb3Offset || layout.stride != mesh.stride || layout.inputs != Attributes) {
+		throw std::invalid_argument("Invalid indexed vertex layout for native stock forward models");
+	}
+	const auto& shaders = hdr ? _diffuseHdr : _diffuse;
+	auto native = std::make_unique<ForwardModel>(_device.Get(), format,
+		D3D12_INPUT_LAYOUT_DESC{layout.elements.data(), static_cast<UINT>(layout.elements.size())},
+		D3D12_SHADER_BYTECODE{shaders.vertex.data(), shaders.vertex.size()},
+		D3D12_SHADER_BYTECODE{shaders.pixel.data(), shaders.pixel.size()});
+	_pipelines.push_back({mesh.layout, format, hdr, std::move(native)});
+	return *_pipelines.back().pipeline;
+}
+
+void EngineForwardModels::install(screen& dispatch)
+{
+	dispatch.gf_render_model = [this](model_material* material, indexed_vertex_source* source,
+		vertex_buffer* mesh, std::size_t group) {
+		if (!material || !source || !mesh || group >= mesh->tex_buf.size()) {
+			throw std::invalid_argument("Missing native indexed model data");
+		}
+		if (!mesh->tex_buf[group].n_verts) {
+			return;
+		}
+		const auto frame = _activeFrame();
+		if (!frame) {
+			return; // No drawable, e.g. minimized.
+		}
+		validateMaterial(*material);
+		const auto map = material->get_texture_map(TM_BASE_TYPE);
+		const auto sampler = samplerFor(*material);
+		const ForwardModel::Format format{frame->colorFormat, frame->depthFormat,
+			material->get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE, FALSE,
+			material->get_depth_mode() == ZBUFFER_TYPE_FULL ? TRUE : FALSE};
+		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr());
+		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
+		// The shared model packer addresses animated frames in a logical bitmap
+		// array. Our texture table binds the selected frame as its own 1-layer
+		// native array, so rebase ONLY this draw-private snapshot.
+		const auto& texture = _bitmaps.resolve(map, false, frame->recording, frame->upload);
+		std::int32_t packedLayer = -1;
+		std::memcpy(&packedLayer, constants.cpu + offsetof(ModelData, sBasemapIndex), sizeof(packedLayer));
+		if (texture.layerCount() != 1 || packedLayer != bm_get_array_index(map)) {
+			throw std::logic_error("Native model bitmap handle disagrees with its packed layer");
+		}
+		if (frame->sourceClipDepth == ClipDepth::OpenGL) {
+			// Stage only this draw's projection: D3D12 clips Z in [0,W].
+			// Leave X, Y, W and other backends' camera matrices unchanged.
+			matrix4 projection;
+			std::memcpy(&projection, constants.cpu + offsetof(ModelData, projMatrix), sizeof(projection));
+			for (std::size_t column = 0; column != 4; ++column) {
+				auto* values = projection.a1d + column * 4;
+				values[2] = 0.5f * (values[2] + values[3]);
+			}
+			std::memcpy(constants.cpu + offsetof(ModelData, projMatrix), &projection, sizeof(projection));
+		}
+		constexpr std::int32_t NativeLayer = 0;
+		std::memcpy(constants.cpu + offsetof(ModelData, sBasemapIndex), &NativeLayer, sizeof(NativeLayer));
+		selectedPipeline.bind(frame->recording.commands, frame->descriptors, frame->upload, frame->target,
+			constants, texture, sampler);
+		recordModelPart(frame->recording.commands, _buffers, frame->upload, *source, *mesh, group);
+	};
+}
+
+} // namespace graphics::directx12
