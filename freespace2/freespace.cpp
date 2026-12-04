@@ -66,6 +66,7 @@
 #include "graphics/2d.h"
 #include "graphics/font.h"
 #include "graphics/light.h"
+#include "graphics/material.h"
 #include "graphics/matrix.h"
 #include "graphics/openxr.h"
 #include "graphics/shadows.h"
@@ -1587,6 +1588,7 @@ void game_post_level_init()
 		Game_mode &= ~GM_IN_MISSION;
 	}
 
+	material_prewarm_alcubierre_shaders_if_requested();
 }
 
 /**
@@ -5069,8 +5071,31 @@ void os_close()
 	gameseq_post_event(GS_EVENT_QUIT_GAME);
 }
 
-// All code to process events.   This is the only place
-// that you should change the state of the game.
+static bool game_has_live_player_warpout()
+{
+	if (!Player_obj || !Player_ship || Player_obj->type != OBJ_SHIP ||
+	    Player_obj->flags[Object::Object_Flags::Should_be_dead] ||
+	    !Player_ship->flags[Ship::Ship_Flags::Depart_warp]) {
+		return false;
+	}
+	const auto& effect = Player_ship->warpout_effect;
+	return Player_ship->flags[Ship::Ship_Flags::No_departure_warp] ||
+	       (effect && (!effect->isAlcubierre() || shipfx_alcubierre_warpout_active(Player_obj)));
+}
+
+static void game_enter_warpout_stage2()
+{
+	Player->control_mode = PCM_WARPOUT_STAGE2;
+	const auto& effect = Player_ship->warpout_effect;
+	if ((!effect || !effect->isAlcubierre()) && !(Viewer_mode & VM_WARP_CHASE) &&
+	    !The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera]) {
+		Player->saved_viewer_mode = Viewer_mode;
+		Viewer_mode |= VM_WARP_CHASE;
+		Warp_camera = warp_camera(Player_obj);
+	}
+}
+
+// Game-state changes happen here in response to queued events.
 void game_process_event( int current_state, int event )
 {
 	mprintf(("Got event %s (%d) in state %s (%d)\n", GS_event_text[event], event, GS_state_text[current_state], current_state));
@@ -5337,6 +5362,15 @@ void game_process_event( int current_state, int event )
 			break;
 
 		case GS_EVENT_PLAYER_WARPOUT_FAILED:
+			// Failure is queued. Lua can replace the interrupted departure before the queue drains.
+			// A live replacement keeps control; a stale Alcubierre flag without a transit does not.
+			if (game_has_live_player_warpout()) {
+				if (Player->control_mode == PCM_WARPOUT_STAGE1) {
+					game_enter_warpout_stage2();
+				}
+				break;
+			}
+			[[fallthrough]];
 		case GS_EVENT_PLAYER_WARPOUT_STOP:
 			if ( Player->control_mode != PCM_NORMAL )	{
 				// An intact forced jump cannot be cancelled. A failed one must never strand controls.
@@ -5361,25 +5395,19 @@ void game_process_event( int current_state, int event )
 				mprintf(( "Player put back to normal mode, because of invalid sequence in stage1.\n" ));
 			} else {
 				mprintf(( "Hit target speed.  Starting warp effect and moving to stage 2!\n" ));
-					const bool alcubierre = Player_ship->warpout_effect && Player_ship->warpout_effect->isAlcubierre();
-					shipfx_warpout_start(Player_obj);
-					const bool effectless_departure = Player_ship &&
-					    Player_ship->flags[Ship::Ship_Flags::No_departure_warp] &&
-					    Player_ship->flags[Ship::Ship_Flags::Depart_warp];
-					if (!Player_obj || !Player_ship ||
-					    (alcubierre && !effectless_departure && !shipfx_alcubierre_warpout_active(Player_obj))) {
-						gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
-						break;
-					}
-					Player->control_mode = PCM_WARPOUT_STAGE2;
-
-					const auto& effect = Player_ship->warpout_effect;
-					if ((!effect || !effect->isAlcubierre()) &&
-					    !The_mission.ai_profile()->flags[AI::Profile_Flags::No_warp_camera]) {
-						Player->saved_viewer_mode = Viewer_mode;
-						Viewer_mode |= VM_WARP_CHASE;
-					Warp_camera = warp_camera(Player_obj);
+				const object_h departure(Player_obj);
+				const bool alcubierre = (Player_ship->warpout_effect && Player_ship->warpout_effect->isAlcubierre()) ||
+				    shipfx_alcubierre_owns_dock_member(Player_obj);
+				shipfx_warpout_start(Player_obj);
+				// The hook can change the class before starting the real effect. Check the live
+				// state, not the original effect type, to recognize a valid replacement.
+				if (!Player_obj || !Player_ship || departure.objp_or_null() != Player_obj ||
+				    (alcubierre && !game_has_live_player_warpout() &&
+				     !Player_obj->flags[Object::Object_Flags::Should_be_dead])) {
+					gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_FAILED);
+					break;
 				}
+				game_enter_warpout_stage2();
 			}
 			break;
 

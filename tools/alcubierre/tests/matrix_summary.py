@@ -85,11 +85,17 @@ def main():
             invalid.append('%s %s' % (run, v))
             continue
         csv = os.path.join(d, 'perf.csv')
-        s = stats(csv, a.t0, 1e9, False) if os.path.exists(csv) else None
-        if s:
+        try:
+            s = stats(csv, a.t0, 1e9, False)
+            if not s:
+                invalid.append(f'{run} INVALID: no usable frame timings')
+                continue
             s['stalls'] = stall_frames(csv)
             s['loaded'] = load_flag(d)
-            groups.setdefault((m['case'], m['api'], m['mode'], 'before' if m['old'] else 'new'), []).append(s)
+        except (OSError, KeyError, TypeError, IndexError, ValueError) as err:
+            invalid.append(f'{run} INVALID: cannot read frame timings ({err})')
+            continue
+        groups.setdefault((m['case'], m['api'], m['mode'], 'before' if m['old'] else 'new'), []).append(s)
         e = energy_rows(a.root, run)
         if e:
             energy.append('%s: %s' % (run, ', '.join(e)))
@@ -111,6 +117,8 @@ def main():
                      med('over16.7'), sum(x['stalls'] for x in r), load, ok)))
     if energy:
         lines += ['', '## Energy against full_1 of the same run (linear light)', ''] + ['- ' + e for e in energy]
+    if not groups:
+        lines += ['', 'No valid timing runs.']
     if invalid:
         lines += ['', '## Invalid runs (excluded)', ''] + ['- ' + i for i in invalid]
     elapsed = os.path.join(a.root, 'matrix-elapsed.txt')
@@ -119,7 +127,9 @@ def main():
     text = '\n'.join(lines) + '\n'
     open(os.path.join(a.root, 'summary.md'), 'w').write(text)
     print(text)
+    # Timing targets are reported, not gates. Missing/invalid evidence is a gate.
+    return int(not groups or bool(invalid))
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

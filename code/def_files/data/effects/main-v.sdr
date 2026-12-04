@@ -114,7 +114,7 @@ uniform modelData {
 	float alphaMult;
 
 	int flags;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	int warpActive;
 #endif
 
@@ -164,7 +164,8 @@ layout(location = 0) out VertexOutput {
 	float fogDist;
 	vec4 velocityCurClip;
 	vec4 velocityPrevClip;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+// Keep the stock model interface compatible with individual legacy shader overrides.
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	vec2 warpData;
 #endif
 
@@ -192,7 +193,7 @@ out VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	vec2 warpData;
 #endif
 
@@ -300,7 +301,7 @@ void main()
 	// Transform the normal into eye space and normalize the result.
 	normal = normalize(mat3(modelViewMatrix) * mat3(orient) * vertNormal);
 	position = modelViewMatrix * orient * vertex;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	vec2 hullImage = vec2(0.0, 1.0);
 #endif
 #ifdef MODEL_SDR_FLAG_HULL_OPTICS
@@ -376,7 +377,7 @@ void main()
 	vertOut.position = position;
 	vertOut.normal = normal;
 	vertOut.texCoord = texCoord;
-#if defined(VULKAN) || defined(MODEL_SDR_FLAG_HULL_OPTICS)
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
 	vertOut.warpData = hullImage;
 #endif
 }

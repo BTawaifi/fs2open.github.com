@@ -184,13 +184,63 @@ bool subsystem_submodels_blown_off(const ship *shipp, const ship_subsys *subsys)
 	return (j >= 0) && !pmi->submodel[j].blown_off;
 }
 
+namespace {
+struct SubsystemDestructionScope {
+	// Nested destruction can be requested synchronously by Lua, including the same subsystem.
+	static thread_local const SubsystemDestructionScope* active;
+	const SubsystemDestructionScope* const previous = active;
+	const object_h object_handle;
+	ship* const shipp;
+	const ship_subsys* const subsystem;
+	const std::uint64_t generation;
+
+	SubsystemDestructionScope(ship* target, const ship_subsys* ss)
+		: object_handle(&Objects[target->objnum]), shipp(target), subsystem(ss),
+		  generation(ship_subsystem_generation(target))
+	{
+		active = this;
+	}
+
+	~SubsystemDestructionScope() { active = previous; }
+
+	bool valid() const
+	{
+		const auto* live = object_handle.objp_or_null();
+		return live && live->type == OBJ_SHIP && &Ships[live->instance] == shipp &&
+			!live->flags[Object::Object_Flags::Should_be_dead] &&
+			ship_subsystem_generation(shipp) == generation;
+	}
+
+	bool already_destroying() const
+	{
+		for (auto* scope = previous; scope; scope = scope->previous) {
+			if (scope->shipp == shipp && scope->object_handle.sig == object_handle.sig &&
+				scope->generation == generation && scope->subsystem == subsystem) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
+thread_local const SubsystemDestructionScope* SubsystemDestructionScope::active = nullptr;
+} // namespace
+
 // do_subobj_destroyed_stuff is called when a subobject for a ship is killed.  Separated out
 // to separate function on 10/15/97 by MWA for easy multiplayer access.  It does all of the
 // cool things like blowing off the model (if applicable, writing the logs, etc)
 // NOTE: if this function is used with ship_recalc_subsys_strength, it MUST be called first. If
 // a child subsystem needs to be destroyed, the strength calculation needs to take it into account.
-void do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* hitpos, bool no_explosion )
+bool do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* hitpos, bool no_explosion )
 {
+	const SubsystemDestructionScope scope(ship_p, subsys);
+	if (!scope.valid()) {
+		return false;
+	}
+	if (scope.already_destroying()) {
+		return true;
+	}
+
 	ship_info *sip;
 	object *ship_objp;
 	ship_subsys *ssp;
@@ -219,7 +269,13 @@ void do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 					if (!ssp->submodel_instance_1->blown_off) {
 						// then destroy it first
 						ssp->current_hits = 0;
-						do_subobj_destroyed_stuff(ship_p, ssp, nullptr, no_explosion);
+						if (!do_subobj_destroyed_stuff(ship_p, ssp, nullptr, no_explosion)) {
+							return false;
+						}
+						// A child's hook can repair the parent while it is being destroyed.
+						if (subsys->current_hits > 0.0f) {
+							return true;
+						}
 					}
 				}
 			}
@@ -407,6 +463,13 @@ void do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 				scripting::hook_param("Ship", 'o', ship_objp),
 				scripting::hook_param("Subsystem", 'o', scripting::api::l_Subsystem.Set(scripting::api::ship_subsys_h(ship_objp, subsys)))
 			));
+		if (!scope.valid()) {
+			return false;
+		}
+		// Honor synchronous repairs rather than blowing off the resurrected subsystem.
+		if (subsys->current_hits > 0.0f) {
+			return true;
+		}
 	}
 
 	bool no_fireballs = psub->death_effect.isValid() || sip->default_subsys_death_effect.isValid();
@@ -455,6 +518,7 @@ void do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d* 
 		obj_snd_assign(ship_p->objnum, subsys->system_info->dead_snd, &subsys->system_info->pnt, OS_SUBSYS_DEAD, subsys);
 		subsys->subsys_snd_flags.set(Ship::Subsys_Sound_Flags::Dead);
 	}
+	return true;
 }
 
 // Return weapon type that is associated with damaging_objp
@@ -886,7 +950,9 @@ std::pair<std::optional<ConditionData>, float> do_subobj_hit_stuff(object *ship_
 					}
 				}
 				subsys->current_hits = 0.0f;
-				do_subobj_destroyed_stuff( ship_p, subsys, global_damage ? nullptr : hitpos );
+				if (!do_subobj_destroyed_stuff( ship_p, subsys, global_damage ? nullptr : hitpos )) {
+					return std::make_pair(subsys_impact, 0.0f);
+				}
 				continue;
 			} else {
 				continue;
@@ -1125,7 +1191,9 @@ std::pair<std::optional<ConditionData>, float> do_subobj_hit_stuff(object *ship_
 
 			// multiplayer clients never blow up subobj stuff on their own
 			if ( (subsystem->current_hits <= 0.0f) && !MULTIPLAYER_CLIENT) {
-				do_subobj_destroyed_stuff( ship_p, subsystem, global_damage ? nullptr : hitpos );
+				if (!do_subobj_destroyed_stuff( ship_p, subsystem, global_damage ? nullptr : hitpos )) {
+					return std::make_pair(subsys_impact, damage);
+				}
 			}
 
 			if (damage_left <= 0)	{ // no more damage to distribute, so stop checking
@@ -2736,8 +2804,16 @@ static void ship_do_damage(object *ship_objp, object *other_obj, const vec3d *hi
 
 		bool shield_hit = quadrant >= 0;
 
-		// apply damage to subsystems, and get back any remaining damage that needs to go to the hull
+		// A subsystem hook can replace this ship's class during the hit. Do not apply the old hit
+		// to the new hull or hand the damage hook a snapshot containing the old subsystem pointers.
+		const object_h target(ship_objp);
+		const auto generation = ship_subsystem_generation(shipp);
 		auto damage_pair = do_subobj_hit_stuff(ship_objp, other_obj, hitpos, submodel_num, damage, &apply_hull_armor, hit_dot, shield_hit);
+		const auto* live = target.objp_or_null();
+		if (!live || live->type != OBJ_SHIP || live->flags[Object::Object_Flags::Should_be_dead] ||
+			ship_subsystem_generation(shipp) != generation) {
+			return;
+		}
 
 		damage = damage_pair.second;
 

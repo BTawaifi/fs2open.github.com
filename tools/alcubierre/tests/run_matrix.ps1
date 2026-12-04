@@ -8,12 +8,13 @@
 # one, so a slow stretch of the machine hits both. A run is marked INVALID (valid.txt, excluded from the medians) when the
 # exe did not exit 0, the perf file is empty, the engine's log does not show the requested diagnostic variables or overlay
 # shaders as active (new exe only: the old one has no such log line), or shaders of an overlay are loaded without one.
+# Every scenario must also report completion in its test log.
 param(
     [Parameter(Mandatory)][string]$OutRoot,
-    [string[]]$Cases = @('g2', 'g3', 'g6', 'g8'),
-    [string[]]$Apis = @('opengl', 'vulkan'),
-    [string[]]$Modes = @('full', 'adaptive'),
-    [int]$Repeats = 3,
+    [ValidatePattern('^[a-z0-9]+$')][string[]]$Cases = @('g2', 'g3', 'g6', 'g8'),
+    [ValidateSet('opengl', 'vulkan')][string[]]$Apis = @('opengl', 'vulkan'),
+    [ValidatePattern('^[a-z]+$')][string[]]$Modes = @('full', 'adaptive'),
+    [ValidateRange(1, 1000)][int]$Repeats = 3,
     [string]$NewExe = 'fs2_open_26_3_0_x64_AVX2.exe',
     [string]$OldExe = '',
     [int]$Display = -1,
@@ -23,7 +24,7 @@ param(
     [string[]]$EnvPairs = @(),
     [string]$OverlayDir = '',
     [int]$TimeoutSec = 150,
-    [string]$Prefix = 't'
+    [ValidatePattern('^[a-z0-9]+$')][string]$Prefix = 't'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -45,6 +46,14 @@ function Test-RunValid([string]$dir, [string]$exeKind, [string[]]$wantedEnv, [bo
     if ($text -notmatch '\bexit=0 killed=False\b' -or $text -match '\btimed_out=True\b') { $why += 'exit status, killed or timeout' }
     $perf = Join-Path $dir 'perf.csv'
     if (-not (Test-Path -LiteralPath $perf) -or (Get-Content -LiteralPath $perf | Measure-Object).Count -lt 100) { $why += 'perf.csv missing or short' }
+    # The test script exits 0 after both a successful scene and its own timeout.
+    $caseLog = Get-Content -LiteralPath (Join-Path $dir 'test-log.txt') -Raw -ErrorAction SilentlyContinue
+    if ($caseLog -notmatch '(?m)^[\d.]+ f\d+ quit [^\r\n]+ finished\r?$') {
+        $why += 'no successful scene completion in test-log.txt'
+    }
+    if ($caseLog -match '(?m)^[\d.]+ f\d+ (quit scene timeout|update error)\b') {
+        $why += 'scene timeout or script error'
+    }
     if ($exeKind -eq 'new') {
         $out = Get-Content -LiteralPath (Join-Path $dir 'stdout.txt') -Raw -ErrorAction SilentlyContinue
         if ($out -notmatch 'Alcubierre lens config:') { $why += 'no lens config log line' }

@@ -3407,6 +3407,9 @@ void ai_do_objects_docked_stuff(object *docker, int docker_point, object *dockee
 	Assert((docker != NULL) && (dockee != NULL));
 
 	// make sure they're not already docked!
+	if (shipfx_alcubierre_owns_dock_member(docker) || shipfx_alcubierre_owns_dock_member(dockee)) {
+		return;
+	}
 	if (dock_check_find_direct_docked_object(docker, dockee))
 	{
 		Warning(LOCATION, "Call to ai_do_objects_docked_stuff when objects are already docked!  Trace out and fix!\n");
@@ -14794,7 +14797,19 @@ void ai_warp_out(object *objp)
 	case AIS_WARP_4: {
 		// Only lets the ship warp after waiting for the warpout engage time
 		if ( (Missiontime / 100) >= (aip->submode_start_time / 100 + warp_params->warpout_engage_time) ) {
-			shipfx_warpout_start(objp);
+			const object_h departing(objp);
+			const bool alcubierre = shipp->warpout_effect && shipp->warpout_effect->isAlcubierre();
+			const bool claimed = shipfx_alcubierre_owns_dock_member(objp);
+			const auto result = shipfx_warpout_start(objp);
+			if (!departing.objp_or_null() || aip->mode != AIM_WARP_OUT || aip->submode != AIS_WARP_4) {
+				break; // A synchronous warp hook may remove the ship or change its orders.
+			}
+			if (result != WarpoutStartResult::ScriptHandled && (alcubierre || claimed) &&
+			    !shipp->flags[Ship::Ship_Flags::Depart_warp] &&
+			    !objp->flags[Object::Object_Flags::Should_be_dead]) {
+				aip->submode_start_time = Missiontime + fl2f(0.25f);
+				break; // Retry a rejected Alcubierre/overlapping departure rather than waiting forever.
+			}
 			aip->submode = AIS_WARP_5;
 			aip->submode_start_time = Missiontime;
 		}

@@ -99,14 +99,18 @@ void fireball_play_warphole_open_sound(int ship_class, fireball *fb)
 	// The player's own bubble is heard in the cockpit; every other bubble is a source at the bubble.
 	if ((fb->flags & FBF_WARP_ALCUBIERRE) && Player_obj && fireball_objp->parent_sig == Player_obj->signature) {
 		alcubierre_sound_trace("Alcubierre warp open sound %d in the cockpit\n", sound_index.value());
-		snd_play(gamesnd_get_game_sound(sound_index), 0.0f, 0.35f);
+		fb->alcubierre_open_sound = snd_play(gamesnd_get_game_sound(sound_index), 0.0f, 0.35f);
 		return;
 	}
 
 	if (fb->flags & FBF_WARP_ALCUBIERRE) {
 		alcubierre_sound_trace("Alcubierre warp open sound %d at the bubble (%.0f, %.0f, %.0f), range multiplier %.1f\n", sound_index.value(), fireball_objp->pos.xyz.x, fireball_objp->pos.xyz.y, fireball_objp->pos.xyz.z, fb->warp_sound_range_multiplier);
 	}
-	snd_play_3d(gamesnd_get_game_sound(sound_index), &fireball_objp->pos, &Eye_position, fireball_objp->radius, NULL, 0, 1.0f, SND_PRIORITY_DOUBLE_INSTANCE, NULL, fb->warp_sound_range_multiplier); // play warp sound effect
+	const auto handle = snd_play_3d(gamesnd_get_game_sound(sound_index), &fireball_objp->pos, &Eye_position,
+		fireball_objp->radius, NULL, 0, 1.0f, SND_PRIORITY_DOUBLE_INSTANCE, NULL, fb->warp_sound_range_multiplier);
+	if (fb->flags & FBF_WARP_ALCUBIERRE) {
+		fb->alcubierre_open_sound = handle;
+	}
 }
 
 /**
@@ -642,6 +646,10 @@ void fireball_delete( object * obj )
 
 	Assert( fb->objnum == OBJ_INDEX(obj));
 
+	if (fb->alcubierre_open_sound.isValid()) {
+		snd_stop(fb->alcubierre_open_sound);
+		fb->alcubierre_open_sound = sound_handle::invalid();
+	}
 	Fireballs[num].objnum = -1;
 	Unused_fireball_indices.push_back(num);
 }
@@ -998,6 +1006,7 @@ int fireball_create(vec3d *pos, int fireball_type, int render_type, int parent_o
 	new_fireball->warp_open_duration = (warp_open_duration < 0.0f) ? WARPHOLE_GROW_TIME : warp_open_duration;
 	new_fireball->warp_close_duration = (warp_close_duration < 0.0f) ? WARPHOLE_GROW_TIME : warp_close_duration;
 	new_fireball->warp_sound_range_multiplier = 1.0f;
+	new_fireball->alcubierre_open_sound = sound_handle::invalid();
 	new_fireball->alcubierre_transit = -1;
 
 	matrix orient;
@@ -1253,6 +1262,10 @@ void fireball_alcubierre_leg_end(const object* obj)
 void fireball_alcubierre_release(const object* obj)
 {
 	auto& fb = Fireballs[obj->instance];
+	if (fb.alcubierre_open_sound.isValid()) {
+		snd_stop(fb.alcubierre_open_sound);
+		fb.alcubierre_open_sound = sound_handle::invalid();
+	}
 	fb.alcubierre_transit = -1;
 	fb.flags |= FBF_WARP_CLOSE_SOUND_PLAYED;
 	fb.total_time = fb.time_elapsed;

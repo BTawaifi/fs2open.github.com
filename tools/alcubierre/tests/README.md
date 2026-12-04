@@ -47,7 +47,7 @@ pwsh run_matrix.ps1 -OutRoot ..\..\..\build\alcubierre-perf-evidence\<batch>\che
 ## Validity checks (per run, new exe)
 
 A run is `INVALID` (listed, left out of the medians) when: the runner throws, the exe did not exit 0, or the run timed
-out; `perf.csv` has fewer than
+out; `test-log.txt` does not show a completed scene or reports a script error/scene timeout; `perf.csv` has fewer than
 100 lines; the engine log (`stdout.txt`, `-stdout_log`) has no `Alcubierre lens config:` line, or that line does not list a
 requested `ALCUBIERRE_*` variable (`ALCUBIERRE_LENS_RES=<mode>` is always required, `-EnvPairs` ones too); an overlay was
 requested but no `Shader: external source <file>` line shows the overlay shaders were loaded, or such lines show up without
@@ -55,6 +55,7 @@ an overlay. The old exe has neither log line, so only the runner, process and ev
 On timeout, the runner stops its own process tree and waits for the launched process to exit before removing the
 temporary profile or restoring the cache. Inherited `ALCUBIERRE_*` variables are cleared for the run and restored
 afterwards. A missing validity marker or a runner error excludes that run from the summary.
+An incomplete matrix exits unsuccessfully after writing the report. The timing target is still reported separately, not treated as a missing-evidence failure.
 
 The portable tooling regressions run without a game build: `pwsh -File test_runner.ps1` and `python test_mod_generator.py`.
 
@@ -99,7 +100,15 @@ All are read once at start (`Alcubierre lens config:` in the log lists the ones 
 pwsh check_pass.ps1 -Batch batch8 -OldExe fs2_open_before_batch8_AVX2.exe [-Sections missions,hz60,uncapped,switches,f23,lattice,stock]
 ```
 
-Missions on both APIs, the 60 Hz timing with old/new pairs (3 repeats, interleaved), uncapped Full and Adaptive, the governor and tiling switches, the f2/f3 captures, the lattice error trace and the stock A/B with one stock frame captured for a pixel comparison (`run_stock.ps1 -FrameOut`). `check-pass-elapsed.txt` has the time of every section.
+Missions on both APIs, the 60 Hz timing with old/new pairs (3 repeats, interleaved), uncapped Full and Adaptive, the governor and tiling switches, the f2/f3 captures, the lattice error trace and the stock A/B with one stock frame captured for a pixel comparison (`run_stock.ps1 -FrameOut`). `check-pass-elapsed.txt` has the time of every section. When both missions and buffer are selected, shared buffer cases
+run only once per API, in the denser buffer section.
+
+The stock fixture is staged from `stock/data` into `build/alcubierre-run/warp-stockperf-ab` automatically. It uses only
+retail FreeSpace 2 assets (a Hercules and six Orions), not Alcubierre ship tables or shader overlays. Set up
+`build/alcubierre-run` as the usual portable game folder with the retail VPs and an `Alver` pilot. Both executables
+run the same fixed view, timing window and capture point. A run fails if the timings or a requested capture are missing,
+and the comparison rejects missing or unbalanced frame sets. Do not compare these numbers to results from a different
+stock fixture.
 
 ## Attributing a slow pass with RenderDoc and PresentMon
 

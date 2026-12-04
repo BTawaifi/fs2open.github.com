@@ -1,0 +1,48 @@
+#Conditional Hooks
+
+$On Mission Start:
+[
+    local mission = string.lower(mn.getMissionFilename())
+    StockPerf = (mission == "stockheavy.fs2" or mission == "stockheavy")
+        and {samples = {}, capture = false, captured = false, done = false} or nil
+]
+
+$On Simulation:
+[
+    local s = StockPerf
+    if not s or s.done then return end
+    local t = mn.getMissionTime()
+    if t >= 3 and t < 18 then
+        local dt = ba.getRealFrametime()
+        if dt > 0 then s.samples[#s.samples + 1] = dt * 1000 end
+    end
+    if t >= 5 then s.capture = true end
+    if t >= 18 then
+        local n = #s.samples
+        if n > 0 and s.captured then
+            table.sort(s.samples)
+            local file = cf.openFile("stockperf.txt", "w", "data")
+            if file then
+                file:write(string.format("frames=%d p50_ms=%.3f p99_ms=%.3f max_ms=%.3f\n", n,
+                    s.samples[math.ceil(n * 0.50)], s.samples[math.ceil(n * 0.99)], s.samples[n]))
+                file:close()
+            end
+        end
+        s.done = true
+        ba.postGameEvent(ba.GameEvents["GS_EVENT_QUIT_GAME"])
+    end
+]
+
+$On HUD Draw:
+[
+    local s = StockPerf
+    if not s or not s.capture or s.captured or s.done then return end
+    local file = cf.openFile("frame.txt", "w", "data")
+    if file then
+        file:write(gr.screenToBlob())
+        file:close()
+        s.captured = true
+    end
+]
+
+#End

@@ -7,6 +7,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <new>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -31,7 +33,15 @@ class Pool {
 	explicit Pool(int worker_count, void (*thread_init)() = nullptr) : m_thread_init(thread_init)
 	{
 		for (int i = 0; i < worker_count; ++i) {
-			m_threads.emplace_back(&Pool::thread_main, this);
+			try {
+				m_threads.emplace_back(&Pool::thread_main, this);
+			} catch (const std::system_error&) {
+				// Thread creation can fail on a resource-constrained host. Keep any workers that
+				// started; submit() runs inline if none did. Unwinding here would terminate.
+				break;
+			} catch (const std::bad_alloc&) {
+				break;
+			}
 		}
 	}
 
