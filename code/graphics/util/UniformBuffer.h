@@ -21,6 +21,7 @@ class UniformBuffer {
 	size_t _parent_offset         = 0;
 
 	gr_buffer_handle _buffer_handle;
+	size_t _generation = 0;
 
 	UniformAligner _aligner;
 
@@ -45,6 +46,12 @@ class UniformBuffer {
 	 * @return The buffer handle
 	 */
 	gr_buffer_handle bufferHandle();
+
+	/**
+	 * @brief Whether the manager still uses the buffer this range was taken from
+	 * False after a later request made the manager allocate a larger buffer: this range then lies in the retired one.
+	 */
+	bool isCurrent() const;
 
 	/**
 	 * @brief Submits the data from the uniform aligner to the underlying buffer object.

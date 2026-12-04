@@ -28,6 +28,7 @@
 #include "graphics/util/uniform_structs.h"
 #include "lighting/lighting.h"
 #include "render/3d.h"
+#include "render/batching.h"
 #include "tracing/tracing.h"
 #ifdef USE_OPENGL_ES
 #include "es_compatibility.h"
@@ -710,11 +711,25 @@ void opengl_setup_scene_textures()
 	Scene_framebuffer_in_frame = false;
 }
 
+// The lens source of the warp bubbles (see opengl_create_lens_source) lives as long as the scene framebuffer it is attached to.
+static GLuint Lens_source_texture = 0;
+static bool Lens_source_attempted = false;
+static int Lens_source_frame = -1;
+
 void opengl_scene_texture_shutdown()
 {
 	if ( !Scene_texture_initialized ) {
 		return;
 	}
+
+	if ( Lens_source_texture ) {
+		GL_state.Texture.Delete(Lens_source_texture);
+		glDeleteTextures(1, &Lens_source_texture);
+		Lens_source_texture = 0;
+	}
+
+	Lens_source_attempted = false;
+	Lens_source_frame = -1;
 
 	if ( Scene_color_texture ) {
 		glDeleteTextures(1, &Scene_color_texture);
@@ -1002,6 +1017,81 @@ void gr_opengl_scene_texture_end()
 	High_dynamic_range = false;
 }
 
+// The source a warp bubble's lens reads: a copy of the scene colour with a full chain of mip levels, so that the
+// lens can filter over the area of the source that one screen pixel sees. It is created when the first bubble needs it
+// and refreshed at the effect copy of every frame that has a bubble.
+
+static void opengl_discard_lens_source()
+{
+	// The scene FBO is currently bound. Restore its ordinary attachments before
+	// deleting the optional texture, and do not retry until it is recreated.
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, 0, 0);
+	GL_state.Texture.Delete(Lens_source_texture);
+	glDeleteTextures(1, &Lens_source_texture);
+	Lens_source_texture = 0;
+	Lens_source_frame = -1;
+}
+
+static bool opengl_create_lens_source()
+{
+	if (Lens_source_texture != 0) {
+		return true;
+	}
+	if (Lens_source_attempted) {
+		return false;
+	}
+	Lens_source_attempted = true;
+
+	GLint max_attachments = 0;
+	glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &max_attachments);
+	if (max_attachments < 7) {
+		return false;
+	}
+
+	glGenTextures(1, &Lens_source_texture);
+	if (Lens_source_texture == 0) {
+		return false;
+	}
+
+	GL_state.Texture.SetActiveUnit(0);
+	GL_state.Texture.SetTarget(GL_TEXTURE_2D);
+	GL_state.Texture.Enable(Lens_source_texture);
+
+	int levels = 1;
+	for (int size = std::max(Scene_texture_width, Scene_texture_height); size > 1; size >>= 1) {
+		++levels;
+	}
+	int width = Scene_texture_width;
+	int height = Scene_texture_height;
+	for (int level = 0; level < levels; ++level) {
+		glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA16F, width, height, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, nullptr);
+		width = std::max(1, width / 2);
+		height = std::max(1, height / 2);
+	}
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	opengl_set_object_label(GL_TEXTURE, Lens_source_texture, "Warp lens source texture");
+
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, Lens_source_texture, 0);
+	const auto status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	const auto error = glGetError(); // must also be checked in release builds
+	if (status != GL_FRAMEBUFFER_COMPLETE || error != GL_NO_ERROR) {
+		nprintf(("OpenGL", "Warp lens snapshot unavailable (FBO %#x, GL error %#x); using the scene effect texture.\n", status, error));
+		opengl_discard_lens_source();
+		return false;
+	}
+	return true;
+}
+
+GLuint gr_opengl_get_lens_source_texture()
+{
+	return Lens_source_frame == Framecount ? Lens_source_texture : 0;
+}
+
 void gr_opengl_copy_effect_texture()
 {
 	GR_DEBUG_SCOPE("Copy effect texture");
@@ -1014,6 +1104,26 @@ void gr_opengl_copy_effect_texture()
     glReadBuffer(GL_COLOR_ATTACHMENT0);
 	glDrawBuffer(GL_COLOR_ATTACHMENT5);
 	glBlitFramebuffer(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, gr_screen.max_w, gr_screen.max_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+	Lens_source_frame = -1;
+	if (batching_warp_bubbles_queued() && opengl_create_lens_source()) {
+		GR_DEBUG_SCOPE("Warp lens source mips");
+		glDrawBuffer(GL_COLOR_ATTACHMENT6);
+		glBlitFramebuffer(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, gr_screen.max_w, gr_screen.max_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		GL_state.Texture.SetActiveUnit(0);
+		GL_state.Texture.SetTarget(GL_TEXTURE_2D);
+		GL_state.Texture.Enable(Lens_source_texture);
+		glGenerateMipmap(GL_TEXTURE_2D);
+		const auto error = glGetError();
+		if (error == GL_NO_ERROR) {
+			Lens_source_frame = Framecount;
+		} else {
+			nprintf(("OpenGL", "Warp lens snapshot copy failed (GL error %#x); using the scene effect texture.\n", error));
+			// Select a valid draw buffer before detaching the failed target.
+			glDrawBuffer(GL_COLOR_ATTACHMENT0);
+			opengl_discard_lens_source();
+		}
+	}
 	glDrawBuffer(GL_COLOR_ATTACHMENT0);
 }
 

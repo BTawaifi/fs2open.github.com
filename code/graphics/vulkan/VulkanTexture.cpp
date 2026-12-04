@@ -1419,7 +1419,8 @@ int VulkanTextureManager::bm_make_render_target(int handle, int* width, int* hei
 
 	bool isCubemapRT = (flags & BMP_FLAG_CUBEMAP) != 0;
 	uint32_t arrayLayers = isCubemapRT ? 6 : 1;
-	vk::Format format = (flags & BMP_FLAG_RENDER_TARGET_HDR) ? HDR_COLOR_FORMAT : LDR_COLOR_FORMAT;
+	vk::Format format = (flags & BMP_FLAG_RENDER_TARGET_FLOAT32) ? vk::Format::eR32G32B32A32Sfloat
+		: ((flags & BMP_FLAG_RENDER_TARGET_HDR) ? HDR_COLOR_FORMAT : LDR_COLOR_FORMAT);
 
 	// Create image for render target
 	vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment |
@@ -2469,7 +2470,8 @@ void VulkanTextureManager::transitionImageLayout(vk::Image image, vk::Format for
 
 void vulkan_generate_mipmap_chain(vk::CommandBuffer cmd, vk::Image image,
                                   uint32_t width, uint32_t height,
-                                  uint32_t mipLevels, uint32_t arrayLayers)
+                                  uint32_t mipLevels, uint32_t arrayLayers,
+                                  vk::ImageLayout remainingMipLayout)
 {
 	if (mipLevels <= 1) {
 		return;
@@ -2482,7 +2484,8 @@ void vulkan_generate_mipmap_chain(vk::CommandBuffer cmd, vk::Image image,
 		uint32_t dstW = std::max(1u, width >> i);
 		uint32_t dstH = std::max(1u, height >> i);
 
-		// Transition mip i from eUndefined to eTransferDstOptimal (blit destination)
+		// A reused mip may still be sampled by an earlier fragment draw. The
+		// WAR dependency needs execution ordering before the layout transition.
 		{
 			ImageBarrier2 barrier;
 			barrier.image = image;
@@ -2490,9 +2493,12 @@ void vulkan_generate_mipmap_chain(vk::CommandBuffer cmd, vk::Image image,
 			barrier.levelCount = 1;
 			barrier.baseArrayLayer = 0;
 			barrier.layerCount = arrayLayers;
-			barrier.oldLayout = vk::ImageLayout::eUndefined;
+			barrier.oldLayout = remainingMipLayout;
 			barrier.newLayout = vk::ImageLayout::eTransferDstOptimal;
 			barrier.srcStage = vk::PipelineStageFlagBits2::eBlit;
+			if (remainingMipLayout == vk::ImageLayout::eShaderReadOnlyOptimal) {
+				barrier.srcStage |= vk::PipelineStageFlagBits2::eFragmentShader;
+			}
 			barrier.srcAccess = {};
 			barrier.dstStage = vk::PipelineStageFlagBits2::eBlit;
 			barrier.dstAccess = vk::AccessFlagBits2::eTransferWrite;

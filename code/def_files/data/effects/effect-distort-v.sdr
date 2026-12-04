@@ -11,6 +11,10 @@ layout(location = 6) in float vertRadius;
 layout(location = 0) out vec4 fragTexCoord;
 layout(location = 1) out vec4 fragColor;
 layout(location = 2) out float fragOffset;
+#ifdef FLAG_ALCUBIERRE
+layout(location = 3) out vec3 warpViewRay;
+layout(location = 4) out vec2 warpProj;
+#endif
 #else
 in vec4 vertPosition;
 in vec4 vertTexCoord;
@@ -19,6 +23,10 @@ in float vertRadius;
 out vec4 fragTexCoord;
 out vec4 fragColor;
 out float fragOffset;
+#ifdef FLAG_ALCUBIERRE
+out vec3 warpViewRay;
+out vec2 warpProj;
+#endif
 #endif
 
 #ifdef VULKAN
@@ -40,12 +48,47 @@ uniform genericData {
 	float window_width;
 	float window_height;
 	float use_offset;
+
+#ifdef FLAG_ALCUBIERRE
+	float warp_bubble;
+
+	vec4 warp_anchor;
+	vec4 warp_heading;
+	vec4 warp_right;
+	vec4 warp_up;
+	vec4 warp_clock;
+	vec4 warp_view_x;
+	vec4 warp_view_y;
+	vec4 warp_view_z;
+	vec4 warp_misc;
+	vec4 warp_grid;
+	vec4 warp_buf_a;   // x defender bubble radius R_D (0: no buffer on this bubble), y hull radius, z strength, w age of the oldest history sample
+	vec4 warp_buf_b;   // x bubble clock of the turn-on, y of the turn-off
+	vec4 warp_buf_c[32]; // defender centre at bubble clock - age[k], relative to the field-frame origin; w matched flow
+	vec4 warp_buf_t;     // x age in seconds of the last of the fine samples (the first 20 are equally spaced from age 0 to it, the other 12 up to warp_buf_a.w)
+#endif
 };
 
 void main()
 {
 	gl_Position = projMatrix * modelViewMatrix * vertPosition;
 	fragOffset = vertRadius * use_offset;
+
+#ifdef FLAG_ALCUBIERRE
+	fragTexCoord = vertTexCoord;
+	warpViewRay = vec3(0.0, 0.0, 1.0);
+	warpProj = vec2(projMatrix[2][2], projMatrix[3][2]);
+	if (warp_bubble > 0.5) {
+		// A quad that fills the screen, at the depth of the nearest the swept bubble can reach, so that scene
+		// geometry in front of the whole bubble is left alone by the depth test.
+		vec2 clip = vec2(vertTexCoord.x, 1.0 - vertTexCoord.y) * 2.0 - 1.0;
+		// View space looks down -z, so a depth of warp_misc.x in front of the camera is z = -warp_misc.x.
+		vec4 plane = projMatrix * vec4(0.0, 0.0, -warp_misc.x, 1.0);
+		gl_Position = vec4(clip, plane.z / plane.w, 1.0);
+		warpViewRay.xy = (clip + projMatrix[2].xy) / vec2(projMatrix[0][0], projMatrix[1][1]);
+	}
+#else
 	fragTexCoord = vec4(vertTexCoord.xyz, 0.0);
+#endif
 	fragColor = vertColor;
 }

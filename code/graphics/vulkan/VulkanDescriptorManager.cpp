@@ -50,6 +50,7 @@ static constexpr VulkanDescriptorManager::UniformBindingEntry s_globalUBOs[] = {
 static constexpr VulkanDescriptorManager::UniformBindingEntry s_materialUBOs[] = {
 	{MaterialBinding::ModelData,    uniform_block_type::ModelData},
 	{MaterialBinding::DecalGlobals, uniform_block_type::DecalGlobals},
+	{MaterialBinding::ModelWarp,    uniform_block_type::ModelWarp},
 };
 // Note: MaterialBinding::ShadowMapData is intentionally NOT in s_materialUBOs --
 // unlike ModelData/DecalGlobals, shadow_render_list passes its UBO handle/offset/size

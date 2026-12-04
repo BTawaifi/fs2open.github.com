@@ -140,3 +140,6 @@ void batching_add_tri(int texture, vertex *verts, primitive_batch* batch);
 void batching_render_all(bool render_distortions = false);
 
 void batching_shutdown();
+
+// A warp lens is not queued until the scene enables warp batching.
+bool batching_warp_bubbles_queued();
