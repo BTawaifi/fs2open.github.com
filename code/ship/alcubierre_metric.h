@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 14267)
-Total output lines: 1613
-
 #ifndef ALCUBIERRE_METRIC_H
 #define ALCUBIERRE_METRIC_H
 
@@ -358,10 +355,10 @@ inline double buffer_intercept_time(const Trajectory& tr, Vec3 defender_begin, V
 		const Vec3 segment = b - a;
 		const double segment_sq = dot(segment, segment);
 		const double closest = segment_sq > 0.0 ? std::clamp(-dot(a, segment) / segment_sq, 0.0, 1.0) : 0.0;
-		const Vec3 closest_point = a + segment * closest;
+		const Vec3 near = a + segment * closest;
 		const double span = hi - lo;
 		const double bend = acceleration_bound(lo, hi) * span * span / 8.0;
-		if (dot(closest_point, closest_point) >= (radius + bend) * (radius + bend)) {
+		if (dot(near, near) >= (radius + bend) * (radius + bend)) {
 			return -1.0;
 		}
 		const auto split = [&]() {
@@ -735,7 +732,297 @@ struct ImageEval {
 };
 
 inline ImageEval eval_image(const Field& f, const Vec3& y_rel, double t_obs, Vec3 x_obs, Vec3 d,
-	co…2267 tokens truncated…nt j = 0; j < 3; ++j) {
+	const TraceOptions& opt)
+{
+	ImageEval e;
+	Entry en;
+	trace_core(f, nullptr, t_obs, x_obs, d, opt, &en);
+	if (!en.reached) return e;
+	e.entered = true;
+	const Vec3 n = normalized(en.p) * -1.0;
+	const Vec3 delta = y_rel - en.q;
+	const double along = dot(delta, n);
+	e.miss = delta - n * along;
+	e.t_emit = en.t - along / f.c;
+	const double pm = length(en.p);
+	e.g = pm > 0.0 ? 1.0 / pm : 1.0;
+	e.valid = along > 0.0 && e.t_emit >= t_obs - opt.history;
+	return e;
+}
+
+inline void tangent_basis(Vec3 d, Vec3& e1, Vec3& e2)
+{
+	const Vec3 helper = std::fabs(d.y) < 0.9 ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+	e1 = normalized(cross(helper, d));
+	e2 = cross(d, e1);
+}
+
+} // namespace detail
+
+namespace detail {
+
+struct Jacobian2 {
+	Vec3 j1, j2;
+	double a11 = 0, a12 = 0, a22 = 0, det = 0;
+	bool ok = false;
+};
+
+inline Jacobian2 image_jacobian(const Field& f, const Vec3& y_rel, double t_obs, Vec3 x_obs, Vec3 d0, Vec3 e1, Vec3 e2,
+	double u1, double u2, const ImageEval& at, const TraceOptions& opt)
+{
+	const double eps = 1e-4;
+	Jacobian2 j;
+	const ImageEval a = eval_image(f, y_rel, t_obs, x_obs, normalized(d0 + e1 * (u1 + eps) + e2 * u2), opt);
+	const ImageEval b = eval_image(f, y_rel, t_obs, x_obs, normalized(d0 + e1 * u1 + e2 * (u2 + eps)), opt);
+	if (!a.entered || !b.entered) return j;
+	j.j1 = (a.miss - at.miss) / eps;
+	j.j2 = (b.miss - at.miss) / eps;
+	j.a11 = dot(j.j1, j.j1);
+	j.a12 = dot(j.j1, j.j2);
+	j.a22 = dot(j.j2, j.j2);
+	j.det = j.a11 * j.a22 - j.a12 * j.a12;
+	j.ok = std::fabs(j.det) > 1e-30;
+	return j;
+}
+
+} // namespace detail
+
+// View direction whose backward ray reaches body point y (relative to the bubble centre).
+// Gauss-Newton on the analytic interior miss; the finite-difference Jacobian is reused
+// until the residual stops falling quickly.
+inline ImageSolution solve_image(const Field& f, const Frame& body, double t_obs, Vec3 x_obs, Vec3 y,
+	Vec3 seed_dir, const TraceOptions& opt = {})
+{
+	using namespace detail;
+	ImageSolution out;
+	const Vec3 y_rel = to_world(body, y);
+	const Vec3 d0 = normalized(seed_dir);
+	Vec3 e1, e2;
+	tangent_basis(d0, e1, e2);
+	const double tol = 1e-4 * f.shape.radius;
+
+	double u1 = 0, u2 = 0;
+	ImageEval cur = eval_image(f, y_rel, t_obs, x_obs, d0, opt);
+	if (!cur.entered) return out;
+	double cur_norm = length(cur.miss);
+	Jacobian2 jac;
+	bool jac_fresh = false;
+	int it = 0;
+	for (; it < 40 && cur_norm >= tol; ++it) {
+		if (!jac.ok) {
+			jac = image_jacobian(f, y_rel, t_obs, x_obs, d0, e1, e2, u1, u2, cur, opt);
+			jac_fresh = true;
+			if (!jac.ok) break;
+		}
+		const double b1 = -dot(jac.j1, cur.miss), b2 = -dot(jac.j2, cur.miss);
+		const double du1 = (b1 * jac.a22 - b2 * jac.a12) / jac.det;
+		const double du2 = (jac.a11 * b2 - jac.a12 * b1) / jac.det;
+		double scale = 1.0;
+		bool improved = false;
+		double previous_norm = cur_norm;
+		for (int bt = 0; bt < 8; ++bt) {
+			const double n1 = u1 + du1 * scale, n2 = u2 + du2 * scale;
+			const ImageEval trial = eval_image(f, y_rel, t_obs, x_obs, normalized(d0 + e1 * n1 + e2 * n2), opt);
+			if (trial.entered && length(trial.miss) < cur_norm) {
+				u1 = n1;
+				u2 = n2;
+				cur = trial;
+				cur_norm = length(trial.miss);
+				improved = true;
+				break;
+			}
+			scale *= 0.5;
+		}
+		if (!improved) {
+			if (jac_fresh) break;
+			jac.ok = false;
+			continue;
+		}
+		jac_fresh = false;
+		if (cur_norm > 0.4 * previous_norm) jac.ok = false;
+	}
+	out.iterations = it;
+	out.miss = cur_norm;
+	out.view_dir = normalized(d0 + e1 * u1 + e2 * u2);
+	out.t_emit = cur.t_emit;
+	out.g = cur.g;
+	out.apparent_distance = f.c * (t_obs - cur.t_emit);
+	out.found = cur.valid && cur_norm < tol;
+	return out;
+}
+
+namespace detail {
+
+// Latest emission time at which light from the body point at its flat-space retarded position
+// can reach x_obs at t_obs. Returns false if none within the history window.
+inline double retarded_gap(const Field& f, const Vec3& y_rel, double t_obs, Vec3 x_obs, double t)
+{
+	return length(x_obs - (center(f.trajectory, t) + y_rel)) - f.c * (t_obs - t);
+}
+
+inline bool flat_retarded_time(const Field& f, const Vec3& y_rel, double t_obs, Vec3 x_obs, double history,
+	double& t_e)
+{
+	const double c = f.c;
+	const double vmax = std::fabs(f.trajectory.peak_speed);
+	const double t_min = t_obs - history;
+	double tau = t_obs;
+	double g = retarded_gap(f, y_rel, t_obs, x_obs, tau);
+	if (g <= 0.0) {
+		t_e = t_obs;
+		return true;
+	}
+	const double floor_step = 1e-4;
+	while (tau > t_min) {
+		const double next = std::max(tau - std::max(g / (c + vmax), floor_step), t_min);
+		const double gn = retarded_gap(f, y_rel, t_obs, x_obs, next);
+		if (gn <= 0.0) {
+			double hi = tau, lo = next;
+			for (int i = 0; i < 60; ++i) {
+				const double mid = 0.5 * (hi + lo);
+				if (retarded_gap(f, y_rel, t_obs, x_obs, mid) > 0.0) {
+					hi = mid;
+				} else {
+					lo = mid;
+				}
+			}
+			t_e = hi;
+			return true;
+		}
+		tau = next;
+		g = gn;
+	}
+	return false;
+}
+
+} // namespace detail
+
+namespace detail {
+inline bool later_emission(const ImageSolution& a, const ImageSolution& b) { return a.t_emit > b.t_emit; }
+}
+
+inline std::vector<ImageSolution> solve_images(const Field& f, const Frame& body, double t_obs, Vec3 x_obs, Vec3 y,
+	const Vec3* previous_dir, int max_images = 2, const TraceOptions& opt = {})
+{
+	using namespace detail;
+	std::vector<ImageSolution> out;
+	std::vector<Vec3> seeds;
+	const Vec3 y_rel = to_world(body, y);
+	if (previous_dir) seeds.push_back(normalized(*previous_dir));
+	Vec3 flat_dir{0, 0, 1};
+	bool have_flat = false;
+	double t_e = 0;
+	if (flat_retarded_time(f, y_rel, t_obs, x_obs, opt.history, t_e)) {
+		flat_dir = normalized(center(f.trajectory, t_e) + y_rel - x_obs);
+		seeds.push_back(flat_dir);
+		have_flat = true;
+	}
+	const Vec3 base = previous_dir ? normalized(*previous_dir) : flat_dir;
+	if (previous_dir || have_flat) {
+		const Vec3 offset = x_obs - center(f.trajectory, t_obs);
+		Vec3 n = cross(f.trajectory.heading, offset);
+		if (length(n) < 1e-9 * std::max(1.0, length(offset))) {
+			Vec3 e1, e2;
+			tangent_basis(f.trajectory.heading, e1, e2);
+			n = e1;
+		}
+		n = normalized(n);
+		seeds.push_back(base - n * (2.0 * dot(base, n)));
+	}
+	for (const Vec3& seed : seeds) {
+		ImageSolution sol = solve_image(f, body, t_obs, x_obs, y, seed, opt);
+		if (!sol.found) continue;
+		bool duplicate = false;
+		for (const ImageSolution& other : out) {
+			const double cs = std::clamp(dot(other.view_dir, sol.view_dir), -1.0, 1.0);
+			if (std::acos(cs) < 1e-4) {
+				duplicate = true;
+				break;
+			}
+		}
+		if (!duplicate) out.push_back(sol);
+	}
+	std::sort(out.begin(), out.end(), detail::later_emission);
+	if (static_cast<int>(out.size()) > max_images) out.resize(static_cast<size_t>(max_images));
+	return out;
+}
+
+// Primary image of a body point for rendering: the warm-started solution if it still converges,
+// otherwise the latest-emission image among the section 6 seeds. found == false means no root.
+inline ImageSolution solve_primary_image(const Field& f, const Frame& body, double t_obs, Vec3 x_obs, Vec3 y,
+	const Vec3* previous_dir, const TraceOptions& opt = {})
+{
+	if (previous_dir) {
+		const ImageSolution warm = solve_image(f, body, t_obs, x_obs, y, *previous_dir, opt);
+		if (warm.found) return warm;
+	}
+	const std::vector<ImageSolution> all = solve_images(f, body, t_obs, x_obs, y, previous_dir, 2, opt);
+	return all.empty() ? ImageSolution{} : all.front();
+}
+
+// Timelike (mu = 1) integration of a particle from t0 to t1; p is the Eulerian gamma*v/c.
+inline void integrate_particle(const Field& f, double t0, double t1, Vec3& x, Vec3& p, double wall_step_factor = 0.02)
+{
+	const double c = f.c;
+	const double r_in = f.shape.inner(), r_out = f.shape.outer();
+	const double vp = std::fabs(f.trajectory.peak_speed);
+	detail::Ray s;
+	s.t = t0;
+	s.x = x;
+	s.p = p;
+	int guard = 0;
+	while (s.t < t1 && guard++ < 1000000) {
+		const double rem = t1 - s.t;
+		const double r = detail::relative_radius(f, s);
+		const double root = std::sqrt(dot(s.p, s.p) + 1.0);
+		const Vec3 vel = s.p * (c / root);
+		if (r > r_out) {
+			const double safe = (r - r_out) / (c + vp);
+			if (safe >= rem) {
+				s.x = s.x + vel * rem;
+				s.t = t1;
+				break;
+			}
+			if (safe > 1e-9) {
+				s.x = s.x + vel * safe;
+				s.t += safe;
+				continue;
+			}
+		} else if (r < r_in) {
+			const double safe = (r_in - r) / c;
+			const Vec3 dx_s = center(f.trajectory, s.t + std::min(rem, safe)) - center(f.trajectory, s.t);
+			if (safe >= rem) {
+				s.x = s.x + dx_s + vel * rem;
+				s.t = t1;
+				break;
+			}
+			if (safe > 1e-9) {
+				s.x = s.x + dx_s + vel * safe;
+				s.t += safe;
+				continue;
+			}
+		}
+		const double dt = std::min(rem, wall_step_factor * (r_out - r_in) / (c + std::fabs(speed(f.trajectory, s.t)) +
+			length(vel)));
+		detail::rk4_step(f, 1.0, s, dt);
+		++g_particle_steps;
+	}
+	x = s.x;
+	p = s.p;
+}
+
+// Section 7: Gaussian-band spectral reconstruction, closed form.
+namespace detail {
+
+constexpr double kBandCenter[3] = {1.0 / 0.610, 1.0 / 0.545, 1.0 / 0.465};
+constexpr double kBandWidth = 0.12;
+
+inline std::array<double, 9> raw_matrix(double g)
+{
+	std::array<double, 9> m{};
+	const double s = kBandWidth;
+	for (int k = 0; k < 3; ++k) {
+		for (int j = 0; j < 3; ++j) {
 			const double var = g * g * s * s + s * s;
 			const double d = g * kBandCenter[j] - kBandCenter[k];
 			m[k * 3 + j] = g * g * g * (g * s) * s / std::sqrt(var) * std::exp(-d * d / (2.0 * var));
