@@ -19,11 +19,21 @@ constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 1},
 };
 
+constexpr ShaderLayout::Register LayeredRegisters[] = {
+	Registers[0], Registers[1], Registers[2],
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 192, 1},
+};
+
 struct BatchedColorData {
 	float color[4];
 	float intensity;
 };
 static_assert(sizeof(BatchedColorData) == 20 && offsetof(BatchedColorData, intensity) == 16);
+struct BatchedLayerData {
+	BatchedColorData base;
+	float layerFilter;
+};
+static_assert(sizeof(BatchedLayerData) == 24 && offsetof(BatchedLayerData, layerFilter) == 20);
 static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, projMatrix) == 64);
 
 std::vector<std::uint8_t> shaderBytes(D3D12_SHADER_BYTECODE bytes)
@@ -195,7 +205,8 @@ D3D12_TEXTURE_ADDRESS_MODE samplerAddress(const material& state)
 
 DefaultMaterialPass::DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
 	ShaderFamily family)
-	: _device(device), _layout(device, Registers, std::size(Registers)), _family(family),
+	: _device(device), _layout(device, family == ShaderFamily::BatchedSpritesLayer ? LayeredRegisters : Registers,
+		  family == ShaderFamily::BatchedSpritesLayer ? std::size(LayeredRegisters) : std::size(Registers)), _family(family),
 	  _vertex(shaderBytes(vertex)), _pixel(shaderBytes(pixel))
 {
 	requireStockShaderSupport(device);
@@ -273,14 +284,25 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 		!draw.texture.available(upload) || draw.layer >= draw.texture.layerCount()) {
 		throw std::invalid_argument("Missing native default-material draw resources");
 	}
+	const bool layered = _family == ShaderFamily::BatchedSpritesLayer;
+	const int layerFilter = draw.state.get_layer_filter();
+	if ((layered && (!draw.entryDepth || (layerFilter != 1 && layerFilter != 2) ||
+			draw.entryDepthView.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D)) ||
+		(!layered && (draw.entryDepth || layerFilter))) {
+		throw std::invalid_argument("Mismatched D3D12 batched entry-depth bindings");
+	}
 	const auto ia = describeInput(draw.layout, (1u << VATTRIB_POSITION) | (1u << VATTRIB_COLOR) |
 		(1u << VATTRIB_TEXCOORD));
 	auto* pso = pipeline(ia, target, draw);
 	const auto rgba = draw.state.get_color();
 	const auto generic = [&] {
-		if (_family == ShaderFamily::BatchedSprites) {
+		if (_family != ShaderFamily::Default) {
 			const BatchedColorData data{{rgba.a1d[0], rgba.a1d[1], rgba.a1d[2], rgba.a1d[3]},
 				draw.state.get_color_scale()};
+			if (layered) {
+				const BatchedLayerData withLayer{data, static_cast<float>(layerFilter)};
+				return upload.uploadConstants(&withLayer, sizeof(withLayer));
+			}
 			return upload.uploadConstants(&data, sizeof(data));
 		}
 		genericData_default_material_v_sdr data{};
@@ -334,6 +356,11 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	_device->CreateConstantBufferView(&culled, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 0));
 	_device->CreateConstantBufferView(&transforms, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1));
 	draw.texture.createArrayView(_layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32));
+	if (layered) {
+		upload.retain(draw.entryDepth);
+		_device->CreateShaderResourceView(draw.entryDepth, &draw.entryDepthView,
+			_layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 192));
+	}
 	D3D12_SAMPLER_DESC sampler{};
 	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 	const auto address = samplerAddress(draw.state);

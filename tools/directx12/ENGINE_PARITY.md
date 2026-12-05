@@ -277,9 +277,21 @@ which seeds the composite before all light additions. Stock light
 collection and shadowed, environment and post-processing paths still
 need integration and runtime verification.
 
-The entry-depth pass now has its own native float target and recording
+The entry-depth pass has its own native float target and recording
 lease. It writes stock view-axis entry depth and validity, not hardware
-Z. No layering consumer is connected yet; any consumer must use matching
-full-resolution entry coordinates. The optional debug device emits native
+Z. A private pass-4 resolve uses exact entry retrace only with valid
+transport and full-resolution entry maps for the same bubble; it can
+fall back to pass 2 or direct tracing. Explicit private sprite draws can
+consume the matching entry map using stock near/far filtering and the
+corrected drawable-to-map row mapping. Shared pre-lens/far and post-lens
+particle scheduling, multi-field layer ownership, and GPU validation
+remain open. The optional debug device emits native
 command-list scope markers without adding dependencies or balance changes
 to normal rendering.
+
+An opt-in adapter packs the actual stock unshadowed light list, applies
+stock cockpit profiles and resolves directional, ambient, point, cone
+and tube lights without global state mutation. Shadow-enabled and
+unsupported light lists fail closed. The private unlit diffuse G-buffer
+variant sends base color to emissive while preserving depth and clearing
+albedo RGB, specular and ambient visibility to avoid relighting.

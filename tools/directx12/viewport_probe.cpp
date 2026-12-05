@@ -4,6 +4,7 @@
 #include "globalincs/systemvars.h"
 #include "graphics/directx12/engine_startup.h"
 #include "graphics/directx12/engine_adaptive_lens_map.h"
+#include "graphics/directx12/engine_batched_sprites.h"
 #include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
@@ -542,6 +543,7 @@ void runFrameBridge()
 		options.warp = true;
 		options.directLens = true;
 		options.adaptiveLensMapDivisor = 3;
+		options.adaptiveExactEntry = true;
 		options.ordinaryDistortion = true;
 		options.imgui = true;
 		options.softParticles = true;
@@ -635,7 +637,8 @@ void runFrameBridge()
 		require(dispatch.gf_maybe_create_shader(SDR_TYPE_DEFAULT_MATERIAL, 0) >= 0 &&
 			dispatch.gf_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, 0) >= 0 &&
 			dispatch.gf_maybe_create_shader(SDR_TYPE_ROCKET_UI, 0) >= 0 &&
-			dispatch.gf_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, SDR_FLAG_EFFECT_LAYERING) < 0,
+			dispatch.gf_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, SDR_FLAG_EFFECT_LAYERING) >= 0 &&
+			dispatch.gf_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, SDR_FLAG_EFFECT_LAYERING | 0x80000000u) < 0,
 			"Private shader warmup did not distinguish audited and unavailable stock variants");
 		bool rejectedDuplicate = false;
 		try {
@@ -709,15 +712,16 @@ void runFrameBridge()
 			const int ao = bm_create(32, 1, 1, aoPixels.data(), BMP_TEX_XPARENT);
 			const int emissive = bm_create(32, 1, 1, emissivePixels.data(), BMP_TEX_XPARENT);
 			require(normal >= 0 && spec >= 0 && ao >= 0 && emissive >= 0, "Could not create deferred model maps");
-			for (int pass = 0; pass < 9; ++pass) {
+			for (int pass = 0; pass < 10; ++pass) {
 				const bool batched = pass == 1;
+				const bool unlit = pass == 9;
 				pointFixture = pass == 2;
-				directionalFixture = pass == 3;
+				directionalFixture = pass == 3 || unlit;
 				coneFixture = pass == 4;
 				const bool emissiveFixture = pass == 7;
 				tubeFixture = pass == 8;
 				const bool aoFixture = pass >= 5 && pass <= 7;
-				const bool mapped = directionalFixture || aoFixture;
+				const bool mapped = (directionalFixture && !unlit) || aoFixture;
 				if (pass == 6) {
 					aoPixels = {0, 128, 255, 255}; // Green reduces albedo, red leaves ambient visibility.
 					dispatch.gf_update_texture(ao, 32, aoPixels.data(), 1, 1);
@@ -731,7 +735,7 @@ void runFrameBridge()
 					transform.a1d[15] = 0; // Stock batch visibility marker.
 					dispatch.gf_update_transform_buffer(&transform, sizeof(transform));
 				}
-				drawStockModel(dispatch, greenBitmap, true, -0.5f, emissiveFixture ? emissive : -1,
+				drawStockModel(dispatch, greenBitmap, !unlit, -0.5f, emissiveFixture ? emissive : -1,
 					ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
 					[](model_material& material) {
 						material.set_high_dynamic_range(true);
@@ -741,7 +745,9 @@ void runFrameBridge()
 				dispatch.gf_deferred_lighting_finish();
 				dispatch.gf_scene_texture_end();
 				require(bridge.flip(&pixel), "Private G-buffer and stock lighting did not present");
-				if (pointFixture || directionalFixture || coneFixture || tubeFixture) {
+				if (unlit) {
+					checkPixel(pixel, {0, 255, 0, 255});
+				} else if (pointFixture || directionalFixture || coneFixture || tubeFixture) {
 					require(!pixel[0] && pixel[1] > 190 && !pixel[2], "Stock light did not add to the ambient pixel");
 				} else if (emissiveFixture) {
 					require(pixel[0] > 100 && pixel[1] > 125 && !pixel[2],
@@ -1121,14 +1127,19 @@ void runFrameBridge()
 		int width = 0, height = 0;
 		require(SDL_GetWindowSizeInPixels(startup->viewport().toSDLWindow(), &width, &height) &&
 			width >= 8 && height >= 8, "Could not locate the optical reference sample");
-		for (const bool useLens : {false, true}) {
+		for (int opticalCase = 0; opticalCase < 5; ++opticalCase) {
+			const bool useLens = opticalCase != 0;
+			auto field = onAxis;
+			if (opticalCase >= 2) {
+				field.anchor.xyz.y = 2; // Mirrored entry-map texel is outside this shifted sphere.
+			}
 			++Framecount;
 			dispatch.gf_scene_texture_begin();
 			dispatch.gf_set_clear_color(255, 0, 0);
 			dispatch.gf_clear();
 			dispatch.gf_set_viewport(0, 0, dispatch.max_w, dispatch.max_h);
 			if (useLens) {
-				batching_add_warp_bubble(greenBitmap, 3, onAxis);
+				batching_add_warp_bubble(greenBitmap, 3, field);
 			}
 			require(batching_warp_bubbles_queued() == useLens,
 				"Unexpected stock queue state for the on-axis reference");
@@ -1137,10 +1148,33 @@ void runFrameBridge()
 			dispatch.gf_set_clear_color(0, 0, 255);
 			dispatch.gf_clear();
 			batching_render_all(true);
+			if (opticalCase >= 2) {
+				struct LayerVertex { float xyz[3]; std::uint8_t rgba[4]; float uv[4]; };
+				const float depth = opticalCase == 4 ? 8.0f : 4.0f;
+				const auto vertex = [depth](float x, float y) -> LayerVertex {
+					return {{x,y + depth * 0.25f,-depth}, {255,255,255,255}, {0.5f,0.5f,0,1}};
+				};
+				const LayerVertex quad[]{vertex(-1,1), vertex(1,1), vertex(-1,-1),
+					vertex(-1,-1), vertex(1,1), vertex(1,-1)};
+				vertex_layout layout;
+				layout.add_vertex_component(vertex_format_data::POSITION3, sizeof(LayerVertex), offsetof(LayerVertex, xyz));
+				layout.add_vertex_component(vertex_format_data::COLOR4, sizeof(LayerVertex), offsetof(LayerVertex, rgba));
+				layout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(LayerVertex), offsetof(LayerVertex, uv));
+				const auto vb = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+				dispatch.gf_update_buffer_data(vb, sizeof(quad), quad);
+				batched_bitmap_material layer;
+				material_set_batched_opaque_bitmap(&layer, greenBitmap, 1.0f);
+				layer.set_depth_mode(ZBUFFER_TYPE_NONE);
+				layer.set_layer_filter(opticalCase == 3 ? 2 : 1, dx::EngineBatchedSprites::CurrentPrivateEntry);
+				dispatch.gf_render_primitives_batched(&layer, PRIM_TYPE_TRIS, &layout, 0, 6, vb);
+				dispatch.gf_delete_buffer(vb);
+			}
 			dispatch.gf_scene_texture_end();
-			require(bridge.flip(&pixel, {static_cast<UINT>(width / 2), static_cast<UINT>(height / 2)}),
+			const auto readY = opticalCase >= 2 ? height * 3 / 8 : height / 2;
+			require(bridge.flip(&pixel, {static_cast<UINT>(width / 2), static_cast<UINT>(readY)}),
 				"On-axis direct lens reference did not present");
-			checkPixel(pixel, useLens ? Pixel{255, 0, 0, 255} : Pixel{0, 0, 255, 255});
+			checkPixel(pixel, opticalCase >= 3 ? Pixel{0, 255, 0, 255} :
+				useLens ? Pixel{255, 0, 0, 255} : Pixel{0, 0, 255, 255});
 		}
 		vm_matrix4_set_identity(&gr_projection_matrix);
 
@@ -1251,8 +1285,8 @@ void run()
 	dx::SwapChain::Recording frame{};
 	require(viewport.beginFrame(frame), "Could not acquire initial SDL frame");
 	{
-		// Actual stock pass-1 draw, independently of the direct lens
-		// queue, which still has no adaptive resolve consumer.
+		// Independently verify stock pass-1 and pass-3 resource ownership.
+		// The private lens queue exercises their paired resolve separately.
 		adaptive = std::make_unique<dx::EngineAdaptiveLensMap>(viewport.device().gpu.Get(), primitives->buffers());
 		require(!adaptive->sampled(frame, viewport.transientUpload()), "Lens map became ready before its writer");
 		constexpr float corners[][4]{{1,0,0,-1},{0,0,0,-1},{0,1,0,-1},{1,0,0,-1},{0,1,0,-1},{1,1,0,-1}};

@@ -396,7 +396,6 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 		trace = alcTrace(viewDirection, false);
 	}
 	alcEntryDepth = trace.entry * viewDirection.z;
-#ifndef FSO_D3D12_LENS_RESOLVE
 	if (warp_grid.x > 3.5 && fromMap) {
 		// The entry map of the emitters that straddle the field is traced exactly, one ray per pixel. The lens map
 		// interpolates the entry, so the depth this pass writes is traced the same way to match it. A pixel that
@@ -404,7 +403,6 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 		AlcTrace reached = alcTrace(viewDirection, true);
 		alcEntryDepth = reached.entry * viewDirection.z;
 	}
-#endif
 	vec3 dSkyX = dFdx(trace.sky);
 	vec3 dSkyY = dFdy(trace.sky);
 	return alcShade(trace, screenUV, scale, dSkyX, dSkyY, dUVx, dUVy, true);

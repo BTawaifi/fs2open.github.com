@@ -9,6 +9,7 @@
 #include "engine_ordinary_distortion.h"
 #include "engine_particles.h"
 #include "engine_deferred_models.h"
+#include "engine_deferred_lights.h"
 #include "engine_model_transforms.h"
 #include "deferred_ambient_pass.h"
 #include "deferred_point_pass.h"
@@ -92,6 +93,13 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		}
 		_adaptiveLensMap = std::make_unique<EngineAdaptiveLensMap>(device, _primitives->buffers());
 	}
+	if (_options.adaptiveExactEntry) {
+		if (!_adaptiveLensMap) {
+			throw std::invalid_argument("D3D12 exact lens entry needs the private transport map");
+		}
+		_adaptiveEntryMap = std::make_unique<EngineAdaptiveLensMap>(device, _primitives->buffers(),
+			EngineAdaptiveLensMap::Kind::EntryDepth);
+	}
 	if (_options.ordinaryDistortion) {
 		_ordinaryDistortion = std::make_unique<EngineOrdinaryDistortion>(device, _primitives->buffers(), _primitives->bitmaps());
 	}
@@ -106,10 +114,10 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		_deferredModels = std::make_unique<EngineDeferredModels>(device, _primitives->buffers(),
 			_primitives->uniforms(), _primitives->bitmaps(), *_modelTransforms);
 		_deferredAmbient = std::make_unique<DeferredAmbientPass>(device);
-		if (_options.deferredPointLights || _options.deferredConeLights || _options.deferredTubeLights) {
+		if (_options.stockSceneDeferredLights || _options.deferredPointLights || _options.deferredConeLights || _options.deferredTubeLights) {
 			_deferredPoint = std::make_unique<DeferredPointPass>(device);
 		}
-		if (_options.deferredDirectionalLights) {
+		if (_options.stockSceneDeferredLights || _options.deferredDirectionalLights) {
 			_deferredDirectional = std::make_unique<DeferredDirectionalPass>(device);
 		}
 	}
@@ -238,6 +246,14 @@ void EngineFrameBridge::install()
 		const auto draw = primitiveTarget(stencil != GR_STENCIL_NONE || material->is_stencil_enabled() ||
 			material->get_depth_mode() != ZBUFFER_TYPE_NONE);
 		if (draw) {
+			if (material->get_layer_filter() && material->get_layer_map() == EngineBatchedSprites::CurrentPrivateEntry &&
+				_phase == Phase::Scene && !_bitmapTarget && _entryReady &&
+				_adaptiveEntryMap && _adaptiveBubble) {
+				const EngineBatchedSprites::EntryLayer layer{*_adaptiveEntryMap, *_adaptiveBubble};
+				_batchedSprites->draw(*draw, *material, type, *layout, first, count, buffer,
+					stencil, _primitives->colorWritesEnabled(), &layer);
+				return;
+			}
 			_batchedSprites->draw(*draw, *material, type, *layout, first, count, buffer,
 				stencil, _primitives->colorWritesEnabled());
 		}
@@ -364,6 +380,7 @@ void EngineFrameBridge::install()
 		if (_phase == Phase::Scene && !_skipped && !_bitmapTarget) {
 			_adaptiveBubble = nullptr;
 			_adaptiveReady = false;
+			_entryReady = false;
 			_viewport.captureEffectSnapshot(batching_warp_bubbles_queued(), mode == EffectSnapshotMode::LensRefresh);
 		}
 	};
@@ -398,6 +415,7 @@ void EngineFrameBridge::install()
 					if (_adaptiveBubble != material->get_warp_bubble()) {
 						_adaptiveBubble = material->get_warp_bubble();
 						_adaptiveReady = false;
+						_entryReady = false;
 						auto writer = *material;
 						writer.set_lens_pass(1, width, height);
 						writer.set_blend_mode(ALPHA_BLEND_NONE);
@@ -411,13 +429,25 @@ void EngineFrameBridge::install()
 								throw;
 							}
 						}
+						if (_adaptiveReady && _adaptiveEntryMap) {
+							writer.set_lens_pass(3, static_cast<int>(views->width), static_cast<int>(views->height));
+							try {
+								_adaptiveEntryMap->write(*_viewport.activeFrame(), _viewport.transientUpload(),
+									_viewport.transientDescriptors(), glClip, writer, type, *layout, first, count, buffer);
+								_entryReady = true;
+							} catch (const HResultError& error) {
+								if (error.code() != DXGI_ERROR_UNSUPPORTED && error.code() != E_OUTOFMEMORY) {
+									throw;
+								}
+							}
+						}
 					}
 					if (_adaptiveReady) {
 						auto resolve = *material;
-						resolve.set_lens_pass(2, width, height);
+						resolve.set_lens_pass(_entryReady ? 4 : 2, width, height);
 						_directLens->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
 							*views, scissor, glClip, *snapshot, resolve, type, *layout, first, count, buffer,
-							ENVMAP > 0 ? ENVMAP : -1, _adaptiveLensMap.get());
+							ENVMAP > 0 ? ENVMAP : -1, _adaptiveLensMap.get(), _entryReady ? _adaptiveEntryMap.get() : nullptr);
 						return;
 					}
 				}
@@ -561,6 +591,15 @@ void EngineFrameBridge::installDeferred()
 		}
 		if (!_deferredLightViews) {
 			throw std::logic_error("D3D12 private deferred lighting has no G-buffer inputs");
+		}
+		if (_options.stockSceneDeferredLights) {
+			drawStockDeferredLights(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
+				_viewport.transientUpload(), *_deferredLightViews, *_deferredAmbient, *_deferredDirectional,
+				*_deferredPoint, gr_view_matrix, gr_projection_matrix, gr_near_plane,
+				_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL);
+			_viewport.finishDeferredLighting();
+			_deferredLightViews.reset();
+			return;
 		}
 		_deferredAmbient->draw(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
 			_viewport.transientUpload(), *_deferredLightViews, *_options.deferredAmbient, gr_near_plane);
@@ -772,6 +811,7 @@ void EngineFrameBridge::resetFrame() noexcept
 	_deferredLightViews.reset();
 	_adaptiveBubble = nullptr;
 	_adaptiveReady = false;
+	_entryReady = false;
 	if (_modelTransforms) {
 		_modelTransforms->clear();
 	}

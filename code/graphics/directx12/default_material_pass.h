@@ -11,7 +11,7 @@ namespace graphics::directx12 {
 // default-material-v/f shaders, not a custom replacement for stock geometry.
 class DefaultMaterialPass {
 public:
-	enum class ShaderFamily { Default, BatchedSprites };
+	enum class ShaderFamily { Default, BatchedSprites, BatchedSpritesLayer };
 	enum class ClipDepth { OpenGL, ZeroToOne };
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color;
@@ -43,6 +43,8 @@ public:
 		float alphaThreshold;
 		bool colorWritesEnabled = true;
 		int globalStencilMode = GR_STENCIL_NONE;
+		ID3D12Resource* entryDepth = nullptr;
+		D3D12_SHADER_RESOURCE_VIEW_DESC entryDepthView{};
 	};
 
 	DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,

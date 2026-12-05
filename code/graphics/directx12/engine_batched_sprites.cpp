@@ -1,4 +1,5 @@
 #include "engine_batched_sprites.h"
+#include "engine_adaptive_lens_map.h"
 
 #include "bmpman/bmpman.h"
 #include "graphics/material.h"
@@ -33,7 +34,7 @@ const vertex_format_data& spriteUv(const vertex_layout& layout)
 } // namespace
 
 EngineBatchedSprites::EngineBatchedSprites(ID3D12Device* device, BufferStore& buffers, EngineBitmaps& bitmaps)
-	: _buffers(buffers), _bitmaps(bitmaps),
+	: _device(device), _buffers(buffers), _bitmaps(bitmaps),
 	  _pass(device, embeddedStockShader(StockShader::BatchedSprites).vertex,
 		  embeddedStockShader(StockShader::BatchedSprites).pixel, DefaultMaterialPass::ShaderFamily::BatchedSprites)
 {
@@ -41,16 +42,40 @@ EngineBatchedSprites::EngineBatchedSprites(ID3D12Device* device, BufferStore& bu
 
 void EngineBatchedSprites::draw(const EnginePrimitives::DrawFrame& frame, batched_bitmap_material& material,
 	primitive_type type, const vertex_layout& layout, int first, int count, gr_buffer_handle vertices,
-	int globalStencilMode, bool colorWritesEnabled)
+	int globalStencilMode, bool colorWritesEnabled, const EntryLayer* entryLayer)
 {
 	if (!count) {
 		return;
 	}
 	if (type != PRIM_TYPE_TRIS || first < 0 || count < 0 || count % 3 ||
-		material.get_shader_type() != SDR_TYPE_BATCHED_BITMAP || material.get_layer_filter() != 0 ||
+		material.get_shader_type() != SDR_TYPE_BATCHED_BITMAP ||
 		material.get_clip_plane().enabled || material.get_texture_type() == TCACHE_TYPE_AABITMAP ||
 		!std::isfinite(material.get_color_scale())) {
 		throw std::invalid_argument("Unsupported stock D3D12 batched sprite material or geometry");
+	}
+	const auto filter = material.get_layer_filter();
+	if (filter < 0 || filter > 2 || ((filter != 0) != (entryLayer != nullptr))) {
+		throw std::invalid_argument("D3D12 split sprite draws need a pass-3 map and a stock near or far filter");
+	}
+	std::optional<SceneTargets::SampledColor> sampledEntry;
+	if (entryLayer) {
+		const auto& vp = frame.target.viewport;
+		if (vp.TopLeftX != 0 || vp.TopLeftY != 0 || !(vp.Width >= 1) || !(vp.Height >= 1) ||
+			vp.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || vp.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+			std::floor(vp.Width) != vp.Width || std::floor(vp.Height) != vp.Height || frame.target.flipClipY ||
+			!entryLayer->map.entryReady(frame.recording, frame.upload, entryLayer->bubble,
+				static_cast<UINT>(vp.Width), static_cast<UINT>(vp.Height))) {
+			throw std::invalid_argument("D3D12 split sprite draw requires its current full-resolution entry map");
+		}
+		sampledEntry = entryLayer->map.sampled(frame.recording, frame.upload);
+		if (!sampledEntry) {
+			throw std::logic_error("D3D12 split sprite entry map lease expired");
+		}
+		if (!_entryPass) {
+			const auto shaders = embeddedStockShader(StockShader::BatchedSpritesLayer);
+			_entryPass = std::make_unique<DefaultMaterialPass>(_device.Get(), shaders.vertex, shaders.pixel,
+				DefaultMaterialPass::ShaderFamily::BatchedSpritesLayer);
+		}
 	}
 	const auto handle = material.get_texture_map(TM_BASE_TYPE);
 	// Stock batching groups by bm_get_base_frame and preserves each
@@ -80,8 +105,9 @@ void EngineBatchedSprites::draw(const EnginePrimitives::DrawFrame& frame, batche
 		}
 	}
 	const auto& texture = _bitmaps.resolveArray(handle, frame.recording, frame.upload);
-	_pass.draw(frame.recording.commands, _buffers, frame.upload, frame.descriptors, frame.target,
-		{material, layout, type, vertices, 0, first, count, texture, 0, 0.0f, colorWritesEnabled, globalStencilMode});
+	(entryLayer ? *_entryPass : _pass).draw(frame.recording.commands, _buffers, frame.upload, frame.descriptors, frame.target,
+		{material, layout, type, vertices, 0, first, count, texture, 0, 0.0f, colorWritesEnabled, globalStencilMode,
+			sampledEntry ? sampledEntry->image : nullptr, sampledEntry ? sampledEntry->view : D3D12_SHADER_RESOURCE_VIEW_DESC{}});
 }
 
 } // namespace graphics::directx12

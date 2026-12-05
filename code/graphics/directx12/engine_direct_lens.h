@@ -10,7 +10,7 @@ namespace graphics::directx12 {
 class EngineBitmaps;
 class EngineAdaptiveLensMap;
 
-// The stock Alcubierre direct ray pass (0) and private adaptive resolve (2). The caller owns scene
+// The stock Alcubierre direct ray pass (0) and private adaptive resolves (2, 4). The caller owns scene
 // capture ordering and supplies the active environment handle if available.
 class EngineDirectLens {
 public:
@@ -20,7 +20,7 @@ public:
 		const SceneTargets::WritableViews& target, D3D12_RECT scissor, bool openGlClipDepth,
 		const SceneTargets::SampledColor& source, distortion_material& material, primitive_type type,
 		const vertex_layout& layout, int first, int count, gr_buffer_handle vertices, int environmentBitmap = -1,
-		const EngineAdaptiveLensMap* adaptiveMap = nullptr);
+		const EngineAdaptiveLensMap* adaptiveMap = nullptr, const EngineAdaptiveLensMap* entryMap = nullptr);
 
 private:
 	ID3D12PipelineState* pipeline(const InputAssembly& input, bool resolve);

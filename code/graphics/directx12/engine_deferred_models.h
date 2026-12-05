@@ -25,7 +25,7 @@ public:
 
 private:
 	const ForwardModel& pipeline(const InputAssembly& input, const model_material& material, BOOL frontCounterClockwise,
-		bool batched, bool normalSpec, bool ambient, bool glow);
+		bool batched, bool normalSpec, bool ambient, bool glow, bool unlit);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore& _buffers;
 	EngineUniforms& _uniforms;

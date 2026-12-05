@@ -71,8 +71,11 @@ constexpr AuditedVariant DeferredNormalSpecAmbient{StockShader::DeferredDiffuseH
 constexpr AuditedVariant DeferredCone{StockShader::DeferredCone, "private deferred cone"};
 constexpr AuditedVariant DeferredTube{StockShader::DeferredTube, "private deferred tube"};
 constexpr AuditedVariant DeferredGlow{StockShader::DeferredDiffuseHdrNormalSpecAmbientGlow, "private deferred glow model"};
+constexpr AuditedVariant DeferredUnlit{StockShader::DeferredDiffuseHdrUnlit, "private deferred unlit model"};
 constexpr AuditedVariant LensMap{StockShader::AlcubierreLensMap, "private adaptive map"};
 constexpr AuditedVariant LensResolve{StockShader::AlcubierreLensResolve, "private adaptive resolve"};
+constexpr AuditedVariant LensEntryMap{StockShader::AlcubierreEntryMap, "private adaptive entry-depth"};
+constexpr AuditedVariant BatchedEntryLayer{StockShader::BatchedSpritesLayer, "private entry-layer sprites"};
 constexpr AuditedVariant DeferredAmbient{StockShader::DeferredAmbient, "private deferred ambient"};
 constexpr AuditedVariant DeferredPoint{StockShader::DeferredPoint, "private deferred point"};
 constexpr AuditedVariant DeferredDirectional{StockShader::DeferredDirectional, "private deferred directional"};
@@ -88,6 +91,7 @@ struct ShaderOptions {
 	bool deferredCone;
 	bool deferredTube;
 	bool adaptiveLens;
+	bool adaptiveExactEntry;
 };
 
 bool hasAuditedPair(StockShader shader)
@@ -121,6 +125,10 @@ void requireAuditedPack(const ShaderOptions& options)
 		require(LensMap);
 		require(LensResolve);
 	}
+	if (options.adaptiveExactEntry) {
+		require(LensEntryMap);
+		require(BatchedEntryLayer);
+	}
 	if (options.hdrHull) {
 		for (const auto& variant : HullVariants) {
 			require(variant);
@@ -133,7 +141,8 @@ void requireAuditedPack(const ShaderOptions& options)
 		require(SoftParticle);
 	}
 	if (options.deferred) {
-		for (const auto variant : {DeferredDiffuse, DeferredBatched, DeferredNormalSpec, DeferredNormalSpecAmbient, DeferredGlow, DeferredAmbient}) {
+		for (const auto variant : {DeferredDiffuse, DeferredBatched, DeferredNormalSpec, DeferredNormalSpecAmbient,
+			DeferredGlow, DeferredAmbient, DeferredUnlit}) {
 			require(variant);
 		}
 		if (options.deferredPoint || options.deferredCone || options.deferredTube) {
@@ -159,6 +168,9 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, const
 	case SDR_TYPE_GAMMA_BLIT:
 		return flags == 0 ? std::optional{Gamma.shader} : std::nullopt;
 	case SDR_TYPE_BATCHED_BITMAP:
+		if (options.adaptiveExactEntry && flags == SDR_FLAG_EFFECT_LAYERING) {
+			return BatchedEntryLayer.shader;
+		}
 		return flags == 0 ? std::optional{BatchedSprites.shader} : std::nullopt;
 	case SDR_TYPE_ROCKET_UI:
 		return flags == 0 ? std::optional{RocketUI.shader} : std::nullopt;
@@ -182,6 +194,7 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, const
 			constexpr unsigned deferred = MODEL_SDR_FLAG_DEFERRED | MODEL_SDR_FLAG_DIFFUSE |
 				MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT;
 			switch (flags) {
+			case deferred & ~MODEL_SDR_FLAG_LIGHT: return DeferredUnlit.shader;
 			case deferred: return DeferredDiffuse.shader;
 			case deferred | MODEL_SDR_FLAG_TRANSFORM: return DeferredBatched.shader;
 			case deferred | MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC: return DeferredNormalSpec.shader;
@@ -406,9 +419,17 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	}
 	const ShaderOptions shaders{options.directLens, options.ordinaryDistortion, options.softParticles,
 		options.directLens && static_cast<bool>(options.toneMapping), options.deferredAmbient.has_value(),
-		static_cast<bool>(options.deferredPointLights), static_cast<bool>(options.deferredDirectionalLights),
+		options.stockSceneDeferredLights || static_cast<bool>(options.deferredPointLights),
+		options.stockSceneDeferredLights || static_cast<bool>(options.deferredDirectionalLights),
 		static_cast<bool>(options.deferredConeLights), static_cast<bool>(options.deferredTubeLights),
-		options.adaptiveLensMapDivisor > 0};
+		options.adaptiveLensMapDivisor > 0, options.adaptiveExactEntry};
+	if (options.stockSceneDeferredLights && (options.deferredPointLights || options.deferredDirectionalLights ||
+		options.deferredConeLights || options.deferredTubeLights)) {
+		throw std::invalid_argument("Private DX12 stock lights cannot mix with fixture light providers");
+	}
+	if (shaders.adaptiveExactEntry && !shaders.adaptiveLens) {
+		throw std::invalid_argument("Private DX12 exact lens entry requires an adaptive map");
+	}
 	if (shaders.adaptiveLens && (!shaders.directLens || options.adaptiveLensMapDivisor > 16)) {
 		throw std::invalid_argument("Private DX12 adaptive lens requires the direct path and a valid divisor");
 	}

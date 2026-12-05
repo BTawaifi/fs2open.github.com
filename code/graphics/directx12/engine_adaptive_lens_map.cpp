@@ -196,10 +196,22 @@ void EngineAdaptiveLensMap::write(const SwapChain::Recording& recording, FrameUp
 	_readyEffort = material.get_lens_effort();
 }
 
+bool EngineAdaptiveLensMap::ready(const SwapChain::Recording& recording, const FrameUpload& upload) const noexcept
+{
+	return _ready && recording.commands && recording.commands == _readyList && upload.owns(_ready);
+}
+
+bool EngineAdaptiveLensMap::entryReady(const SwapChain::Recording& recording, const FrameUpload& upload,
+	const AlcubierreBubbleView& bubble, UINT width, UINT height) const noexcept
+{
+	return _kind == Kind::EntryDepth && _readyBubble == &bubble && ready(recording, upload) &&
+		_map->GetDesc().Width == width && _map->GetDesc().Height == height;
+}
+
 std::optional<SceneTargets::SampledColor> EngineAdaptiveLensMap::sampled(const SwapChain::Recording& recording,
 	FrameUpload& upload, const distortion_material* forResolve) const
 {
-	if (!_ready || !recording.commands || recording.commands != _readyList || !upload.owns(_ready)) {
+	if (!ready(recording, upload)) {
 		return std::nullopt;
 	}
 	if (forResolve && (_kind != Kind::Transport || forResolve->get_warp_bubble() != _readyBubble ||

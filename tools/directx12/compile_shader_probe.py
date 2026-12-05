@@ -73,6 +73,8 @@ PRESENTATION_STAGES = (
     ("scene-copy", "post-v.sdr", "copy-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-gamma", "post-v.sdr", "gamma-correct-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("batched-sprites-color", "batched-v.sdr", "batched-f.sdr", ("FSO_D3D12_BATCHED_COLOR",)),
+    ("batched-sprites-layer", "batched-v.sdr", "batched-f.sdr",
+        ("FSO_D3D12_BATCHED_COLOR", "FLAG_ALCUBIERRE_LAYER", "FSO_D3D12_BATCHED_ENTRY_LAYER")),
     ("alcubierre-direct", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS")),
     ("stock-video-yuv", "video-v.sdr", "video-f.sdr", ("FSO_D3D12_VIDEO_YUV",)),
     ("distortion-ordinary", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FSO_D3D12_ORDINARY_DISTORTION",)),
@@ -97,6 +99,8 @@ PRESENTATION_STAGES = (
     ("model-deferred-diffuse-hdr-normal-spec-ambient-glow", "main-v.sdr", "main-f.sdr",
         ("FSO_D3D12_GBUFFER", "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR",
          "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_NORMAL", "MODEL_SDR_FLAG_SPEC", "MODEL_SDR_FLAG_AMBIENT", "MODEL_SDR_FLAG_GLOW")),
+    ("model-deferred-diffuse-hdr-unlit", "main-v.sdr", "main-f.sdr",
+        ("FSO_D3D12_GBUFFER", "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR")),
     ("model-deferred-diffuse-hdr-batched", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER",
         "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_TRANSFORM")),
 )
@@ -366,12 +370,15 @@ def verify_direct_lens(info, dump, fragment, map_only=False, resolve=False):
     if reflected != {bool(i): dict(enumerate(expected)) for i, (_, expected) in bindings.items()}:
         raise RuntimeError("DXIL direct lens member offsets disagree with host layout")
 
-def verify_batched_sprites(info, dump, signature, fragment):
+def verify_batched_sprites(info, dump, signature, fragment, layered=False):
     resources = {("b", 0, 2): 1}
     resources.update({("t", 32, 1): 1, ("s", 32, 1): 1} if fragment else {("b", 1, 2): 1})
+    if fragment and layered:
+        resources[("t", 192, 1)] = 1
     if dxil_contract(dump) != resources:
         raise RuntimeError("DXIL batched sprite resources disagree with native bindings")
-    bindings = {(2, 0): (20, (0, 16), ("vec4", "float"))}
+    bindings = {(2, 0): (24, (0, 16, 20), ("vec4", "float", "float")) if layered
+                else (20, (0, 16), ("vec4", "float"))}
     if not fragment:
         bindings[(2, 1)] = (128, (0, 64), ("mat4", "mat4"))
     blocks = info.get("ubos", [])
@@ -385,17 +392,24 @@ def verify_batched_sprites(info, dump, signature, fragment):
             raise RuntimeError("SPIR-V batched sprite uniforms disagree with host layout")
         if b["binding"] == 1 and not all(m.get("matrix_stride") == 16 for m in members):
             raise RuntimeError("SPIR-V batched sprite matrix stride disagrees with host layout")
-    textures = [(t["set"], t["binding"], t["type"]) for t in info.get("textures", [])]
-    if textures != ([(1, 1, "sampler2DArray")] if fragment else []):
+    textures = sorted((t["set"], t["binding"], t["type"]) for t in info.get("textures", []))
+    expected_textures = [(1, 1, "sampler2DArray")] if fragment else []
+    if fragment and layered:
+        expected_textures.append((1, 6, "sampler2D"))
+    if textures != expected_textures:
         raise RuntimeError("SPIR-V batched sprite base map must be one texture array")
     constants = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
-    rows = re.findall(r"(?m)^;\s+(?:row_major\s+)?(float\w*) _\d+_m(\d+);\s+; Offset:\s*(\d+)", constants)
+    rows = re.findall(r"(?m)^;\s+(?:row_major\s+)?(float\w*|int) _\d+_m(\d+);\s+; Offset:\s*(\d+)", constants)
     expected_rows = [("float4", "0", "0"), ("float", "1", "16")]
+    if layered:
+        expected_rows.append(("float", "2", "20"))
     if not fragment:
         expected_rows += [("float4x4", "0", "0"), ("float4x4", "1", "64")]
     if sorted(rows) != sorted(expected_rows):
         raise RuntimeError("DXIL batched sprite uniform offsets disagree with host layout")
     expected_inputs = {"texcoord0", "texcoord1"} if fragment else {"texcoord0", "texcoord1", "texcoord2"}
+    if fragment and layered:
+        expected_inputs.add("sv_position0")
     expected_outputs = {"sv_target0"} if fragment else {"texcoord0", "texcoord1", "sv_position0"}
     if (signature["in"].keys() != expected_inputs or signature["out"].keys() != expected_outputs
             or any(entry["mask"] != "xyzw" or entry["type"] != "float"
@@ -612,8 +626,8 @@ def main():
                     verify_ordinary_distortion(reflection, actual, signature, fragment=name == "f")
                 if group == "stock-particle-soft":
                     verify_soft_particle(reflection, actual, signature, fragment=name == "f")
-                if group == "batched-sprites-color":
-                    verify_batched_sprites(reflection, dump, signature, fragment=name == "f")
+                if group in ("batched-sprites-color", "batched-sprites-layer"):
+                    verify_batched_sprites(reflection, dump, signature, fragment=name == "f", layered=group == "batched-sprites-layer")
                 if group in ("alcubierre-direct", "alcubierre-lens-resolve"):
                     if name == "v" and set(signature["in"]) != {"texcoord2"}:
                         raise RuntimeError("DXIL direct lens vertex input must be stock TEX_COORD4")

@@ -55,14 +55,14 @@ EngineDeferredModels::EngineDeferredModels(ID3D12Device* device, BufferStore& bu
 }
 
 const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, const model_material& material,
-	BOOL frontCounterClockwise, bool batched, bool normalSpec, bool ambient, bool glow)
+	BOOL frontCounterClockwise, bool batched, bool normalSpec, bool ambient, bool glow, bool unlit)
 {
 	ForwardModel::Format format{SceneTargets::colorFormat(SceneTargets::Color::Scene), SceneTargets::DepthFormat};
 	setModelRasterState(format, material, frontCounterClockwise);
 	std::vector<UINT> key{static_cast<UINT>(format.cull), static_cast<UINT>(frontCounterClockwise),
 		static_cast<UINT>(batched), static_cast<UINT>(normalSpec), static_cast<UINT>(format.fill),
 		static_cast<UINT>(format.depthBias), static_cast<UINT>(format.slopeDepthBias),
-		static_cast<UINT>(ambient), static_cast<UINT>(glow)};
+		static_cast<UINT>(ambient), static_cast<UINT>(glow), static_cast<UINT>(unlit)};
 	for (const auto& element : input.elements) {
 		key.insert(key.end(), {element.SemanticIndex, element.Format, element.AlignedByteOffset});
 	}
@@ -78,6 +78,7 @@ const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, c
 	}
 	const D3D12_INPUT_LAYOUT_DESC layout{input.elements.data(), static_cast<UINT>(input.elements.size())};
 	const auto shader = batched ? embeddedStockShader(StockShader::DeferredDiffuseHdrBatched) :
+		unlit ? embeddedStockShader(StockShader::DeferredDiffuseHdrUnlit) :
 		glow ? embeddedStockShader(StockShader::DeferredDiffuseHdrNormalSpecAmbientGlow) :
 		ambient ? embeddedStockShader(StockShader::DeferredDiffuseHdrNormalSpecAmbient) :
 		(normalSpec ? embeddedStockShader(StockShader::DeferredDiffuseHdrNormalSpec) : _shader);
@@ -99,16 +100,18 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	if (!mesh.tex_buf[group].n_verts) {
 		return;
 	}
-	constexpr auto supported = MODEL_SDR_FLAG_DEFERRED | MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT;
+	constexpr auto unlitFlags = MODEL_SDR_FLAG_DEFERRED | MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR;
+	constexpr auto supported = unlitFlags | MODEL_SDR_FLAG_LIGHT;
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
 	const auto batched = material.is_batched();
 	const auto colorMask = material.get_color_mask();
+	const bool unlit = !batched && flags == unlitFlags;
 	constexpr auto mappedFlags = MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC;
 	constexpr auto ambientFlags = supported | mappedFlags | MODEL_SDR_FLAG_AMBIENT;
 	const bool glow = !batched && flags == (ambientFlags | MODEL_SDR_FLAG_GLOW);
 	const bool ambient = glow || (!batched && flags == ambientFlags);
 	const bool normalSpec = ambient || (!batched && flags == (supported | mappedFlags));
-	if ((!normalSpec && flags != (supported | (batched ? MODEL_SDR_FLAG_TRANSFORM : 0))) ||
+	if ((!unlit && !normalSpec && flags != (supported | (batched ? MODEL_SDR_FLAG_TRANSFORM : 0))) ||
 		material.get_shader_type() != SDR_TYPE_MODEL || material.get_hull_optics() ||
 		material.get_layer_filter() || material.get_clip_plane().enabled || material.uses_thick_outlines() ||
 		material.is_shadow_casting() || material.get_animated_effect() >= 0 || material.has_buffer_blend_modes() ||
@@ -199,7 +202,7 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 		std::memcpy(&previousStride, constants.cpu + offsetof(ModelData, prev_transform_stride), sizeof(previousStride));
 		transforms = _transforms.bind(upload, _buffers, source, mesh, group, matrixOffset, previousStride);
 	}
-	pipeline(input, material, frontCounterClockwise, batched, normalSpec, ambient, glow).bind(recording.commands, descriptors, upload,
+	pipeline(input, material, frontCounterClockwise, batched, normalSpec, ambient, glow, unlit).bind(recording.commands, descriptors, upload,
 		output, constants, diffuse, diffuseSampler(material), glowMap, 0, nullptr,
 		batched ? &transforms : nullptr, specular, normal, ambientMap);
 	recordModelPart(recording.commands, _buffers, upload, source, mesh, group);

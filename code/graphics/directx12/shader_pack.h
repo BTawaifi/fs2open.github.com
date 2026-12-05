@@ -44,6 +44,8 @@ enum class StockShader {
 	AlcubierreEntryMap,
 	DeferredTube,
 	DeferredDiffuseHdrNormalSpecAmbientGlow,
+	DeferredDiffuseHdrUnlit,
+	BatchedSpritesLayer,
 	DeferredDiffuseHdrBatched,
 	ForwardDiffuseHdrHull,
 	ForwardLitHdrHull,

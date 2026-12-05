@@ -104,12 +104,12 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 	const SceneTargets::WritableViews& target, D3D12_RECT scissor, bool openGlClipDepth,
 	const SceneTargets::SampledColor& source, distortion_material& material, primitive_type type,
 	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices, int environmentBitmap,
-	const EngineAdaptiveLensMap* adaptiveMap)
+	const EngineAdaptiveLensMap* adaptiveMap, const EngineAdaptiveLensMap* entryMap)
 {
 	const auto* bubble = material.get_warp_bubble();
 	const auto& mask = material.get_color_mask();
 	const auto pass = material.get_lens_pass();
-	if (!bubble || (pass != 0 && pass != 2) || material.get_thruster_rendering() ||
+	if (!bubble || (pass != 0 && pass != 2 && pass != 4) || material.get_thruster_rendering() ||
 		material.get_cull_mode() || material.get_depth_mode() != ZBUFFER_TYPE_READ ||
 		material.get_fill_mode() != GR_FILL_MODE_SOLID || material.get_depth_bias() != 0 ||
 		material.is_stencil_enabled() || material.has_buffer_blend_modes() ||
@@ -137,13 +137,15 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 	if (input.elements.size() != 1 || input.elements.front().Format != DXGI_FORMAT_R32G32B32A32_FLOAT) {
 		throw std::invalid_argument("D3D12 Alcubierre lens requires the stock TEX_COORD4 batch layout");
 	}
-	const auto map = pass == 2 && adaptiveMap ? adaptiveMap->sampled(recording, upload, &material) : std::nullopt;
+	const bool resolveRequested = pass == 2 || (pass == 4 && entryMap &&
+		entryMap->entryReady(recording, upload, *bubble, target.width, target.height));
+	const auto map = resolveRequested && adaptiveMap ? adaptiveMap->sampled(recording, upload, &material) : std::nullopt;
 	const auto mapWidth = material.get_lens_map_width();
 	const auto mapHeight = material.get_lens_map_height();
 	const bool resolve = map && map->image != source.image && mapWidth > 0 && mapHeight > 0 &&
 		map->image->GetDesc().Width == static_cast<UINT>(mapWidth) &&
 		map->image->GetDesc().Height == static_cast<UINT>(mapHeight);
-	// A pass-2 call without a matching current-recording map keeps the exact direct trace.
+	// An adaptive request without its required current-recording maps keeps the exact direct trace.
 	auto* pso = pipeline(input, resolve);
 	const auto& shaderLayout = resolve ? *_resolveLayout : _layout;
 	LensData lens{};

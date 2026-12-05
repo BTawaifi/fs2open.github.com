@@ -80,6 +80,8 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/engine_model_transforms.h
 		graphics/directx12/deferred_directional_pass.cpp
 		graphics/directx12/deferred_directional_pass.h
+		graphics/directx12/engine_deferred_lights.cpp
+		graphics/directx12/engine_deferred_lights.h
 		graphics/directx12/engine_adaptive_lens_map.cpp
 		graphics/directx12/engine_adaptive_lens_map.h
 	)
@@ -93,6 +95,7 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/deferred_point_pass.cpp
 		graphics/directx12/engine_model_transforms.cpp
 		graphics/directx12/deferred_directional_pass.cpp graphics/directx12/engine_adaptive_lens_map.cpp
+		graphics/directx12/engine_deferred_lights.cpp
 		PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
 endif()
 

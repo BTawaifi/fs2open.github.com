@@ -4,7 +4,9 @@
 // unbent after it. Both draws of a straddler test the same texel with the same comparison, so every fragment is
 // drawn exactly once.
 
-#ifdef VULKAN
+#if defined(VULKAN) && defined(FSO_D3D12_BATCHED_ENTRY_LAYER)
+layout(set = 1, binding = 6) uniform sampler2D alcEntryMap;
+#elif defined(VULKAN)
 layout(set = 1, binding = 6) uniform sampler2DArray alcEntryMap;
 #else
 uniform sampler2DArray alcEntryMap;
@@ -18,6 +20,14 @@ bool alcLayerRejects(int code, float width, float height)
 	if (mode == 0) {
 		return false;
 	}
+#ifdef FSO_D3D12_BATCHED_ENTRY_LAYER
+	// The native writer reproduces the stock Y-up RTT storage: the
+	// top-left drawable's row y is entry row height-1-y. Use exact loads.
+	ivec2 size = textureSize(alcEntryMap, 0);
+	ivec2 screenPixel = ivec2(gl_FragCoord.xy);
+	ivec2 at = clamp(ivec2(screenPixel.x, size.y - 1 - screenPixel.y), ivec2(0), size - 1);
+	vec4 texel = texelFetch(alcEntryMap, at, 0);
+#else
 	float v = gl_FragCoord.y / height;
 	if ((code & 4) != 0) {
 		v = 1.0 - v;
@@ -25,6 +35,7 @@ bool alcLayerRejects(int code, float width, float height)
 	ivec2 size = textureSize(alcEntryMap, 0).xy;
 	ivec2 at = clamp(ivec2(vec2(gl_FragCoord.x / width, v) * vec2(size)), ivec2(0), size - 1);
 	vec4 texel = texelFetch(alcEntryMap, ivec3(at, 0), 0);
+#endif
 	bool beyond = texel.w > 0.5 && (1.0 / gl_FragCoord.w) >= texel.x;
 	return mode == 1 ? !beyond : beyond;
 }

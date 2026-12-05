@@ -40,6 +40,8 @@ FAMILIES = {
     "AlcubierreEntryMap": "alcubierre-entry-map",
     "DeferredTube": "deferred-tube",
     "DeferredDiffuseHdrNormalSpecAmbientGlow": "model-deferred-diffuse-hdr-normal-spec-ambient-glow",
+    "DeferredDiffuseHdrUnlit": "model-deferred-diffuse-hdr-unlit",
+    "BatchedSpritesLayer": "batched-sprites-layer",
     "DeferredDiffuseHdrBatched": "model-deferred-diffuse-hdr-batched",
 }
 FAMILIES.update({

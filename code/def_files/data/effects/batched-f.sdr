@@ -25,8 +25,10 @@ layout (set = 2, binding = 0, std140) uniform genericData {
 	float intensity;
 #ifdef FLAG_ALCUBIERRE_LAYER
 	float layer_filter;
+#ifndef FSO_D3D12_BATCHED_ENTRY_LAYER
 	float layer_width;
 	float layer_height;
+#endif
 #endif
 #ifndef FSO_D3D12_BATCHED_COLOR
 	mat4 velocityViewProj;
@@ -62,7 +64,11 @@ layout (std140) uniform genericData {
 void main()
 {
 #ifdef FLAG_ALCUBIERRE_LAYER
+	#ifdef FSO_D3D12_BATCHED_ENTRY_LAYER
+	if (alcLayerRejects(int(layer_filter + 0.5), 0.0, 0.0)) {
+#else
 	if (alcLayerRejects(int(layer_filter + 0.5), layer_width, layer_height)) {
+#endif
 		discard;
 	}
 #endif

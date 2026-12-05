@@ -82,11 +82,13 @@ public:
 		bool directLens = false;
 		// Positive only for the private stock pass-1/pass-2 pilot.
 		unsigned adaptiveLensMapDivisor = 0;
+		bool adaptiveExactEntry = false;
 		bool ordinaryDistortion = false;
 		bool imgui = false;
 		bool softParticles = false;
 		// Private ambient-only development path, not full deferred lighting.
 		std::optional<vec3d> deferredAmbient;
+		bool stockSceneDeferredLights = false;
 		std::function<std::vector<PointLight>()> deferredPointLights;
 		std::function<std::vector<DirectionalLight>()> deferredDirectionalLights;
 		std::function<std::vector<ConeLight>()> deferredConeLights;
@@ -145,8 +147,10 @@ private:
 	std::unique_ptr<EngineForwardModels> _models;
 	std::unique_ptr<EngineDirectLens> _directLens;
 	std::unique_ptr<EngineAdaptiveLensMap> _adaptiveLensMap;
+	std::unique_ptr<EngineAdaptiveLensMap> _adaptiveEntryMap;
 	const AlcubierreBubbleView* _adaptiveBubble = nullptr;
 	bool _adaptiveReady = false;
+	bool _entryReady = false;
 	std::unique_ptr<EngineOrdinaryDistortion> _ordinaryDistortion;
 	std::unique_ptr<EngineImGui> _imgui;
 	std::unique_ptr<EngineParticles> _particles;

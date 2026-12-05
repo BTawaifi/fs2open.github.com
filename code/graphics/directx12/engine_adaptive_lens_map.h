@@ -29,8 +29,13 @@ public:
 	// forResolve material qualifies only transport, never an entry-depth map.
 	std::optional<SceneTargets::SampledColor> sampled(const SwapChain::Recording& recording, FrameUpload& upload,
 		const distortion_material* forResolve = nullptr) const;
+	// Pass 4 requires proof that the separate full-resolution exact-depth
+	// map exists, but the resolve shader does not sample that texture.
+	bool entryReady(const SwapChain::Recording& recording, const FrameUpload& upload,
+		const AlcubierreBubbleView& bubble, UINT width, UINT height) const noexcept;
 
 private:
+	bool ready(const SwapChain::Recording& recording, const FrameUpload& upload) const noexcept;
 	void ensure(UINT width, UINT height);
 	ID3D12PipelineState* pipeline(const InputAssembly& input);
 

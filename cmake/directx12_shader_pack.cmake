@@ -25,7 +25,8 @@ function(fso_add_d3d12_shader_pack target repo_root)
 			model-forward-glow-hdr-hull model-forward-lit-glow-hdr-hull
 			deferred-directional alcubierre-lens-map model-deferred-diffuse-hdr-normal-spec
 			deferred-cone alcubierre-lens-resolve model-deferred-diffuse-hdr-normal-spec-ambient
-			alcubierre-entry-map deferred-tube model-deferred-diffuse-hdr-normal-spec-ambient-glow)
+			alcubierre-entry-map deferred-tube model-deferred-diffuse-hdr-normal-spec-ambient-glow
+			model-deferred-diffuse-hdr-unlit batched-sprites-layer)
 		foreach(stage v f)
 			list(APPEND files "${pack}/${shader}-${stage}.dxil")
 		endforeach()
