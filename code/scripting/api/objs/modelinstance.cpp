@@ -7,6 +7,12 @@
 #include "vecmath.h"
 #include "texture.h"
 
+// Pure current-pose query for validated, closed rigid SKIN collision proxies.
+// Returns false for unsupported input and optionally reports the static reason.
+bool model_check_hull_mesh_overlap(const polymodel* pa, const polymodel_instance* ia, int sa,
+	const matrix& orient_a, const vec3d& pos_a, const polymodel* pb, const polymodel_instance* ib, int sb,
+	const matrix& orient_b, const vec3d& pos_b, const char*& unsupported);
+
 namespace scripting {
 namespace api {
 
@@ -390,6 +396,42 @@ ADE_FUNC(findWorldDir, l_SubmodelInstance, "vector", "Calculates the world direc
 
 	model_instance_local_to_global_dir(&outdir, &dir, smih->GetModel(), pmi, smih->GetSubmodelIndex(), &objp->orient);
 	return ade_set_args(L, "o", l_Vector.Set(outdir));
+}
+
+ADE_FUNC(checkHullMeshOverlap, l_SubmodelInstance, "submodel_instance other",
+	"Tests current-pose contact/containment between distinct authored closed rigid collision proxies. "
+	"Touching counts. This does not test blended render geometry, sweep motion, or apply collision response.",
+	"boolean/nil, string/nil", "True if the proxy solids overlap, false if separated, or nil and a reason for unsupported proxies.")
+{
+	submodelinstance_h* a = nullptr;
+	submodelinstance_h* b = nullptr;
+	if (!ade_get_args(L, "oo", l_SubmodelInstance.GetPtr(&a), l_SubmodelInstance.GetPtr(&b))
+		|| !a || !b || !a->isValid() || !b->isValid()) {
+		lua_pushnil(L);
+		lua_pushstring(L, "invalid_handle");
+		return 2;
+	}
+	const auto* ia = a->GetModelInstance();
+	const auto* ib = b->GetModelInstance();
+	if (!ia || !ib || ia->objnum < 0 || ib->objnum < 0 || ia->objnum >= MAX_OBJECTS || ib->objnum >= MAX_OBJECTS
+		|| Objects[ia->objnum].type == OBJ_NONE || Objects[ib->objnum].type == OBJ_NONE
+		|| object_get_model_instance_num(&Objects[ia->objnum]) != ia->id
+		|| object_get_model_instance_num(&Objects[ib->objnum]) != ib->id) {
+		lua_pushnil(L);
+		lua_pushstring(L, "no_owner");
+		return 2;
+	}
+	const auto& oa = Objects[ia->objnum];
+	const auto& ob = Objects[ib->objnum];
+	const char* unsupported;
+	const bool overlap = model_check_hull_mesh_overlap(a->GetModel(), ia, a->GetSubmodelIndex(), oa.orient, oa.pos,
+		b->GetModel(), ib, b->GetSubmodelIndex(), ob.orient, ob.pos, unsupported);
+	if (unsupported) {
+		lua_pushnil(L);
+		lua_pushstring(L, unsupported);
+		return 2;
+	}
+	return ade_set_args(L, "b", overlap);
 }
 
 bool findObjectPointAndOrientationSub(lua_State *L, bool use_object, vec3d *outpnt, matrix *outorient)
