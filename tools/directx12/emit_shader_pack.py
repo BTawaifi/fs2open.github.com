@@ -31,6 +31,9 @@ FAMILIES = {
     "DeferredDiffuseHdr": "model-deferred-diffuse-hdr",
     "DeferredAmbient": "deferred-ambient",
     "DeferredPoint": "deferred-point",
+    "DeferredDirectional": "deferred-directional",
+    "AlcubierreLensMap": "alcubierre-lens-map",
+    "DeferredDiffuseHdrNormalSpec": "model-deferred-diffuse-hdr-normal-spec",
     "DeferredDiffuseHdrBatched": "model-deferred-diffuse-hdr-batched",
 }
 FAMILIES.update({

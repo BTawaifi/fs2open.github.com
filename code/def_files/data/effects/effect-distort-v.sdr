@@ -100,6 +100,10 @@ void main()
 		vec4 plane = projMatrix * vec4(0.0, 0.0, -warp_misc.x, 1.0);
 		gl_Position = vec4(clip, plane.z / plane.w, 1.0);
 		warpViewRay.xy = (clip + projMatrix[2].xy) / vec2(projMatrix[0][0], projMatrix[1][1]);
+#ifdef FSO_D3D12_LENS_MAP
+		// Match the stock Vulkan RTT row order without changing the ray attached to each vertex.
+		gl_Position.y = -gl_Position.y;
+#endif
 	}
 #else
 	fragTexCoord = vec4(vertTexCoord.xyz, 0.0);

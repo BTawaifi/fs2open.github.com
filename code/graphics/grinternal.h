@@ -85,6 +85,8 @@ namespace directx12 {
 std::function<void()> initializeDevelopmentScreen(int width, int height, int depth, float centerAspectRatio);
 void initializeDevelopmentUniforms();
 void releaseDevelopmentUniforms() noexcept;
+void initializeDevelopmentModelHeaps();
+void releaseDevelopmentModelHeaps() noexcept;
 
 // Missing non-optional desktop bootstrap/frame hooks. An empty list is
 // necessary, not sufficient; backend services and behavior must be verified

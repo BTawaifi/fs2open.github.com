@@ -4312,6 +4312,28 @@ static void gpu_heap_deinit() {
 	}
 }
 
+void graphics::directx12::initializeDevelopmentModelHeaps()
+{
+	for (const auto& heap : gpu_heaps) {
+		if (heap) {
+			throw std::logic_error("Private DX12 startup cannot replace live model heaps");
+		}
+	}
+	try {
+		gpu_heap_init();
+	} catch (...) {
+		// The previous loop proved all slots were ours to initialize.
+		// Release any successfully initialized prefix through live DX12 dispatch.
+		gpu_heap_deinit();
+		throw;
+	}
+}
+
+void graphics::directx12::releaseDevelopmentModelHeaps() noexcept
+{
+	gpu_heap_deinit();
+}
+
 static graphics::util::GPUMemoryHeap* get_gpu_heap(GpuHeap heap_type) {
 	Assertion(heap_type != GpuHeap::NUM_VALUES, "Invalid heap type value detected.");
 

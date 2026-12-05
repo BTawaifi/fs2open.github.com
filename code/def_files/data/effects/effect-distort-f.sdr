@@ -402,6 +402,11 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 
 void main()
 {
+#ifdef FSO_D3D12_LENS_MAP
+	// Stock pass 1: a map stores packed ray transport, not shaded scene color.
+	// The native map PSO has no depth attachment.
+	fragOut0 = alcPackTrace(alcTrace(normalize(warpViewRay), false));
+#else
 	vec2 screenSize = vec2(window_width, window_height);
 	vec2 depthCoord = gl_FragCoord.xy / screenSize;
 #ifdef FLAG_ALCUBIERRE
@@ -445,4 +450,5 @@ void main()
 	fragOut0 = texture(frameBuffer,depthCoord+distortion);
 	fragOut0.a = alpha;
 #endif
+#endif // FSO_D3D12_LENS_MAP
 }

@@ -81,6 +81,10 @@ PRESENTATION_STAGES = (
         "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT")),
     ("deferred-ambient", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_AMBIENT",)),
     ("deferred-point", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_POINT",)),
+    ("deferred-directional", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_DIRECTIONAL",)),
+    ("alcubierre-lens-map", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS", "FSO_D3D12_LENS_MAP")),
+    ("model-deferred-diffuse-hdr-normal-spec", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER", "MODEL_SDR_FLAG_DEFERRED",
+        "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_NORMAL", "MODEL_SDR_FLAG_SPEC")),
     ("model-deferred-diffuse-hdr-batched", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER",
         "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_TRANSFORM")),
 )
@@ -308,10 +312,12 @@ def verify_forward_model_constants(info, dump, hull=False, fragment=False):
             or not re.search(r"_\d+_m6\[8\];", section)):
         raise RuntimeError("DXIL forward light array disagrees with host layout")
 
-def verify_direct_lens(info, dump, fragment):
+def verify_direct_lens(info, dump, fragment, map_only=False):
     resources = {("b", 0, 2): 1}
-    resources.update({("t", 160, 1): 1, ("s", 160, 1): 1} if fragment else {("b", 1, 2): 1})
-    if fragment:
+    if not fragment:
+        resources[("b", 1, 2)] = 1
+    if fragment and not map_only:
+        resources.update({("t", 160, 1): 1, ("s", 160, 1): 1})
         resources.update({("t", 96, 0): 1, ("s", 96, 0): 1})
         textures = sorted((t["set"], t["binding"], t["type"]) for t in info.get("textures", []))
         if textures != [(0, 3, "samplerCube"), (1, 5, "sampler2D")]:
@@ -562,15 +568,16 @@ def main():
                     verify_forward_model_constants(reflection, dump, hull=group.endswith("-hull"), fragment=name == "f")
                     verify_forward_model_resources(actual, fragment=name == "f", hull=group.endswith("-hull"),
                                                    batched=group.endswith("-batched"))
-                if group == "alcubierre-direct":
-                    verify_direct_lens(reflection, dump, fragment=name == "f")
+                if group in ("alcubierre-direct", "alcubierre-lens-map"):
+                    verify_direct_lens(reflection, dump, fragment=name == "f", map_only=group == "alcubierre-lens-map")
                 signature = dxil_signatures(dump)
                 if group.startswith("model-deferred-diffuse-hdr") and name == "f" and set(signature["out"]) != {
                     f"sv_target{i}" for i in range(5)
                 }:
                     raise RuntimeError("D3D12 G-buffer requires exactly five stock color attachments")
-                if group == "deferred-ambient":
-                    expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("t", 32, 1): 3, ("s", 32, 1): 3} if name == "f" else {}
+                if group in ("deferred-ambient", "deferred-directional"):
+                    count = 3 if group == "deferred-ambient" else 4
+                    expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("t", 32, 1): count, ("s", 32, 1): count} if name == "f" else {}
                     if actual != expected:
                         raise RuntimeError("D3D12 deferred ambient resources disagree with native root layout")
                 if group == "deferred-point":
@@ -594,6 +601,11 @@ def main():
                         raise RuntimeError("DXIL direct lens vertex input must be stock TEX_COORD4")
                     if name == "f" and "sv_depth0" not in signature["out"]:
                         raise RuntimeError("DXIL direct lens fragment shader must write entry depth")
+                if group == "alcubierre-lens-map":
+                    if name == "v" and set(signature["in"]) != {"texcoord2"}:
+                        raise RuntimeError("DXIL lens-map vertex input must be stock TEX_COORD4")
+                    if name == "f" and set(signature["out"]) != {"sv_target0"}:
+                        raise RuntimeError("DXIL lens-map pass must only write its transport target")
                 if name == "v" and "sv_position0" not in signature["out"]:
                     raise RuntimeError("DXIL vertex signature lacks SV_Position")
                 status[key] = {"dxil_bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest(),

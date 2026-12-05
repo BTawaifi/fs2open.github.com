@@ -10,6 +10,7 @@
 #include "engine_model_transforms.h"
 #include "deferred_ambient_pass.h"
 #include "deferred_point_pass.h"
+#include "deferred_directional_pass.h"
 #include "engine_rocket_ui.h"
 #include "shader_pack.h"
 
@@ -99,6 +100,9 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		_deferredAmbient = std::make_unique<DeferredAmbientPass>(device);
 		if (_options.deferredPointLights) {
 			_deferredPoint = std::make_unique<DeferredPointPass>(device);
+		}
+		if (_options.deferredDirectionalLights) {
+			_deferredDirectional = std::make_unique<DeferredDirectionalPass>(device);
 		}
 	}
 	const auto copy = requireShader(StockShader::SceneCopy);
@@ -514,6 +518,12 @@ void EngineFrameBridge::installDeferred()
 		}
 		_deferredAmbient->draw(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
 			_viewport.transientUpload(), *_deferredLightViews, *_options.deferredAmbient, gr_near_plane);
+		if (_deferredDirectional) {
+			for (const auto& light : _options.deferredDirectionalLights()) {
+				_deferredDirectional->draw(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
+					_viewport.transientUpload(), *_deferredLightViews, light.diffuse, light.viewDirectionToLight, gr_near_plane);
+			}
+		}
 		if (_deferredPoint) {
 			for (const auto& light : _options.deferredPointLights()) {
 				const graphics::matrix_uniforms matrices{light.modelView, light.projection};

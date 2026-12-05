@@ -9,8 +9,9 @@ namespace graphics::directx12 {
 // does not register a renderer option with gr_init and intentionally leaves
 // Gr_inited unset: unfinished game hooks must not be invoked as if ready.
 // With a borrowed platform the caller keeps SDL video alive through teardown.
-// Release shared bitmap/font consumers first; then the owner drains GPU work
-// before its SDL window is destroyed. The OS only borrows the main viewport.
+// Release shared model/bitmap/font consumers first; then the owner retires
+// the shared model heaps and drains GPU work before its SDL window is
+// destroyed. The OS only borrows the main viewport.
 class EngineStartup {
 public:
 	// Run the stock gr_init sizing/color path before native window and

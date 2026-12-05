@@ -3,6 +3,7 @@
 #include "bmpman/bmpman.h"
 #include "globalincs/systemvars.h"
 #include "graphics/directx12/engine_startup.h"
+#include "graphics/directx12/engine_adaptive_lens_map.h"
 #include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
@@ -211,7 +212,7 @@ std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRend
 void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1,
 	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE, bool fog = false,
 	const std::function<void(model_material&)>& configure = {}, bool batched = false,
-	const AlcubierreHullOptics* optics = nullptr)
+	const AlcubierreHullOptics* optics = nullptr, int normal = -1, int spec = -1)
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
@@ -252,6 +253,8 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	data.blend_alpha = blend == ALPHA_BLEND_PREMULTIPLIED ? 1 : blend == ALPHA_BLEND_ADDITIVE ? 2 : 0;
 	data.sBasemapIndex = bm_get_array_index(bitmap);
 	data.sGlowmapIndex = glow < 0 ? -1 : bm_get_array_index(glow);
+	data.sNormalmapIndex = normal < 0 ? -1 : bm_get_array_index(normal);
+	data.sSpecmapIndex = spec < 0 ? -1 : bm_get_array_index(spec);
 	data.fogDensity = 0.0625f;
 	data.fogColor.a1d[0] = data.fogColor.a1d[3] = 1.0f;
 	// Exact ambient-only lighting makes lit and unlit output distinguishable
@@ -282,6 +285,12 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	state.set_texture_map(TM_BASE_TYPE, bitmap);
 	if (glow >= 0) {
 		state.set_texture_map(TM_GLOW_TYPE, glow);
+	}
+	if (normal >= 0) {
+		state.set_texture_map(TM_NORMAL_TYPE, normal);
+	}
+	if (spec >= 0) {
+		state.set_texture_map(TM_SPECULAR_TYPE, spec);
 	}
 	if (configure) {
 		configure(state);
@@ -523,6 +532,7 @@ void runFrameBridge()
 		dx::EngineFrameBridge::Options options{};
 		bool deferredFixture = false;
 		bool pointFixture = false;
+		bool directionalFixture = false;
 		options.warp = true;
 		options.directLens = true;
 		options.ordinaryDistortion = true;
@@ -544,6 +554,15 @@ void runFrameBridge()
 				light.sourceRadius = 0.05f;
 				light.diffuse.xyz.y = 0.25f;
 				lights.push_back(light);
+			}
+			return lights;
+		};
+		options.deferredDirectionalLights = [&] {
+			std::vector<dx::EngineFrameBridge::Options::DirectionalLight> lights;
+			if (directionalFixture) {
+				auto green = vmd_zero_vector;
+				green.xyz.y = 0.25f;
+				lights.push_back({green, vmd_z_vector});
 			}
 			return lights;
 		};
@@ -577,6 +596,18 @@ void runFrameBridge()
 			rejectedDuplicate = true;
 		}
 		require(rejectedDuplicate, "Startup allowed a second owner of global bitmap manager state");
+		{
+			std::array<float, 3> vertices{};
+			std::uint16_t index = 0;
+			std::size_t vertexOffset = 0, indexOffset = 0;
+			gr_buffer_handle vertexHandle, indexHandle;
+			gr_heap_allocate(GpuHeap::ModelVertex, sizeof(vertices), vertices.data(), vertexOffset, vertexHandle);
+			gr_heap_allocate(GpuHeap::ModelIndex, sizeof(index), &index, indexOffset, indexHandle);
+			require(vertexHandle.isValid() && indexHandle.isValid() && gr_get_memory_stats().model_heap_valid,
+				"Private startup omitted real stock model heaps");
+			gr_heap_deallocate(GpuHeap::ModelIndex, indexOffset);
+			gr_heap_deallocate(GpuHeap::ModelVertex, vertexOffset);
+		}
 		const auto greenBitmap = bm_create(32, 1, 1, green.data(), BMP_TEX_XPARENT);
 		const auto blueBitmap = bm_create(32, 1, 1, blue.data(), BMP_TEX_XPARENT);
 		const auto translucentBitmap = bm_create(32, 1, 1, translucentBlue.data(), BMP_TEX_XPARENT);
@@ -621,9 +652,15 @@ void runFrameBridge()
 			struct RestoreNear { float value = gr_near_plane; ~RestoreNear() { gr_near_plane = value; } } restoreNear;
 			gr_near_plane = 0.1f;
 			deferredFixture = true;
-			for (int pass = 0; pass < 3; ++pass) {
+			Pixel normalPixels{255, 128, 0, 128};
+			Pixel specPixels{96, 96, 96, 128};
+			const int normal = bm_create(32, 1, 1, normalPixels.data(), BMP_TEX_XPARENT);
+			const int spec = bm_create(32, 1, 1, specPixels.data(), BMP_TEX_XPARENT);
+			require(normal >= 0 && spec >= 0, "Could not create deferred normal and specular maps");
+			for (int pass = 0; pass < 4; ++pass) {
 				const bool batched = pass == 1;
 				pointFixture = pass == 2;
+				directionalFixture = pass == 3;
 				dispatch.gf_scene_texture_begin();
 				dispatch.gf_deferred_lighting_begin(true);
 				if (batched) {
@@ -637,18 +674,21 @@ void runFrameBridge()
 					[](model_material& material) {
 						material.set_high_dynamic_range(true);
 						material.set_deferred_lighting(true);
-					}, batched);
+					}, batched, nullptr, directionalFixture ? normal : -1, directionalFixture ? spec : -1);
 				dispatch.gf_deferred_lighting_end();
 				dispatch.gf_deferred_lighting_finish();
 				dispatch.gf_scene_texture_end();
 				require(bridge.flip(&pixel), "Private G-buffer and stock lighting did not present");
-				if (pointFixture) {
-					require(!pixel[0] && pixel[1] > 190 && !pixel[2], "Stock point light did not add to the ambient pixel");
+				if (pointFixture || directionalFixture) {
+					require(!pixel[0] && pixel[1] > 190 && !pixel[2], "Stock light did not add to the ambient pixel");
 				} else {
 					checkPixel(pixel, batched ? Pixel{0, 0, 0, 255} : Pixel{0, 186, 0, 255});
 				}
 			}
+			bm_release(normal);
+			bm_release(spec);
 			pointFixture = false;
+			directionalFixture = false;
 			deferredFixture = false;
 		}
 
@@ -1084,6 +1124,7 @@ void run()
 	std::unique_ptr<dx::FullscreenPass> tone, copy;
 	std::unique_ptr<dx::EnginePrimitives> primitives;
 	std::unique_ptr<dx::EngineForwardModels> models;
+	std::unique_ptr<dx::EngineAdaptiveLensMap> adaptive;
 	dx::ViewportRenderer viewport(window, true);
 	tone = std::make_unique<dx::FullscreenPass>(viewport.device().gpu.Get(), dx::CompositionTarget::Format,
 		sizeof(ToneMapping), shader.vertex, shader.pixel);
@@ -1127,6 +1168,43 @@ void run()
 	dx::SwapChain::Recording frame{};
 	require(viewport.beginFrame(frame), "Could not acquire initial SDL frame");
 	{
+		// Actual stock pass-1 draw, independently of the direct lens
+		// queue, which still has no adaptive resolve consumer.
+		adaptive = std::make_unique<dx::EngineAdaptiveLensMap>(viewport.device().gpu.Get(), primitives->buffers());
+		require(!adaptive->sampled(frame, viewport.transientUpload()), "Lens map became ready before its writer");
+		constexpr float corners[][4]{{1,0,0,-1},{0,0,0,-1},{0,1,0,-1},{1,0,0,-1},{0,1,0,-1},{1,1,0,-1}};
+		vertex_layout layout;
+		layout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(corners[0]), 0);
+		auto buffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+		dispatch.gf_update_buffer_data(buffer, sizeof(corners), corners);
+
+		AlcubierreBubbleView bubble{};
+		bubble.depth_plane = 2;
+		bubble.anchor.xyz.z = 8;
+		bubble.heading = bubble.view_z = vmd_z_vector;
+		bubble.right = bubble.view_x = vmd_x_vector;
+		bubble.up = bubble.view_y = vmd_y_vector;
+		distortion_material map;
+		material_set_distortion(&map, -1, false);
+		map.set_warp_bubble(&bubble);
+		map.set_lens_pass(1, 16, 8);
+		map.set_depth_mode(ZBUFFER_TYPE_NONE);
+		map.set_blend_mode(ALPHA_BLEND_NONE);
+		gr_projection_matrix = {};
+		gr_projection_matrix.a1d[0] = gr_projection_matrix.a1d[5] = 1;
+		gr_projection_matrix.a1d[10] = -1.002002f;
+		gr_projection_matrix.a1d[11] = -1;
+		gr_projection_matrix.a1d[14] = -0.2002002f;
+		adaptive->write(frame, viewport.transientUpload(), viewport.transientDescriptors(), true, map,
+			PRIM_TYPE_TRIS, layout, 0, 6, buffer);
+		const auto sampled = adaptive->sampled(frame, viewport.transientUpload());
+		require(sampled && sampled->view.Format == DXGI_FORMAT_R32G32B32A32_FLOAT &&
+			sampled->image->GetDesc().Width == 16 && sampled->image->GetDesc().Height == 8,
+			"Stock lens map did not publish its ready independent float32 resource");
+		dispatch.gf_delete_buffer(buffer);
+		vm_matrix4_set_identity(&gr_projection_matrix);
+	}
+	{
 		dx12_fixture::BitmapVfs assets;
 		struct RestoreCapability {
 			screen& dispatch;
@@ -1154,6 +1232,8 @@ void run()
 	// Discard the first bitmap upload, then draw the same handle again. Its
 	// resource only becomes resident once the replacement commands submit.
 	require(viewport.beginFrame(frame), "Could not acquire bitmap discard frame");
+	require(!adaptive->sampled(frame, viewport.transientUpload()),
+		"Prior lens map escaped its command-list recording ticket");
 	viewport.beginComposition();
 	drawStockBitmap(dispatch, color, false);
 	viewport.discardFrame();

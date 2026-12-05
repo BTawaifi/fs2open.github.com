@@ -246,3 +246,17 @@ preloading now batches supported still and mask texture uploads during
 stock paging without presenting or waiting per bitmap. Unsupported cube
 and animation arrays retain the stock CPU/lazy fallback rather than
 reporting false native preload success.
+
+The private deferred pipeline also covers stock unshadowed directional
+lights and a non-batched HDR normal/specular model permutation with
+independent bitmap maps. Shadowing and mixed material permutations are
+still gated. Private startup owns the shared stock model vertex/index
+heaps, with teardown before callback release; stock model unload must
+still occur before the development owner is destroyed.
+
+The native pass-1 Alcubierre writer generates the stock packed optical
+transport into a separate float32 target. Its SRV is scoped to the write
+recording and cannot be exposed after discard. The shared game route
+still uses the direct lens; adaptive resolve, entry and layer passes are
+not enabled. The linked fixture submits a real map writer but does not
+verify the transported ray values on Windows yet.

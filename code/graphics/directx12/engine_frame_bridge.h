@@ -20,6 +20,7 @@ class EngineParticles;
 class EngineDeferredModels;
 class DeferredAmbientPass;
 class DeferredPointPass;
+class DeferredDirectionalPass;
 class EngineModelTransforms;
 
 // Private development bridge for the game's shared draw dispatch. This is
@@ -47,6 +48,10 @@ public:
 			float radius = 0;
 			float sourceRadius = 0;
 		};
+		struct DirectionalLight {
+			vec3d diffuse;
+			vec3d viewDirectionToLight;
+		};
 		bool warp = false;
 		bool debug = false;
 		EngineForwardModels::ClipDepth sourceClipDepth = EngineForwardModels::ClipDepth::OpenGL;
@@ -66,6 +71,7 @@ public:
 		// Private ambient-only development path, not full deferred lighting.
 		std::optional<vec3d> deferredAmbient;
 		std::function<std::vector<PointLight>()> deferredPointLights;
+		std::function<std::vector<DirectionalLight>()> deferredDirectionalLights;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -125,6 +131,7 @@ private:
 	std::unique_ptr<EngineDeferredModels> _deferredModels;
 	std::unique_ptr<DeferredAmbientPass> _deferredAmbient;
 	std::unique_ptr<DeferredPointPass> _deferredPoint;
+	std::unique_ptr<DeferredDirectionalPass> _deferredDirectional;
 	std::unique_ptr<EngineModelTransforms> _modelTransforms;
 	std::unique_ptr<SavedFrame> _savedComposition;
 	int _savedCompositionId = 0;

@@ -22,7 +22,7 @@ layout(location = 5) out vec4 fragOut0; //COLOR_ATTACHMENTn is on location n in 
 #ifdef VULKAN
 #ifdef FSO_D3D12_DEFERRED_AMBIENT
 layout(set = 1, binding = 1) uniform sampler2D sTextures[3];
-#elif defined(FSO_D3D12_DEFERRED_POINT)
+#elif defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL)
 layout(set = 1, binding = 1) uniform sampler2D sTextures[4];
 #else
 layout(set = 1, binding = 1) uniform sampler2D sTextures[16];
@@ -135,7 +135,13 @@ vec3 ExpandLightSize(in vec3 lightDir, in vec3 reflectDir) {
 }
 void GetLightInfo(vec3 position, in float alpha, in vec3 reflectDir, out vec3 lightDirOut, out float attenuation, out float area_normalisation, out float lightDist)
 {
-#ifdef FSO_D3D12_DEFERRED_POINT
+#ifdef FSO_D3D12_DEFERRED_DIRECTIONAL
+	lightDirOut = normalize(lightDir);
+	attenuation = 1.0;
+	area_normalisation = 1.0;
+	lightDist = RT_SHADOW_MAX_DISTANCE;
+#else
+#if defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL)
 	if (false) {
 #else
 	if (lightType == LT_DIRECTIONAL) {
@@ -240,6 +246,7 @@ void GetLightInfo(vec3 position, in float alpha, in vec3 reflectDir, out vec3 li
 		attenuation *= attenuation;
 		lightDirOut = normalize(lightDirOut);
 	}
+#endif
 }
 
 #ifdef ENV_MAP
@@ -315,7 +322,7 @@ void main()
 
 	vec4 fragmentColor = vec4(1.0);
 
-#ifdef FSO_D3D12_DEFERRED_POINT
+#if defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL)
 	if (false) {
 #else
 	if (lightType == LT_AMBIENT) {
@@ -350,7 +357,7 @@ void main()
 		float lightDist;
 		GetLightInfo(position, alpha, reflectDir, lightDir, attenuation, area_normalisation, lightDist);
 
-#ifndef FSO_D3D12_DEFERRED_POINT
+#if !defined(FSO_D3D12_DEFERRED_POINT) && !defined(FSO_D3D12_DEFERRED_DIRECTIONAL)
 		if (enable_shadows != 0) {
 #ifdef RT_SHADOWS
 			// Ray origin in TLAS-relative space; see deferred_global_data (uniform_structs.h).

@@ -47,7 +47,7 @@ uniform lightData {
 
 void main()
 {
-#ifdef FSO_D3D12_DEFERRED_AMBIENT
+#if defined(FSO_D3D12_DEFERRED_AMBIENT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL)
 	// This specialized pass has no volume geometry or vertex inputs.
 	vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 	gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);

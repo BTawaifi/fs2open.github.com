@@ -54,9 +54,10 @@ EngineDeferredModels::EngineDeferredModels(ID3D12Device* device, BufferStore& bu
 }
 
 const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise,
-	bool batched)
+	bool batched, bool normalSpec)
 {
-	std::vector<UINT> key{static_cast<UINT>(cullBack), static_cast<UINT>(frontCounterClockwise), static_cast<UINT>(batched)};
+	std::vector<UINT> key{static_cast<UINT>(cullBack), static_cast<UINT>(frontCounterClockwise), static_cast<UINT>(batched),
+		static_cast<UINT>(normalSpec)};
 	for (const auto& element : input.elements) {
 		key.insert(key.end(), {element.SemanticIndex, element.Format, element.AlignedByteOffset});
 	}
@@ -67,13 +68,15 @@ const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, b
 	format.cull = cullBack ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
 	format.frontCounterClockwise = frontCounterClockwise;
 	format.batchedTransforms = batched;
+	format.normalSpec = normalSpec;
 	for (UINT i = 0; i < format.gBufferFormats.size(); ++i) {
 		format.gBufferFormats[i] = SceneTargets::colorFormat(static_cast<SceneTargets::Color>(i + 1));
 	}
 	const D3D12_INPUT_LAYOUT_DESC layout{input.elements.data(), static_cast<UINT>(input.elements.size())};
-	const auto shader = batched ? embeddedStockShader(StockShader::DeferredDiffuseHdrBatched) : _shader;
+	const auto shader = batched ? embeddedStockShader(StockShader::DeferredDiffuseHdrBatched) :
+		(normalSpec ? embeddedStockShader(StockShader::DeferredDiffuseHdrNormalSpec) : _shader);
 	if (!shader) {
-		throw std::runtime_error("D3D12 batched G-buffer shader is unavailable");
+		throw std::runtime_error("D3D12 requested G-buffer shader is unavailable");
 	}
 	auto state = std::make_unique<ForwardModel>(_device.Get(), format, layout, shader.vertex, shader.pixel);
 	return *_pipelines.emplace(std::move(key), std::move(state)).first->second;
@@ -94,7 +97,9 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
 	const auto batched = material.is_batched();
 	const auto colorMask = material.get_color_mask();
-	if (flags != (supported | (batched ? MODEL_SDR_FLAG_TRANSFORM : 0)) ||
+	constexpr auto mappedFlags = MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC;
+	const bool normalSpec = !batched && flags == (supported | mappedFlags);
+	if ((!normalSpec && flags != (supported | (batched ? MODEL_SDR_FLAG_TRANSFORM : 0))) ||
 		material.get_shader_type() != SDR_TYPE_MODEL || material.get_hull_optics() ||
 		material.get_layer_filter() || material.get_clip_plane().enabled || material.uses_thick_outlines() ||
 		material.is_shadow_casting() || material.get_animated_effect() >= 0 || material.has_buffer_blend_modes() ||
@@ -131,11 +136,33 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	if (layer != bm_get_array_index(bitmap) || effect >= 0) {
 		throw std::invalid_argument("Native G-buffer model uniform disagrees with the diffuse material or uses a ship effect");
 	}
+	// ModelData is populated by stock uniforms, and may refer to a specific
+	// animated frame. The native bitmap cache gives each selected image its
+	// own single-layer SRV, so only rewrite the indices after checking them.
+	const TextureUpload* specular = nullptr;
+	const TextureUpload* normal = nullptr;
+	constexpr std::int32_t NativeLayer = 0;
+	if (normalSpec) {
+		const auto resolveMap = [&](int handle, std::size_t offset) -> const TextureUpload* {
+			std::int32_t recordedLayer;
+			std::memcpy(&recordedLayer, constants.cpu + offset, sizeof(recordedLayer));
+			if (!bm_is_valid(handle) || recordedLayer != bm_get_array_index(handle)) {
+				throw std::invalid_argument("Native G-buffer normal/specular map disagrees with ModelData");
+			}
+			const auto& image = _bitmaps.resolve(handle, false, recording, upload);
+			if (image.layerCount() != 1) {
+				throw std::invalid_argument("Native G-buffer material requires one selected layer per map");
+			}
+			std::memcpy(constants.cpu + offset, &NativeLayer, sizeof(NativeLayer));
+			return &image;
+		};
+		specular = resolveMap(material.get_specular_map(), offsetof(ModelData, sSpecmapIndex));
+		normal = resolveMap(material.get_texture_map(TM_NORMAL_TYPE), offsetof(ModelData, sNormalmapIndex));
+	}
 	const auto& diffuse = _bitmaps.resolve(bitmap, false, recording, upload);
 	if (diffuse.layerCount() != 1) {
 		throw std::invalid_argument("Native G-buffer model expected a single selected diffuse slice");
 	}
-	constexpr std::int32_t NativeLayer = 0;
 	std::memcpy(constants.cpu + offsetof(ModelData, sBasemapIndex), &NativeLayer, sizeof(NativeLayer));
 	if (openGlClipDepth) {
 		matrix4 projection;
@@ -155,8 +182,8 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 		std::memcpy(&previousStride, constants.cpu + offsetof(ModelData, prev_transform_stride), sizeof(previousStride));
 		transforms = _transforms.bind(upload, _buffers, source, mesh, group, matrixOffset, previousStride);
 	}
-	pipeline(input, material.get_cull_mode(), frontCounterClockwise, batched).bind(recording.commands, descriptors, upload,
-		output, constants, diffuse, diffuseSampler(material), nullptr, 0, nullptr, batched ? &transforms : nullptr);
+	pipeline(input, material.get_cull_mode(), frontCounterClockwise, batched, normalSpec).bind(recording.commands, descriptors, upload,
+		output, constants, diffuse, diffuseSampler(material), nullptr, 0, nullptr, batched ? &transforms : nullptr, specular, normal);
 	recordModelPart(recording.commands, _buffers, upload, source, mesh, group);
 }
 

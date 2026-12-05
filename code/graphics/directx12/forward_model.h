@@ -38,6 +38,7 @@ public:
 		std::array<DXGI_FORMAT, ExtraGBufferTargets> gBufferFormats{};
 		bool hullOptics = false;
 		bool batchedTransforms = false;
+		bool normalSpec = false;
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -51,7 +52,8 @@ public:
 	void bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 		const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
 		const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow = nullptr, UINT8 stencilRef = 0,
-		const FrameUpload::Slice* warp = nullptr, const FrameUpload::Slice* transforms = nullptr) const;
+		const FrameUpload::Slice* warp = nullptr, const FrameUpload::Slice* transforms = nullptr,
+		const TextureUpload* specular = nullptr, const TextureUpload* normal = nullptr) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
@@ -62,6 +64,7 @@ private:
 	bool _hasGBuffer;
 	bool _hullOptics;
 	bool _batchedTransforms;
+	bool _normalSpec;
 };
 
 } // namespace graphics::directx12

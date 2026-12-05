@@ -58,6 +58,28 @@ constexpr AuditedVariant MovieYuv{StockShader::MovieYuv, "movie YUV"};
 constexpr AuditedVariant DirectLens{StockShader::AlcubierreDirect, "private Alcubierre direct lens"};
 constexpr AuditedVariant OrdinaryDistortion{StockShader::OrdinaryDistortion, "private ordinary distortion"};
 constexpr AuditedVariant SoftParticle{StockShader::SoftParticle, "private soft particle"};
+constexpr std::array<AuditedVariant, 4> HullVariants{{
+	{StockShader::ForwardDiffuseHdrHull, "private HDR hull diffuse"},
+	{StockShader::ForwardLitHdrHull, "private HDR lit hull diffuse"},
+	{StockShader::ForwardGlowHdrHull, "private HDR hull diffuse/glow"},
+	{StockShader::ForwardLitGlowHdrHull, "private HDR lit hull diffuse/glow"},
+}};
+constexpr AuditedVariant DeferredDiffuse{StockShader::DeferredDiffuseHdr, "private deferred diffuse model"};
+constexpr AuditedVariant DeferredBatched{StockShader::DeferredDiffuseHdrBatched, "private deferred batched model"};
+constexpr AuditedVariant DeferredNormalSpec{StockShader::DeferredDiffuseHdrNormalSpec, "private deferred normal/spec model"};
+constexpr AuditedVariant DeferredAmbient{StockShader::DeferredAmbient, "private deferred ambient"};
+constexpr AuditedVariant DeferredPoint{StockShader::DeferredPoint, "private deferred point"};
+constexpr AuditedVariant DeferredDirectional{StockShader::DeferredDirectional, "private deferred directional"};
+
+struct ShaderOptions {
+	bool directLens;
+	bool ordinaryDistortion;
+	bool softParticles;
+	bool hdrHull;
+	bool deferred;
+	bool deferredPoint;
+	bool deferredDirectional;
+};
 
 bool hasAuditedPair(StockShader shader)
 {
@@ -69,7 +91,7 @@ bool hasAuditedPair(StockShader shader)
 	return valid(pair.vertex) && valid(pair.pixel);
 }
 
-void requireAuditedPack(bool directLens, bool ordinaryDistortion, bool softParticles)
+void requireAuditedPack(const ShaderOptions& options)
 {
 	const auto require = [](const AuditedVariant& variant) {
 		if (!hasAuditedPair(variant.shader)) {
@@ -83,18 +105,34 @@ void requireAuditedPack(bool directLens, bool ordinaryDistortion, bool softParti
 	for (const auto& variant : ForwardVariants) {
 		require(variant);
 	}
-	if (directLens) {
+	if (options.directLens) {
 		require(DirectLens);
 	}
-	if (ordinaryDistortion) {
+	if (options.hdrHull) {
+		for (const auto& variant : HullVariants) {
+			require(variant);
+		}
+	}
+	if (options.ordinaryDistortion) {
 		require(OrdinaryDistortion);
 	}
-	if (softParticles) {
+	if (options.softParticles) {
 		require(SoftParticle);
+	}
+	if (options.deferred) {
+		for (const auto variant : {DeferredDiffuse, DeferredBatched, DeferredNormalSpec, DeferredAmbient}) {
+			require(variant);
+		}
+		if (options.deferredPoint) {
+			require(DeferredPoint);
+		}
+		if (options.deferredDirectional) {
+			require(DeferredDirectional);
+		}
 	}
 }
 
-std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool directLens, bool ordinaryDistortion)
+std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, const ShaderOptions& options)
 {
 	switch (type) {
 	case SDR_TYPE_DEFAULT_MATERIAL:
@@ -113,13 +151,38 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool 
 		return flags == SDR_FLAG_NANOVG_EDGE_AA ? std::optional{NanoVG.shader} : std::nullopt;
 	case SDR_TYPE_VIDEO_PROCESS:
 		return flags == 0 ? std::optional{MovieYuv.shader} : std::nullopt;
+	case SDR_TYPE_EFFECT_PARTICLE:
+		return options.softParticles && flags == 0 ? std::optional{SoftParticle.shader} : std::nullopt;
 	case SDR_TYPE_EFFECT_DISTORTION:
-		if (ordinaryDistortion && flags == 0) {
+		if (options.ordinaryDistortion && flags == 0) {
 			return OrdinaryDistortion.shader;
 		}
-		return directLens && flags == SDR_FLAG_DISTORT_ALCUBIERRE ?
+		return options.directLens && flags == SDR_FLAG_DISTORT_ALCUBIERRE ?
 			std::optional{DirectLens.shader} : std::nullopt;
 	case SDR_TYPE_MODEL: {
+		if (flags & MODEL_SDR_FLAG_DEFERRED) {
+			if (!options.deferred) {
+				return std::nullopt;
+			}
+			constexpr unsigned deferred = MODEL_SDR_FLAG_DEFERRED | MODEL_SDR_FLAG_DIFFUSE |
+				MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT;
+			switch (flags) {
+			case deferred: return DeferredDiffuse.shader;
+			case deferred | MODEL_SDR_FLAG_TRANSFORM: return DeferredBatched.shader;
+			case deferred | MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC: return DeferredNormalSpec.shader;
+			default: return std::nullopt;
+			}
+		}
+		if (flags & MODEL_SDR_FLAG_HULL_OPTICS) {
+			constexpr unsigned needed = MODEL_SDR_FLAG_HULL_OPTICS | MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR;
+			constexpr unsigned allowed = needed | MODEL_SDR_FLAG_LIGHT | MODEL_SDR_FLAG_GLOW;
+			if (!options.hdrHull || (flags & needed) != needed || (flags & ~allowed)) {
+				return std::nullopt;
+			}
+			const unsigned index = (flags & MODEL_SDR_FLAG_LIGHT ? 1u : 0u) |
+				(flags & MODEL_SDR_FLAG_GLOW ? 2u : 0u);
+			return HullVariants[index].shader;
+		}
 		constexpr unsigned supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_LIGHT |
 			MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_GLOW | MODEL_SDR_FLAG_FOG;
 		if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported)) {
@@ -135,9 +198,9 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool 
 	}
 }
 
-int maybeWarmStockShader(shader_type type, unsigned flags, bool directLens, bool ordinaryDistortion)
+int maybeWarmStockShader(shader_type type, unsigned flags, const ShaderOptions& options)
 {
-	const auto kind = warmupVariant(type, flags, directLens, ordinaryDistortion);
+	const auto kind = warmupVariant(type, flags, options);
 	// This ID names an exact embedded pair, not an eagerly created D3D12
 	// PSO. PSOs still depend on input layout, blend/depth, and target format.
 	return kind && hasAuditedPair(*kind) ? static_cast<int>(*kind) : -1;
@@ -322,9 +385,20 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	if (!props.width || !props.height || !props.display || props.enable_opengl || props.enable_vulkan) {
 		throw std::invalid_argument("D3D12 development startup requires a sized native viewport and a display");
 	}
-	const bool directLens = options.directLens;
-	const bool ordinaryDistortion = options.ordinaryDistortion;
-	requireAuditedPack(directLens, ordinaryDistortion, options.softParticles);
+	const ShaderOptions shaders{options.directLens, options.ordinaryDistortion, options.softParticles,
+		options.directLens && static_cast<bool>(options.toneMapping), options.deferredAmbient.has_value(),
+		static_cast<bool>(options.deferredPointLights), static_cast<bool>(options.deferredDirectionalLights)};
+	if (shaders.deferred && !options.toneMapping) {
+		throw std::invalid_argument("Private DX12 deferred lighting requires an HDR scene provider");
+	}
+	if (shaders.deferred && (!std::isfinite(options.deferredAmbient->xyz.x) ||
+		!std::isfinite(options.deferredAmbient->xyz.y) || !std::isfinite(options.deferredAmbient->xyz.z))) {
+		throw std::invalid_argument("Private DX12 deferred lighting requires finite ambient color");
+	}
+	if (!shaders.deferred && (shaders.deferredPoint || shaders.deferredDirectional)) {
+		throw std::invalid_argument("Private DX12 light providers require the deferred geometry and ambient path");
+	}
+	requireAuditedPack(shaders);
 	_viewport = platform.createDirect3D12DevelopmentViewport(props);
 	if (!_viewport || !_viewport->toSDLWindow()) {
 		throw std::runtime_error("Could not create a Windows D3D12 development viewport");
@@ -346,14 +420,15 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	}
 	bool initializingBitmaps = false;
 	bool initializedUniforms = false;
+	bool initializedModelHeaps = false;
 	bool initializingPaths = false;
 	try {
 		gr_screen.gf_set_clip = setClip;
 		gr_screen.gf_reset_clip = resetClip;
 		gr_screen.gf_get_property = getProperty;
 		gr_screen.gf_is_capable = hasCapability;
-		gr_screen.gf_maybe_create_shader = [directLens, ordinaryDistortion](shader_type type, unsigned flags) {
-			return maybeWarmStockShader(type, flags, directLens, ordinaryDistortion);
+		gr_screen.gf_maybe_create_shader = [shaders](shader_type type, unsigned flags) {
+			return maybeWarmStockShader(type, flags, shaders);
 		};
 		gr_screen.gf_reset_clip();
 		initializingBitmaps = true;
@@ -361,6 +436,8 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		installSharedGeometryHooks();
 		initializeDevelopmentUniforms();
 		initializedUniforms = true;
+		initializeDevelopmentModelHeaps();
+		initializedModelHeaps = true;
 		if (paths::PathRenderer::instance()) {
 			throw std::logic_error("Private DX12 startup cannot replace a live path renderer");
 		}
@@ -373,6 +450,9 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	} catch (...) {
 		if (initializingPaths) {
 			paths::PathRenderer::shutdown();
+		}
+		if (initializedModelHeaps) {
+			releaseDevelopmentModelHeaps();
 		}
 		if (initializedUniforms) {
 			releaseDevelopmentUniforms();
@@ -398,6 +478,7 @@ EngineStartup::~EngineStartup()
 	}
 	batching_end_private_renderer();
 	paths::PathRenderer::shutdown();
+	releaseDevelopmentModelHeaps();
 	releaseDevelopmentUniforms();
 	releaseSharedGeometryHooks();
 	// bm_close still needs the renderer's live free-data callbacks.
