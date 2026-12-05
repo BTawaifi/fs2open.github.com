@@ -142,5 +142,48 @@ void validateScenePresentation(const dx::Device& device, HWND window, const std:
 			std::to_string(pixel[0]) + "," + std::to_string(pixel[1]) + "," + std::to_string(pixel[2]) +
 			"," + std::to_string(pixel[3]));
 	}
+
+	if (embedded) {
+		// A later lens refresh must not replace the ordinary distortion input.
+		// Sample the generated smallest lens mip instead of just checking SRV flags.
+		for (const bool readLens : {false, true}) {
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("Failed to acquire the D3D12 snapshot fixture");
+			}
+			upload.begin(frame.slot);
+			descriptors.begin(frame.slot);
+			scene.beginGeometry(frame.commands, true);
+			if (scene.sampledLensSnapshot(frame.commands)) {
+				throw std::runtime_error("D3D12 lens snapshot leaked between scene recordings");
+			}
+			const auto color = scene.sceneGeometryViews(frame.commands).color;
+			constexpr std::array<float, 4> Red{0.25f, 0, 0, 1};
+			constexpr std::array<float, 4> Blue{0, 0, 0.25f, 1};
+			frame.commands->ClearRenderTargetView(color, Red.data(), 0, nullptr);
+			scene.captureEffectSnapshot(frame.commands, descriptors, upload, true, false);
+			frame.commands->ClearRenderTargetView(color, Blue.data(), 0, nullptr);
+			scene.captureEffectSnapshot(frame.commands, descriptors, upload, true, true);
+			const auto ordinary = scene.sampledEffectSnapshot(frame.commands);
+			const auto lens = scene.sampledLensSnapshot(frame.commands);
+			if (!ordinary || !lens || ordinary->image == lens->image || lens->view.Texture2D.MipLevels != 4) {
+				throw std::runtime_error("D3D12 ordinary and mipmapped lens snapshots are not independent");
+			}
+			auto source = readLens ? *lens : *ordinary;
+			if (readLens) {
+				source.view.Texture2D.MostDetailedMip = source.view.Texture2D.MipLevels - 1;
+				source.view.Texture2D.MipLevels = 1;
+			}
+			pass.draw(frame.commands, descriptors, upload, {frame.color, frame.rtv, frame.width, frame.height},
+				{source.image, source.view}, &constants);
+			scene.endGeometry(frame.commands);
+			descriptors.seal();
+			const auto snapshotSubmitted = chain.submitFrame(1, &pixel,
+				[](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &upload);
+			if (!snapshotSubmitted || std::abs(static_cast<int>(pixel[readLens ? 2 : 0]) - ExpectedRed) > 1 ||
+				pixel[readLens ? 0 : 2] || pixel[1] || pixel[3] != 255) {
+				throw std::runtime_error("D3D12 snapshot refresh or generated lens mip returned the wrong color");
+			}
+		}
+	}
 	chain.finish();
 }

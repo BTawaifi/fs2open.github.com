@@ -344,6 +344,13 @@ void main()
 	// Fog distance
 	#prereplace IF_FLAG MODEL_SDR_FLAG_FOG
 		vertOut.fogDist = gl_Position.z - fogNear;
+#ifdef FSO_D3D12_FORWARD
+		// NativeFogOpenGLDepth in the draw-private ModelData flags.
+		// Preserve the source fog distance before changing the clip range.
+		if ((flags & 0x40000000) != 0) {
+			gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);
+		}
+#endif
 	#prereplace ENDIF_FLAG //MODEL_SDR_FLAG_FOG
 #ifdef VULKAN
 	#prereplace IF_NOT_FLAG MODEL_SDR_FLAG_FOG

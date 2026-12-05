@@ -137,15 +137,27 @@ remaining material families, and Alcubierre verification are still gates.
 The private bootstrap shares the stock screen layout and restores its state
 when the development owner exits. The frame bridge routes dynamic 2D bitmap
 targets through the stock bind, draw, clear and sample hooks, with optional
-depth and retained GPU resources. Static readback, cubemap faces, mips,
-dedicated blits and asymmetric RTT orientation validation are still open.
-The diffuse forward model now uses stock depth and blend modes and color
-write masks; this does not add the missing material families.
+depth and retained GPU resources. Both stock model and primitive draws
+reflect clip Y for RTT, matching the existing positive-height Vulkan target
+viewport; an asymmetric draw-and-sample fixture checks row orientation and
+clip alignment. Static readback, cubemap faces, RTT mip generation and
+dedicated blits are still open. The forward diffuse model supports depth,
+blend and write masks, and stock fog for its lit/unlit, SDR/HDR and glow
+variants. The fog vertex permutations preserve source clip distance before
+the D3D12 depth conversion. This does not add the missing material families.
 
 The normal game-effect snapshot hook can record an HDR scene copy and then
-restore the active scene attachments without a clear. Lens refresh currently
-uses that same single-level fallback. No mipmapped lens or native warp draw
-consumer is installed. Expanded fixtures cover borrowed viewport lifetime,
-dynamic target sampling, and blend/depth ordering, and exercise capture
-transitions without sampling or proving the snapshot itself. These fixtures
-have not been run in the linked Windows engine at this checkpoint.
+restore the active scene attachments without a clear. When shared batching
+queues lens draws, a separate HDR snapshot can generate mips on demand.
+Between lenses a dedicated refresh leaves the original distortion snapshot
+intact; if no dedicated source is available the ordinary snapshot is the
+fallback. There is still no native lens draw consumer for those inputs.
+An embedded-shader fixture distinguishes the ordinary snapshot from the
+updated smallest lens mip. Linked fixtures also cover startup, target
+orientation, and known-pixel model blend/depth and fog. No linked Windows
+engine runtime or physical GPU validation has run for this checkpoint.
+
+Private startup can own the platform object like `gr_init` and report
+native constant-buffer limits. The desktop dispatch audit reports null
+required hooks but is not proof of readiness; shared uniform synchronization,
+UI, movies, remaining model passes and real startup are still gates.

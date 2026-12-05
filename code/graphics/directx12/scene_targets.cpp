@@ -1,5 +1,8 @@
 #include "scene_targets.h"
+#include "fullscreen_pass.h"
+#include "shader_pack.h"
 
+#include <algorithm>
 #include <iterator>
 
 namespace graphics::directx12 {
@@ -33,15 +36,120 @@ D3D12_RESOURCE_DESC texture(UINT width, UINT height, DXGI_FORMAT format, D3D12_R
 	return d;
 }
 
-D3D12_RESOURCE_BARRIER transition(ID3D12Resource* target, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* target, D3D12_RESOURCE_STATES before,
+	D3D12_RESOURCE_STATES after, UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
 {
 	D3D12_RESOURCE_BARRIER b{};
 	b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	b.Transition = {target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+	b.Transition = {target, subresource, before, after};
 	return b;
 }
 
+D3D12_SHADER_RESOURCE_VIEW_DESC hdrView(UINT firstMip = 0, UINT levels = 1)
+{
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	view.Format = Hdr;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	view.Texture2D.MostDetailedMip = firstMip;
+	view.Texture2D.MipLevels = levels;
+	return view;
+}
+
+D3D12_TEXTURE_COPY_LOCATION copyLocation(ID3D12Resource* resource, UINT mip)
+{
+	D3D12_TEXTURE_COPY_LOCATION location{};
+	location.pResource = resource;
+	location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	location.SubresourceIndex = mip;
+	return location;
+}
+
 } // namespace
+
+struct SceneTargets::LensSnapshot {
+	LensSnapshot(ID3D12Device* device, UINT width, UINT height, const StockShaderPair& shader)
+	{
+		for (UINT extent = std::max(width, height); extent > 1; extent >>= 1) {
+			++levels;
+		}
+		D3D12_HEAP_PROPERTIES heap{};
+		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+		auto lens = texture(width, height, Hdr, D3D12_RESOURCE_FLAG_NONE);
+		lens.MipLevels = static_cast<UINT16>(levels);
+		check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &lens, SamplingState, nullptr,
+			IID_PPV_ARGS(image.GetAddressOf())), "Allocate D3D12 mipmapped lens source");
+		if (levels <= 1) {
+			return;
+		}
+		const auto intermediate = texture(std::max(1u, width >> 1), std::max(1u, height >> 1), Hdr,
+			D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &intermediate,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(scratch.GetAddressOf())),
+			"Allocate D3D12 lens mip scratch surface");
+		D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+		heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		heapDesc.NumDescriptors = 1;
+		check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(rtvs.GetAddressOf())),
+			"Create D3D12 lens mip RTV heap");
+		rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+		device->CreateRenderTargetView(scratch.Get(), nullptr, rtv);
+		downsample = std::make_unique<FullscreenPass>(device, Hdr, 0, shader.vertex, shader.pixel);
+	}
+
+	void copyBase(ID3D12GraphicsCommandList* list, ID3D12Resource* source,
+		D3D12_RESOURCE_STATES sourceState) const
+	{
+		const D3D12_RESOURCE_BARRIER before[]{
+			transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE),
+			transition(image.Get(), SamplingState, D3D12_RESOURCE_STATE_COPY_DEST, 0),
+		};
+		list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
+		const auto src = copyLocation(source, 0);
+		const auto dst = copyLocation(image.Get(), 0);
+		list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		const D3D12_RESOURCE_BARRIER after[]{
+			transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState),
+			transition(image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, SamplingState, 0),
+		};
+		list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
+	}
+
+	void buildMips(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+		UINT width, UINT height) const
+	{
+		for (UINT level = 1; level < levels; ++level) {
+			const UINT w = std::max(1u, width >> level), h = std::max(1u, height >> level);
+			// Only the previous level is in the SRV. Downsample with a
+			// linear sample at each destination pixel center, matching Vulkan's
+			// filtered blit for non-power-of-two and non-square extents.
+			downsample->draw(list, descriptors, upload, {scratch.Get(), rtv, w, h},
+				{image.Get(), hdrView(level - 1)});
+			list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+			const D3D12_RESOURCE_BARRIER before[]{
+				transition(scratch.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+				transition(image.Get(), SamplingState, D3D12_RESOURCE_STATE_COPY_DEST, level),
+			};
+			list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
+			const auto src = copyLocation(scratch.Get(), 0);
+			const auto dst = copyLocation(image.Get(), level);
+			const D3D12_BOX area{0, 0, 0, w, h, 1};
+			list->CopyTextureRegion(&dst, 0, 0, 0, &src, &area);
+			const D3D12_RESOURCE_BARRIER after[]{
+				transition(scratch.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+				transition(image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, SamplingState, level),
+			};
+			list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
+		}
+	}
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> image, scratch;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvs;
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+	std::unique_ptr<FullscreenPass> downsample;
+	UINT levels = 1;
+};
 
 SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
 	: _device(device), _width(width), _height(height)
@@ -90,6 +198,8 @@ SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
 	device->CreateDepthStencilView(_depth.Get(), &view, _depthHandle);
 }
 
+SceneTargets::~SceneTargets() = default;
+
 void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear)
 {
 	if (_active || !list) {
@@ -109,7 +219,7 @@ void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear)
 		list->ClearDepthStencilView(_depthHandle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
 	}
 	_active = list;
-	_effectReady = false;
+	_effectReady = _lensReady = false;
 }
 
 void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
@@ -125,14 +235,24 @@ void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
 	barriers.back() = transition(_depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 	_active = nullptr;
-	_effectReady = false;
+	_effectReady = _lensReady = false;
 }
 
-void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list)
+void SceneTargets::requireActiveSnapshotList(ID3D12GraphicsCommandList* list) const
 {
 	if (!list || list != _active) {
 		throw std::logic_error("D3D12 effect snapshots require the active scene command list");
 	}
+}
+
+void SceneTargets::restoreGeometryTargets(ID3D12GraphicsCommandList* list) const noexcept
+{
+	list->OMSetRenderTargets(ColorCount, _colorHandles.data(), FALSE, &_depthHandle);
+}
+
+void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list)
+{
+	requireActiveSnapshotList(list);
 	if (!_effect) {
 		D3D12_HEAP_PROPERTIES heap{};
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -159,8 +279,52 @@ void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list)
 		transition(_effect.Get(), D3D12_RESOURCE_STATE_COPY_DEST, SamplingState),
 	};
 	list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
-	list->OMSetRenderTargets(ColorCount, _colorHandles.data(), FALSE, &_depthHandle);
+	restoreGeometryTargets(list);
 	_effectReady = true;
+	_lensReady = false;
+}
+
+void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, bool wantLens, bool lensRefresh)
+{
+	requireActiveSnapshotList(list);
+	if (wantLens && !_lensAttempted) {
+		_lensAttempted = true;
+		const auto shader = embeddedStockShader(StockShader::SceneCopy);
+		if (shader) {
+			try {
+				_lens = std::make_unique<LensSnapshot>(_device.Get(), _width, _height, shader);
+			} catch (const HResultError& error) {
+				// Ordinary distortion remains usable when the optional
+				// lens allocation or pipeline is unsupported. Never swallow
+				// removal or other fatal/unclassified device errors.
+				if (error.code() != E_OUTOFMEMORY && error.code() != E_INVALIDARG &&
+					error.code() != DXGI_ERROR_UNSUPPORTED) {
+					throw;
+				}
+			}
+		}
+	}
+	const bool lensOnly = lensRefresh && wantLens && _lensReady;
+	if (!lensOnly) {
+		captureEffectSnapshot(list);
+	}
+	if (!wantLens || !_lens) {
+		return;
+	}
+
+	_lensReady = false;
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	auto* source = lensOnly ? _colors[static_cast<UINT>(Color::Scene)].Get() : _effect.Get();
+	_lens->copyBase(list, source, lensOnly ? D3D12_RESOURCE_STATE_RENDER_TARGET : SamplingState);
+	try {
+		_lens->buildMips(list, descriptors, upload, _width, _height);
+	} catch (...) {
+		restoreGeometryTargets(list);
+		throw;
+	}
+	restoreGeometryTargets(list);
+	_lensReady = true;
 }
 
 std::optional<SceneTargets::SampledColor> SceneTargets::sampledEffectSnapshot(ID3D12GraphicsCommandList* list) const
@@ -168,12 +332,15 @@ std::optional<SceneTargets::SampledColor> SceneTargets::sampledEffectSnapshot(ID
 	if (!list || list != _active || !_effectReady) {
 		return std::nullopt;
 	}
-	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-	view.Format = Hdr;
-	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	view.Texture2D.MipLevels = 1;
-	return SampledColor{_effect.Get(), view};
+	return SampledColor{_effect.Get(), hdrView()};
+}
+
+std::optional<SceneTargets::SampledColor> SceneTargets::sampledLensSnapshot(ID3D12GraphicsCommandList* list) const
+{
+	if (list && list == _active && _lensReady) {
+		return SampledColor{_lens->image.Get(), hdrView(0, _lens->levels)};
+	}
+	return sampledEffectSnapshot(list);
 }
 
 DXGI_FORMAT SceneTargets::colorFormat(Color color)

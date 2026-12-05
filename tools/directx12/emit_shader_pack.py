@@ -22,6 +22,10 @@ FAMILIES = {
     "SceneCopy": "scene-copy",
     "Gamma": "scene-gamma",
 }
+FAMILIES.update({
+    kind + "Fog": group + "-fog"
+    for kind, group in FAMILIES.items() if group.startswith("model-forward-")
+})
 
 def check_dxil(data, profile):
     if len(data) < 32:

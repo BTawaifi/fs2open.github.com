@@ -39,7 +39,7 @@ public:
 	void endComposition(float gamma);
 	const SwapChain::Recording* activeFrame() const noexcept { return _active ? &*_active : nullptr; }
 	std::optional<SceneTargets::WritableViews> activeSceneGeometry() const;
-	void captureEffectSnapshot();
+	void captureEffectSnapshot(bool wantLens = false, bool lensRefresh = false);
 	// Tone-map/copy into the active composition before HUD drawing. The
 	// caller must keep the supplied pass alive through frame retirement.
 	void compositeScene(const FullscreenPass& pass, const void* constants);

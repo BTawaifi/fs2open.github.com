@@ -4,6 +4,7 @@
 #include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
+#include "graphics/grinternal.h"
 #include "graphics/material.h"
 #include "graphics/matrix.h"
 #include "graphics/util/uniform_structs.h"
@@ -11,6 +12,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -141,12 +143,19 @@ struct BitmapSession {
 	BitmapSession& operator=(const BitmapSession&) = delete;
 };
 
-void drawStockBitmap(screen& dispatch, int handle, bool alphaMask)
+struct BitmapQuad {
+	float left = -1, top = 1, right = 0, bottom = 0;
+	float topV = 0, bottomV = 1;
+};
+
+void drawStockBitmap(screen& dispatch, int handle, bool alphaMask, BitmapQuad placement = {})
 {
 	struct Vertex {
 		float x, y, u, v;
 	};
-	const Vertex quad[] = {{-1, 1, 0, 0}, {-1, 0, 0, 1}, {0, 1, 1, 0}, {0, 0, 1, 1}};
+	const auto [left, top, right, bottom, topV, bottomV] = placement;
+	const Vertex quad[] = {{left, top, 0, topV}, {left, bottom, 0, bottomV},
+		{right, top, 1, topV}, {right, bottom, 1, bottomV}};
 	vertex_layout layout;
 	layout.add_vertex_component(vertex_format_data::POSITION2, sizeof(Vertex), offsetof(Vertex, x));
 	layout.add_vertex_component(vertex_format_data::TEX_COORD2, sizeof(Vertex), offsetof(Vertex, u));
@@ -188,7 +197,7 @@ std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRend
 }
 
 void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1,
-	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE)
+	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE, bool fog = false)
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
@@ -224,6 +233,8 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	data.blend_alpha = blend == ALPHA_BLEND_PREMULTIPLIED ? 1 : blend == ALPHA_BLEND_ADDITIVE ? 2 : 0;
 	data.sBasemapIndex = bm_get_array_index(bitmap);
 	data.sGlowmapIndex = glow < 0 ? -1 : bm_get_array_index(glow);
+	data.fogDensity = 0.0625f;
+	data.fogColor.a1d[0] = data.fogColor.a1d[3] = 1.0f;
 	// Exact ambient-only lighting makes lit and unlit output distinguishable
 	// without depending on a variable exposure or point-light geometry.
 	data.ambientFactor.xyz.x = 0.5f;
@@ -236,6 +247,9 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	state.set_depth_mode(depth);
 	state.set_blend_mode(blend);
 	state.set_lighting(lit);
+	if (fog) {
+		state.set_fog(255, 0, 0);
+	}
 	state.set_texture_map(TM_BASE_TYPE, bitmap);
 	if (glow >= 0) {
 		state.set_texture_map(TM_GLOW_TYPE, glow);
@@ -297,12 +311,18 @@ void runFrameBridge()
 		options.warp = true;
 		options.gamma = [] { return 1.0f; };
 		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}, translucentBlue{255, 0, 0, 128}; // BGRA
-		auto startup = dx::EngineStartup::bootstrapGameWindow(platform, props, options,
+		auto startup = dx::EngineStartup::bootstrapGameWindow(std::make_unique<SDLGraphicsOperations>(), props, options,
 			static_cast<int>(props.width), static_cast<int>(props.height));
 		auto& bridge = startup->frameBridge();
 		require(os::getMainViewport() == &startup->viewport() &&
 			os::getSDLMainWindow() == startup->viewport().toSDLWindow(),
 			"Private startup did not register its live SDL main viewport");
+		const auto missing = dx::missingGameDispatch(dispatch);
+		const auto missingHook = [&missing](const std::string& name) {
+			return std::find(missing.begin(), missing.end(), name) != missing.end();
+		};
+		require(missingHook("gf_sync_fence") && !missingHook("gf_get_property") && !Gr_inited,
+			"DX12 desktop startup audit accepted incomplete game hooks or omitted native properties");
 		bool rejectedDuplicate = false;
 		try {
 			dx::EngineStartup duplicate(platform, props, options);
@@ -324,19 +344,40 @@ void runFrameBridge()
 		require(bridge.flip(&pixel), "Stock menu frame did not present through the bridge");
 		checkPixel(pixel, {255, 0, 0, 255});
 
-		const auto rt = bm_make_render_target(4, 4,
+		const int rtWidth = 8, rtHeight = 6;
+		const auto rt = bm_make_render_target(rtWidth, rtHeight,
 			BMP_FLAG_RENDER_TARGET_DYNAMIC | BMP_FLAG_RENDER_TARGET_DEPTH_ATTACHMENT);
 		require(rt >= 0 && !bm_set_render_target(rt, 3) && dispatch.rendering_to_texture == -1,
 			"Unsupported bitmap face changed the render target");
-		require(bm_set_render_target(rt), "Could not bind a stock dynamic bitmap target");
-		dispatch.gf_set_clear_color(0, 255, 0);
+		require(bm_set_render_target(rt) && dispatch.max_w == rtWidth && dispatch.max_h == rtHeight,
+			"Stock dynamic bitmap target did not install its logical size");
+		dispatch.gf_set_clear_color(255, 0, 0);
 		dispatch.gf_clear();
-		require(bm_set_render_target(-1), "Could not close a stock dynamic bitmap target");
+		// bm_set_render_target installed the stock Y-up RTT projection.
+		// Under the stock positive-height RTT viewport, logical y=[0,3)
+		// draws to rows [0,2); clip away row 0 independently of the viewport.
+		dispatch.gf_set_viewport(0, 0, rtWidth, 4);
+		dispatch.gf_set_clip(0, 1, rtWidth, 1, GR_RESIZE_NONE);
+		drawStockBitmap(dispatch, greenBitmap, false, {0, 0, float(rtWidth), 3});
+		require(bm_set_render_target(-1) && dispatch.max_w == static_cast<int>(props.width) &&
+			dispatch.max_h == static_cast<int>(props.height),
+			"Closing the bitmap target did not restore window dimensions");
+		// Use the real window projection installed by bmpman, ordinary
+		// texture coordinates, and exact target row centers. The first
+		// sampled frame shares the command list with the write.
+		const auto sampleRow = [&](int row, const Pixel& expected, bool release) {
+			const auto v = (float(row) + 0.5f) / rtHeight;
+			drawStockBitmap(dispatch, rt, false, {0, 0, 32, 32, v, v});
+			if (release) {
+				bm_release(rt, 1);
+			}
+			require(bridge.flip(&pixel), "Bitmap target did not sample through the stock primitive path");
+			checkPixel(pixel, expected);
+		};
+		sampleRow(1, {0, 255, 0, 255}, false);
+		sampleRow(0, {255, 0, 0, 255}, false);
+		sampleRow(4, {255, 0, 0, 255}, true);
 		vm_matrix4_set_identity(&gr_projection_matrix);
-		drawStockBitmap(dispatch, rt, false);
-		bm_release(rt, 1);
-		require(bridge.flip(&pixel), "Bitmap target did not sample through the stock primitive path");
-		checkPixel(pixel, {0, 255, 0, 255});
 
 		dispatch.gf_zbuffer_clear(TRUE);
 		drawStockModel(dispatch, greenBitmap, false, -0.5f);
@@ -344,6 +385,12 @@ void runFrameBridge()
 		drawStockModel(dispatch, translucentBitmap, false, 0.5f, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_PREMULTIPLIED);
 		require(bridge.flip(&pixel), "Stock forward model depth/blend fixture did not present");
 		checkPixel(pixel, {0, 127, 128, 255});
+
+		for (const float z : {-0.5f, 0.5f}) {
+			drawStockModel(dispatch, greenBitmap, false, z, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_NONE, true);
+			require(bridge.flip(&pixel), "Stock forward fog fixture did not present");
+			checkPixel(pixel, z < 0 ? Pixel{0, 255, 0, 255} : Pixel{191, 64, 0, 255});
+		}
 
 		// The real gameplay call order clears before it declares a scene.
 		// That clear must not open a menu pass that blocks scene geometry.

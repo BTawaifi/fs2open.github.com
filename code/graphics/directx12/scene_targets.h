@@ -2,9 +2,13 @@
 
 #include "device.h"
 
+#include <memory>
 #include <optional>
 
 namespace graphics::directx12 {
+
+class FrameDescriptors;
+class FrameUpload;
 
 // Native scene attachments in the engine's G-buffer order. An instance may
 // be reused across submissions on one ordered graphics queue. It must outlive
@@ -16,6 +20,7 @@ public:
 	static constexpr DXGI_FORMAT DepthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 
 	SceneTargets(ID3D12Device* device, UINT width, UINT height);
+	~SceneTargets();
 	SceneTargets(const SceneTargets&) = delete;
 	SceneTargets& operator=(const SceneTargets&) = delete;
 
@@ -24,7 +29,7 @@ public:
 	// End with balanced transitions; sampled depth/color are now available.
 	void endGeometry(ID3D12GraphicsCommandList* list);
 	// Only if the calling command list was discarded and never submitted.
-	void abandonGeometry() noexcept { _active = nullptr; _effectReady = false; }
+	void abandonGeometry() noexcept { _active = nullptr; _effectReady = _lensReady = false; }
 
 	struct WritableViews {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -38,11 +43,14 @@ public:
 		D3D12_SHADER_RESOURCE_VIEW_DESC view;
 	};
 	// Capture the current HDR scene mid-pass, without clearing or changing
-	// other attachments. Until the separate mipmapped lens source exists,
-	// LensRefresh also uses this ordinary-effect fallback, as Vulkan does.
-	// Both the capture and a later shader read must use the active recording.
+	// other attachments. All captures and reads use the active recording.
 	void captureEffectSnapshot(ID3D12GraphicsCommandList* list);
+	// A lens refresh captures the current HDR image without replacing the
+	// ordinary snapshot when the dedicated chain is already current.
+	void captureEffectSnapshot(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+		FrameUpload& upload, bool wantLens, bool lensRefresh);
 	std::optional<SampledColor> sampledEffectSnapshot(ID3D12GraphicsCommandList* list) const;
+	std::optional<SampledColor> sampledLensSnapshot(ID3D12GraphicsCommandList* list) const;
 	SampledColor sampledColor(Color color) const;
 	void colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
 	void depthView(D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
@@ -51,15 +59,21 @@ public:
 	UINT height() const noexcept { return _height; }
 
 private:
+	struct LensSnapshot;
+	void requireActiveSnapshotList(ID3D12GraphicsCommandList* list) const;
+	void restoreGeometryTargets(ID3D12GraphicsCommandList* list) const noexcept;
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, ColorCount> _colors;
 	Microsoft::WRL::ComPtr<ID3D12Resource> _effect;
+	std::unique_ptr<LensSnapshot> _lens;
 	Microsoft::WRL::ComPtr<ID3D12Resource> _depth;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _rtvs, _dsv;
 	std::array<D3D12_CPU_DESCRIPTOR_HANDLE, ColorCount> _colorHandles{};
 	D3D12_CPU_DESCRIPTOR_HANDLE _depthHandle{};
 	ID3D12GraphicsCommandList* _active = nullptr;
 	bool _effectReady = false;
+	bool _lensReady = false;
+	bool _lensAttempted = false;
 	UINT _width, _height;
 };
 

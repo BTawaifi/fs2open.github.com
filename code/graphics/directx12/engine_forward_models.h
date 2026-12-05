@@ -24,6 +24,7 @@ public:
 		ClipDepth sourceClipDepth;
 		BOOL frontCounterClockwise;
 		bool coverageAlpha = false;
+		bool flipClipY = false;
 	};
 	using ActiveFrame = std::function<std::optional<Frame>()>;
 
@@ -37,10 +38,10 @@ private:
 		vertex_layout layout;
 		std::size_t stride;
 		ForwardModel::Format format;
-		bool hdr, lit;
+		bool hdr, lit, fog;
 		std::unique_ptr<ForwardModel> pipeline;
 	};
-	const ForwardModel& pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr, bool lit);
+	const ForwardModel& pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr, bool lit, bool fog);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore& _buffers;
 	EngineUniforms& _uniforms;

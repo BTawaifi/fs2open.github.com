@@ -2502,6 +2502,72 @@ std::function<void()> graphics::directx12::initializeDevelopmentScreen(int width
 	return restore;
 }
 
+SCP_vector<const char*> graphics::directx12::missingGameDispatch(const screen& dispatch)
+{
+	SCP_vector<const char*> missing;
+#define REQUIRE_DX12_GAME_HOOK(name) \
+	if (!dispatch.name) { missing.push_back(#name); }
+	// Desktop startup/flip and the stock uniform and buffer managers.
+	REQUIRE_DX12_GAME_HOOK(gf_get_property);
+	REQUIRE_DX12_GAME_HOOK(gf_is_capable);
+	REQUIRE_DX12_GAME_HOOK(gf_create_buffer);
+	REQUIRE_DX12_GAME_HOOK(gf_delete_buffer);
+	REQUIRE_DX12_GAME_HOOK(gf_update_buffer_data);
+	REQUIRE_DX12_GAME_HOOK(gf_update_buffer_data_offset);
+	REQUIRE_DX12_GAME_HOOK(gf_bind_uniform_buffer);
+	REQUIRE_DX12_GAME_HOOK(gf_sync_fence);
+	REQUIRE_DX12_GAME_HOOK(gf_sync_wait);
+	REQUIRE_DX12_GAME_HOOK(gf_sync_delete);
+	REQUIRE_DX12_GAME_HOOK(gf_setup_frame);
+	REQUIRE_DX12_GAME_HOOK(gf_flip);
+	REQUIRE_DX12_GAME_HOOK(gf_clear);
+	REQUIRE_DX12_GAME_HOOK(gf_clear_states);
+	REQUIRE_DX12_GAME_HOOK(gf_set_clear_color);
+	REQUIRE_DX12_GAME_HOOK(gf_set_clip);
+	REQUIRE_DX12_GAME_HOOK(gf_reset_clip);
+	REQUIRE_DX12_GAME_HOOK(gf_set_viewport);
+	REQUIRE_DX12_GAME_HOOK(gf_push_debug_group);
+	REQUIRE_DX12_GAME_HOOK(gf_pop_debug_group);
+	// Title, menus, mod UI and effects used by otherwise stock content.
+	REQUIRE_DX12_GAME_HOOK(gf_bm_init);
+	REQUIRE_DX12_GAME_HOOK(gf_bm_create);
+	REQUIRE_DX12_GAME_HOOK(gf_bm_free_data);
+	REQUIRE_DX12_GAME_HOOK(gf_bm_data);
+	REQUIRE_DX12_GAME_HOOK(gf_bm_make_render_target);
+	REQUIRE_DX12_GAME_HOOK(gf_bm_set_render_target);
+	REQUIRE_DX12_GAME_HOOK(gf_bm_page_in_start);
+	REQUIRE_DX12_GAME_HOOK(gf_preload);
+	REQUIRE_DX12_GAME_HOOK(gf_update_texture);
+	REQUIRE_DX12_GAME_HOOK(gf_set_texture_addressing);
+	REQUIRE_DX12_GAME_HOOK(gf_render_primitives);
+	REQUIRE_DX12_GAME_HOOK(gf_render_nanovg);
+	REQUIRE_DX12_GAME_HOOK(gf_render_rocket_primitives);
+	REQUIRE_DX12_GAME_HOOK(gf_imgui_new_frame);
+	REQUIRE_DX12_GAME_HOOK(gf_imgui_render_draw_data);
+	REQUIRE_DX12_GAME_HOOK(gf_render_movie);
+	REQUIRE_DX12_GAME_HOOK(gf_stencil_set);
+	REQUIRE_DX12_GAME_HOOK(gf_stencil_clear);
+	REQUIRE_DX12_GAME_HOOK(gf_set_color_buffer);
+	// Stock geometry and scene dispatch. Feature-gated hooks still need
+	// their own parity checks before enabling any corresponding capability.
+	REQUIRE_DX12_GAME_HOOK(gf_render_model);
+	REQUIRE_DX12_GAME_HOOK(gf_render_primitives_batched);
+	REQUIRE_DX12_GAME_HOOK(gf_update_transform_buffer);
+	REQUIRE_DX12_GAME_HOOK(gf_maybe_create_shader);
+	REQUIRE_DX12_GAME_HOOK(gf_deferred_lighting_begin);
+	REQUIRE_DX12_GAME_HOOK(gf_deferred_lighting_end);
+	REQUIRE_DX12_GAME_HOOK(gf_deferred_lighting_finish);
+	REQUIRE_DX12_GAME_HOOK(gf_set_cull);
+	REQUIRE_DX12_GAME_HOOK(gf_set_fill_mode);
+	REQUIRE_DX12_GAME_HOOK(gf_zbuffer_get);
+	REQUIRE_DX12_GAME_HOOK(gf_zbuffer_set);
+	REQUIRE_DX12_GAME_HOOK(gf_zbuffer_clear);
+	REQUIRE_DX12_GAME_HOOK(gf_scene_texture_begin);
+	REQUIRE_DX12_GAME_HOOK(gf_scene_texture_end);
+#undef REQUIRE_DX12_GAME_HOOK
+	return missing;
+}
+
 static bool gr_init_sub(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI mode, int width, int height,
 						int depth, float center_aspect_ratio)
 {

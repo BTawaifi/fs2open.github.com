@@ -158,10 +158,10 @@ std::optional<SceneTargets::WritableViews> ViewportRenderer::activeSceneGeometry
 	return _scene->sceneGeometryViews(_active->commands);
 }
 
-void ViewportRenderer::captureEffectSnapshot()
+void ViewportRenderer::captureEffectSnapshot(bool wantLens, bool lensRefresh)
 {
 	if (_active && _sceneOpen) {
-		_scene->captureEffectSnapshot(_active->commands);
+		_scene->captureEffectSnapshot(_active->commands, _descriptors, _uploads, wantLens, lensRefresh);
 	}
 }
 

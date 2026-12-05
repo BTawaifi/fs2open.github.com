@@ -3,6 +3,7 @@
 
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
+#include "render/batching.h"
 
 #include <algorithm>
 #include <exception>
@@ -142,11 +143,11 @@ void EngineFrameBridge::install()
 	_dispatch.gf_flip = [this] { flip(); };
 	_dispatch.gf_scene_texture_begin = [this] { beginScene(); };
 	_dispatch.gf_scene_texture_end = [this] { endScene(); };
-	// Both modes currently use a single HDR copy. A dedicated lens mip
-	// chain and the warp/effect consumers are not installed by this bridge.
-	_dispatch.gf_copy_effect_texture = [this](EffectSnapshotMode) {
+	// Capture the ordinary scene even when there is no lens. Dedicated
+	// lens snapshots are only needed when shared batching queues a bubble.
+	_dispatch.gf_copy_effect_texture = [this](EffectSnapshotMode mode) {
 		if (_phase == Phase::Scene && !_skipped && !_bitmapTarget) {
-			_viewport.captureEffectSnapshot();
+			_viewport.captureEffectSnapshot(batching_warp_bubbles_queued(), mode == EffectSnapshotMode::LensRefresh);
 		}
 	};
 	_dispatch.gf_clear = [this] { clearColor(); };
@@ -371,7 +372,9 @@ std::optional<D3D12_VIEWPORT> EngineFrameBridge::drawViewport(UINT width, UINT h
 	// Common matrix.cpp sends onscreen viewport coordinates with a bottom-left
 	// origin, including for baseline OpenGL/Vulkan. Our render targets are
 	// top-left and the D3D viewport has a positive height.
-	D3D12_VIEWPORT viewport{sx * x, sy * (float(_dispatch.max_h) - y - h), sx * w, sy * h, 0, 1};
+	// Stock render-to-texture viewports instead arrive with top-origin y.
+	const float top = _bitmapTarget ? float(y) : float(_dispatch.max_h) - y - h;
+	D3D12_VIEWPORT viewport{sx * x, sy * top, sx * w, sy * h, 0, 1};
 	if (viewport.TopLeftX < D3D12_VIEWPORT_BOUNDS_MIN || viewport.TopLeftY < D3D12_VIEWPORT_BOUNDS_MIN ||
 		viewport.TopLeftX + viewport.Width > D3D12_VIEWPORT_BOUNDS_MAX ||
 		viewport.TopLeftY + viewport.Height > D3D12_VIEWPORT_BOUNDS_MAX) {
@@ -472,7 +475,7 @@ std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget()
 	if (_bitmapTarget) {
 		target = {_bitmapTarget->rtv, _bitmapTarget->dsv, _bitmapTarget->format,
 			_bitmapTarget->dsv.ptr ? EngineBitmaps::TargetDepthFormat : DXGI_FORMAT_UNKNOWN,
-			*vp, area, High_dynamic_range, false, depthConvention, _options.primitiveFrontCounterClockwise};
+			*vp, area, High_dynamic_range, false, depthConvention, _options.primitiveFrontCounterClockwise, true};
 	} else if (_phase == Phase::Scene) {
 		const auto views = _viewport.activeSceneGeometry().value();
 		target = {views.color, views.depth, SceneTargets::colorFormat(SceneTargets::Color::Scene),
@@ -526,7 +529,8 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 	}
 	return EngineForwardModels::Frame{frame, _viewport.transientUpload(),
 		_viewport.transientDescriptors(), {color, depth, *vp, area},
-		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise};
+		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise,
+		false, _bitmapTarget.has_value()};
 }
 
 } // namespace graphics::directx12

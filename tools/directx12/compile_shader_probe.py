@@ -28,6 +28,10 @@ SHADERS = {
     "model-small": ("main", ("MODEL_SDR_FLAG_HULL_OPTICS", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR")),
     "model-large": ("main", ("LARGE_SHADER",)),
 }
+SHADERS.update({
+    name + "-fog": (base, flags + ("MODEL_SDR_FLAG_FOG",))
+    for name, (base, flags) in SHADERS.items() if name.startswith("model-forward-")
+})
 
 def stock_stages(root):
     table = (root.parents[2] / "graphics/shader_types.cpp").read_text(encoding="utf-8")

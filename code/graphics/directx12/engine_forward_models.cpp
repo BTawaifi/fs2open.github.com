@@ -18,6 +18,7 @@ namespace {
 #undef SDR_FLAG
 
 using ModelData = graphics::model_uniform_data;
+constexpr std::uint32_t NativeFogOpenGLDepth = 0x40000000u; // Must match main-v.sdr.
 static_assert(offsetof(ModelData, modelViewMatrix) == 0);
 static_assert(offsetof(ModelData, projMatrix) == 192);
 static_assert(offsetof(ModelData, textureMatrix) == 256);
@@ -30,9 +31,11 @@ static_assert(offsetof(graphics::model_light, position) == 0 &&
 	offsetof(graphics::model_light, direction) == 32 &&
 	offsetof(graphics::model_light, attenuation) == 44 &&
 	offsetof(graphics::model_light, ml_sourceRadius) == 48);
+static_assert(offsetof(ModelData, fogNear) == 852 && offsetof(ModelData, fogDensity) == 856);
 static_assert(offsetof(ModelData, clip_equation) == 864);
 static_assert(offsetof(ModelData, effect_num) == 952);
 static_assert(offsetof(ModelData, sBasemapIndex) == 956);
+static_assert(offsetof(ModelData, fogColor) == 960);
 static_assert(offsetof(ModelData, sGlowmapIndex) == 1024);
 static_assert(offsetof(ModelData, flags) == 1048);
 static_assert(offsetof(ModelData, prevModelMatrix) == 1056);
@@ -51,7 +54,8 @@ std::vector<std::uint8_t> shaderBytes(D3D12_SHADER_BYTECODE code)
 
 void validateMaterial(const model_material& material)
 {
-	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT | MODEL_SDR_FLAG_GLOW;
+	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT |
+		MODEL_SDR_FLAG_GLOW | MODEL_SDR_FLAG_FOG;
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
 	if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported) || material.get_hull_optics() ||
 		material.uses_thick_outlines() || material.is_shadow_casting() || material.get_animated_effect() >= 0 ||
@@ -79,6 +83,8 @@ ForwardModel::Format formatFor(const model_material& material, const EngineForwa
 {
 	ForwardModel::Format format{frame.colorFormat, frame.depthFormat};
 	format.cull = material.get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
+	// Reflecting the RTT projection matches Vulkan's viewport parity. Face
+	// winding remains a framebuffer-space choice and should not flip again.
 	format.frontCounterClockwise = frame.frontCounterClockwise;
 	format.glow = glow;
 	switch (material.get_depth_mode()) {
@@ -159,11 +165,12 @@ EngineForwardModels::EngineForwardModels(ID3D12Device* device, BufferStore& buff
 	}
 }
 
-const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format, bool hdr, bool lit)
+const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, const ForwardModel::Format& format,
+	bool hdr, bool lit, bool fog)
 {
 	for (const auto& entry : _pipelines) {
 		const auto& f = entry.format;
-		if (entry.hdr == hdr && entry.lit == lit && f.color == format.color && f.depth == format.depth &&
+		if (entry.hdr == hdr && entry.lit == lit && entry.fog == fog && f.color == format.color && f.depth == format.depth &&
 			f.depthWrite == format.depthWrite && f.cull == format.cull && f.glow == format.glow &&
 			f.depthCompare == format.depthCompare && f.blend == format.blend &&
 			f.colorWriteMask == format.colorWriteMask && f.coverageAlpha == format.coverageAlpha &&
@@ -180,7 +187,17 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 	}
 	const auto& shaders = lit ? (hdr ? _litHdr : _lit) : (hdr ? _diffuseHdr : _diffuse);
 	StockShaderPair selected{{shaders.vertex.data(), shaders.vertex.size()}, {shaders.pixel.data(), shaders.pixel.size()}};
-	if (format.glow) {
+	if (fog) {
+		const auto kind = format.glow
+			? (lit ? (hdr ? StockShader::ForwardLitGlowHdrFog : StockShader::ForwardLitGlowFog)
+				   : (hdr ? StockShader::ForwardGlowHdrFog : StockShader::ForwardGlowFog))
+			: (lit ? (hdr ? StockShader::ForwardLitHdrFog : StockShader::ForwardLitFog)
+				   : (hdr ? StockShader::ForwardDiffuseHdrFog : StockShader::ForwardDiffuseFog));
+		selected = embeddedStockShader(kind);
+		if (!selected) {
+			throw std::runtime_error("Stock native D3D12 fog shader pack is unavailable");
+		}
+	} else if (format.glow) {
 		const auto kind = lit ? (hdr ? StockShader::ForwardLitGlowHdr : StockShader::ForwardLitGlow)
 			: (hdr ? StockShader::ForwardGlowHdr : StockShader::ForwardGlow);
 		selected = embeddedStockShader(kind);
@@ -191,7 +208,7 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 	auto native = std::make_unique<ForwardModel>(_device.Get(), format,
 		D3D12_INPUT_LAYOUT_DESC{layout.elements.data(), static_cast<UINT>(layout.elements.size())},
 		selected.vertex, selected.pixel);
-	_pipelines.push_back({mesh.layout, mesh.stride, format, hdr, lit, std::move(native)});
+	_pipelines.push_back({mesh.layout, mesh.stride, format, hdr, lit, fog, std::move(native)});
 	return *_pipelines.back().pipeline;
 }
 
@@ -214,7 +231,8 @@ void EngineForwardModels::install(screen& dispatch)
 		const auto glowMap = material->get_texture_map(TM_GLOW_TYPE);
 		const auto sampler = samplerFor(*material);
 		const auto format = formatFor(*material, *frame, glowMap >= 0);
-		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit());
+		const bool fog = material->is_fogged();
+		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit(), fog);
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
 		// The shared model packer addresses animated frames in a logical bitmap
 		// array. Our texture table binds the selected frame as its own 1-layer
@@ -225,14 +243,28 @@ void EngineForwardModels::install(screen& dispatch)
 		if (glow) {
 			rebaseModelLayer(constants, *glow, glowMap, offsetof(ModelData, sGlowmapIndex));
 		}
-		if (frame->sourceClipDepth == ClipDepth::OpenGL) {
-			// Stage only this draw's projection: D3D12 clips Z in [0,W].
-			// Leave X, Y, W and other backends' camera matrices unchanged.
+		const bool glDepth = frame->sourceClipDepth == ClipDepth::OpenGL;
+		if (fog) {
+			// Fog distance must use the original clip Z. The fog vertex
+			// shader remaps to [0,W] only after computing that distance.
+			std::uint32_t flags;
+			std::memcpy(&flags, constants.cpu + offsetof(ModelData, flags), sizeof(flags));
+			flags = (flags & ~NativeFogOpenGLDepth) | (glDepth ? NativeFogOpenGLDepth : 0);
+			std::memcpy(constants.cpu + offsetof(ModelData, flags), &flags, sizeof(flags));
+		}
+		if ((glDepth && !fog) || frame->flipClipY) {
+			// Stage only this draw's projection. Other backends' camera
+			// matrices and the shared uniform buffer remain unchanged.
 			matrix4 projection;
 			std::memcpy(&projection, constants.cpu + offsetof(ModelData, projMatrix), sizeof(projection));
 			for (std::size_t column = 0; column != 4; ++column) {
 				auto* values = projection.a1d + column * 4;
-				values[2] = 0.5f * (values[2] + values[3]);
+				if (glDepth && !fog) {
+					values[2] = 0.5f * (values[2] + values[3]);
+				}
+				if (frame->flipClipY) {
+					values[1] = -values[1];
+				}
 			}
 			std::memcpy(constants.cpu + offsetof(ModelData, projMatrix), &projection, sizeof(projection));
 		}

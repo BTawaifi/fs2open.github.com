@@ -116,6 +116,36 @@ void resetClip()
 	storeClip(0, 0, gr_screen.max_w, gr_screen.max_h, 0, 0, right, bottom, width, height);
 }
 
+bool getProperty(gr_property property, void* destination)
+{
+	if (!destination) {
+		return false;
+	}
+	switch (property) {
+	case gr_property::UNIFORM_BUFFER_OFFSET_ALIGNMENT:
+		*static_cast<int*>(destination) = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+		return true;
+	case gr_property::UNIFORM_BUFFER_MAX_SIZE:
+		*static_cast<int*>(destination) = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+		return true;
+	case gr_property::MAX_ANISOTROPY:
+		// The audited stock samplers use point/linear filtering, not
+		// anisotropic filtering. Report the enabled backend path, not the
+		// highest theoretical device limit.
+		*static_cast<float*>(destination) = 1.0f;
+		return true;
+	}
+	return false;
+}
+
+bool hasCapability(gr_capability)
+{
+	// The prototype must not opt gameplay into partially implemented
+	// paths. In particular the bitmap path handles some BC images, not all
+	// collections, so let stock DDS conversion handle advertised formats.
+	return false;
+}
+
 } // namespace
 
 std::unique_ptr<EngineStartup> EngineStartup::bootstrapGameWindow(os::GraphicsOperations& platform,
@@ -131,6 +161,19 @@ std::unique_ptr<EngineStartup> EngineStartup::bootstrapGameWindow(os::GraphicsOp
 		restore();
 		throw;
 	}
+}
+
+std::unique_ptr<EngineStartup> EngineStartup::bootstrapGameWindow(std::unique_ptr<os::GraphicsOperations> platform,
+	const os::ViewPortProperties& props, EngineFrameBridge::Options options,
+	int renderWidth, int renderHeight, int depth, float centerAspectRatio)
+{
+	if (!platform) {
+		throw std::invalid_argument("D3D12 development startup requires a platform");
+	}
+	auto startup = bootstrapGameWindow(*platform, props, std::move(options), renderWidth, renderHeight,
+		depth, centerAspectRatio);
+	startup->_ownedPlatform = std::move(platform);
+	return startup;
 }
 
 EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPortProperties& props,
@@ -151,10 +194,13 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		throw std::runtime_error("Could not create a Windows D3D12 development viewport");
 	}
 	_bridge = std::make_unique<EngineFrameBridge>(_viewport->toSDLWindow(), gr_screen, std::move(options));
-	_restoreClip = [set = gr_screen.gf_set_clip, reset = gr_screen.gf_reset_clip,
+	_restoreDispatch = [set = gr_screen.gf_set_clip, reset = gr_screen.gf_reset_clip,
+			property = gr_screen.gf_get_property, capable = gr_screen.gf_is_capable,
 			coordinates = clipValues(ClipCoordinates), measures = clipValues(ClipMeasures)]() mutable noexcept {
 		gr_screen.gf_set_clip = std::move(set);
 		gr_screen.gf_reset_clip = std::move(reset);
+		gr_screen.gf_get_property = std::move(property);
+		gr_screen.gf_is_capable = std::move(capable);
 		restoreClipValues(coordinates, ClipCoordinates);
 		restoreClipValues(measures, ClipMeasures);
 	};
@@ -165,6 +211,8 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	try {
 		gr_screen.gf_set_clip = setClip;
 		gr_screen.gf_reset_clip = resetClip;
+		gr_screen.gf_get_property = getProperty;
+		gr_screen.gf_is_capable = hasCapability;
 		gr_screen.gf_reset_clip();
 		initializingBitmaps = true;
 		bm_init();
@@ -172,7 +220,7 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		if (initializingBitmaps) {
 			bm_close();
 		}
-		_restoreClip();
+		_restoreDispatch();
 		os::unregisterBorrowedMainViewport(*_viewport);
 		throw;
 	}
@@ -189,7 +237,7 @@ EngineStartup::~EngineStartup()
 	}
 	// bm_close still needs the renderer's live free-data callbacks.
 	bm_close();
-	_restoreClip();
+	_restoreDispatch();
 	_bridge.reset();
 	os::unregisterBorrowedMainViewport(*_viewport);
 	_viewport.reset();

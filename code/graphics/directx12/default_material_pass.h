@@ -24,6 +24,9 @@ public:
 		// Shared game matrices use [-W,W] depth except in Vulkan mode.
 		ClipDepth sourceClipDepth = ClipDepth::ZeroToOne;
 		BOOL frontCounterClockwise = TRUE;
+		// Stock bitmap targets use a positive Vulkan viewport with the
+		// Y-up RTT projection. Emulate that sign in D3D clip space.
+		bool flipClipY = false;
 	};
 	struct Request {
 		const material& state;

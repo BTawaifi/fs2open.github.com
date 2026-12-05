@@ -187,7 +187,8 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	default: throw std::invalid_argument("Unknown engine primitive fill mode");
 	}
 	state.RasterizerState.CullMode = draw.state.get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
-	// Winding is defined in render-target coordinates, not clip space.
+	// Match stock Vulkan's same framebuffer winding test on the
+	// onscreen and RTT paths, despite the different viewport transforms.
 	state.RasterizerState.FrontCounterClockwise = target.frontCounterClockwise;
 	state.RasterizerState.DepthClipEnable = TRUE;
 	state.RasterizerState.DepthBias = draw.state.get_depth_bias();
@@ -264,10 +265,15 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	data.intensity = draw.state.get_color_scale();
 	data.alphaThreshold = draw.alphaThreshold;
 	graphics::matrix_uniforms matrices{gr_model_view_matrix, gr_projection_matrix};
+	if (target.flipClipY) {
+		for (std::size_t column = 0; column < 4; ++column) {
+			matrices.projMatrix.a1d[column * 4 + 1] *= -1.0f;
+		}
+	}
 	switch (target.sourceClipDepth) {
 	case ClipDepth::OpenGL:
 		// Remap only clip Z: z' = (z + w) / 2. Keep shared GL matrices
-		// untouched and leave viewport Y and homogeneous W unchanged.
+		// untouched and leave homogeneous W unchanged.
 		for (std::size_t column = 0; column < 4; ++column) {
 			auto* position = matrices.projMatrix.a1d + column * 4;
 			position[2] = 0.5f * (position[2] + position[3]);
