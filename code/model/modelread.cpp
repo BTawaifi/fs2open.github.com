@@ -3821,14 +3821,15 @@ int model_load(const  char* filename, ship_info* sip, ErrorType error_type, bool
 		int max_texture_buffer_texels = 0;
 
 		// Fall back to rigid before packing an unsupported vertex layout. Budget for
-		// four matrices (current/previous rigid and skin) per submodel, each four
-		// RGBA texels. Motion vectors can be enabled after a model is loaded.
+		// the peak skinned batch in model_batch_buffer::set_num_models: current rigid
+		// plus current and previous skin, at four RGBA texels each. Motion vectors
+		// can be enabled after a model is loaded.
 		if (!gr_is_capable(gr_capability::CAPABILITY_GPU_SKINNING)) {
 			mprintf(("WARNING: Dropping SKIN data from model %s: GPU skinning is not supported by the active graphics backend.\n",
 				pm->filename));
 			drop_skin = true;
 		} else {
-			const auto required_texels = static_cast<uint64_t>(pm->n_models) * 16u;
+			const auto required_texels = static_cast<uint64_t>(pm->n_models) * 12u;
 			if (!gr_get_property(gr_property::MAX_TEXTURE_BUFFER_TEXELS, &max_texture_buffer_texels) ||
 				max_texture_buffer_texels <= 0 || required_texels > static_cast<uint64_t>(max_texture_buffer_texels)) {
 				mprintf(("WARNING: Dropping SKIN data from model %s: %llu transform-buffer texels required, %d available.\n",
