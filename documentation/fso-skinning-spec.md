@@ -27,6 +27,14 @@ The main draw uses the current skin palette. Vulkan motion-vector draws can addi
 
 Skinning does not deform collision triangles, shields, or hitboxes. Author rigid collision proxies as needed (for example, animated invisible submodels flagged for collision). The collision broad-phase radius can expand to cover those moving proxies; it does not track every rendered vertex.
 
+## Checking two posed collision meshes
+
+Lua exposes `submodel_instance:checkHullMeshOverlap(other)` for two distinct authored collision proxies, including two links of one model or links on different models. It compares the current transforms of the rigid BSP triangles, not the blended render mesh or a radius. Separation returns `false`; touching, surface intersection, or containment returns `true`. Unsupported inputs return `nil, reason`, not a miss.
+
+Use validated SKIN models with real `$collide_invisible` proxy submodels. Each proxy must have closed, consistently wound, shared-index geometry within the query limits (512 triangles and 2,048 points per proxy). Concave solids and holes are supported through triangulated or convex planar faces. Open or malformed geometry, non-convex individual polygon faces, disabled proxies and expired handles are rejected rather than approximated. The query is read-only and is not intended to run unbounded on every physics pair.
+
+This does not simulate articulated bodies. Callers choose which pairs to query, including whether to skip adjacent joints. The API does not apply forces or damage, run a contact solver, or sweep between poses. Normal in-game ray and projectile collision still use the authored proxy faces; normal ship-to-ship physics retains its existing hull/core approximation.
+
 ## Renderer acceptance test
 
 1. Use one known-good POF with a contiguous strip or simple mesh, one root, and one animated child submodel rotating about a visible joint. Bind one end to the root, the other to the child, and at least one intermediate point 50/50. Give the model a rigid collision proxy and put it over a lit receiver so its shadow is visible. Keep the ship and camera still while the joint moves. Make two otherwise identical copies: one with no `SKIN` chunk, and one with the single 50/50 point's first bone ID changed to the number of submodels (one past the end), leaving the chunk length valid.
