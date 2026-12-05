@@ -17225,6 +17225,8 @@ void maybe_cheat_fire_synaptic(object *objp)
 	}
 }
 
+extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
+
 bool test_line_of_sight(const vec3d* from, const vec3d* to, SCP_unordered_set<int>&& excluded_object_ids, float threshold, bool test_for_shields, bool test_for_hull, float* first_intersect_dist, object** first_intersect_obj)
 {
 	bool collides = false;
@@ -17259,13 +17261,13 @@ bool test_line_of_sight(const vec3d* from, const vec3d* to, SCP_unordered_set<in
 
 		//Early Out Model too small
 
-		float radius = objp->radius;
+		const float radius = test_for_hull ? obj_get_collision_radius(objp, nullptr) : objp->radius;
 		if (radius < threshold)
 			continue;
 
 		//Asteroth's implementation
 		// if objp is inside start or end then we have to check the model
-		if (vm_vec_dist(from, &objp->pos) > objp->radius && vm_vec_dist(to, &objp->pos) > objp->radius) {
+		if (vm_vec_dist(from, &objp->pos) > radius && vm_vec_dist(to, &objp->pos) > radius) {
 			// now check that objp is in between start and end
 			vec3d start2end = *to - *from;
 			vec3d end2start = *from - *to;
@@ -17281,8 +17283,8 @@ bool test_line_of_sight(const vec3d* from, const vec3d* to, SCP_unordered_set<in
 				continue;
 
 			// finally check if objp is too close to the path
-			if (vm_vec_mag(&start2objp) > (vm_vec_mag(&start2end) + objp->radius))
-				continue; // adding objp->radius is somewhat of an overestimate but thats ok
+			if (vm_vec_mag(&start2objp) > (vm_vec_mag(&start2end) + radius))
+				continue; // adding radius is somewhat of an overestimate but thats ok
 		}
 
 		mc_info hull_check;
