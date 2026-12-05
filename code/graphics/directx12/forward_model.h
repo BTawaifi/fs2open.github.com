@@ -39,6 +39,10 @@ public:
 		bool hullOptics = false;
 		bool batchedTransforms = false;
 		bool normalSpec = false;
+		bool ambient = false;
+		D3D12_FILL_MODE fill = D3D12_FILL_MODE_SOLID;
+		INT depthBias = 0;
+		bool slopeDepthBias = false;
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -53,7 +57,8 @@ public:
 		const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
 		const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow = nullptr, UINT8 stencilRef = 0,
 		const FrameUpload::Slice* warp = nullptr, const FrameUpload::Slice* transforms = nullptr,
-		const TextureUpload* specular = nullptr, const TextureUpload* normal = nullptr) const;
+		const TextureUpload* specular = nullptr, const TextureUpload* normal = nullptr,
+		const TextureUpload* ambient = nullptr) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
@@ -65,6 +70,7 @@ private:
 	bool _hullOptics;
 	bool _batchedTransforms;
 	bool _normalSpec;
+	bool _ambient;
 };
 
 } // namespace graphics::directx12

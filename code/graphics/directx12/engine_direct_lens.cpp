@@ -1,5 +1,6 @@
 #include "engine_direct_lens.h"
 #include "engine_bitmaps.h"
+#include "engine_adaptive_lens_map.h"
 
 #include "bmpman/bmpman.h"
 #include "bmpman/bm_internal.h"
@@ -27,6 +28,11 @@ constexpr ShaderLayout::Register Layout[]{
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 160, 1},
 };
 
+constexpr ShaderLayout::Register ResolveLayout[]{
+	Layout[0], Layout[1], Layout[2], Layout[3], Layout[4],
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 192, 1},
+};
+
 void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPTOR_HANDLE slot,
 	const void* data, UINT bytes)
 {
@@ -46,16 +52,25 @@ EngineDirectLens::EngineDirectLens(ID3D12Device* device, BufferStore& buffers, E
 	}
 }
 
-ID3D12PipelineState* EngineDirectLens::pipeline(const InputAssembly& input)
+ID3D12PipelineState* EngineDirectLens::pipeline(const InputAssembly& input, bool resolve)
 {
+	auto& pipelines = resolve ? _resolvePipelines : _pipelines;
+	if (resolve && !_resolveLayout) {
+		_resolveShader = embeddedStockShader(StockShader::AlcubierreLensResolve);
+		if (!_resolveShader) {
+			throw std::runtime_error("D3D12 adaptive resolve requires its audited production shader pair");
+		}
+		_resolveLayout = std::make_unique<ShaderLayout>(_device.Get(), ResolveLayout, std::size(ResolveLayout));
+	}
+	const auto& shader = resolve ? _resolveShader : _shader;
 	const auto offset = input.elements.front().AlignedByteOffset;
-	if (const auto found = _pipelines.find(offset); found != _pipelines.end()) {
+	if (const auto found = pipelines.find(offset); found != pipelines.end()) {
 		return found->second.Get();
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-	desc.pRootSignature = _layout.signature();
-	desc.VS = _shader.vertex;
-	desc.PS = _shader.pixel;
+	desc.pRootSignature = (resolve ? *_resolveLayout : _layout).signature();
+	desc.VS = shader.vertex;
+	desc.PS = shader.pixel;
 	desc.InputLayout = {input.elements.data(), static_cast<UINT>(input.elements.size())};
 	desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 	desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -82,24 +97,26 @@ ID3D12PipelineState* EngineDirectLens::pipeline(const InputAssembly& input)
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> result;
 	check(_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(result.GetAddressOf())),
 		"Create D3D12 native Alcubierre direct lens pipeline");
-	return _pipelines.emplace(offset, std::move(result)).first->second.Get();
+	return pipelines.emplace(offset, std::move(result)).first->second.Get();
 }
 
 void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
 	const SceneTargets::WritableViews& target, D3D12_RECT scissor, bool openGlClipDepth,
 	const SceneTargets::SampledColor& source, distortion_material& material, primitive_type type,
-	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices, int environmentBitmap)
+	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices, int environmentBitmap,
+	const EngineAdaptiveLensMap* adaptiveMap)
 {
 	const auto* bubble = material.get_warp_bubble();
 	const auto& mask = material.get_color_mask();
-	if (!bubble || material.get_lens_pass() != 0 || material.get_thruster_rendering() ||
+	const auto pass = material.get_lens_pass();
+	if (!bubble || (pass != 0 && pass != 2) || material.get_thruster_rendering() ||
 		material.get_cull_mode() || material.get_depth_mode() != ZBUFFER_TYPE_READ ||
 		material.get_fill_mode() != GR_FILL_MODE_SOLID || material.get_depth_bias() != 0 ||
 		material.is_stencil_enabled() || material.has_buffer_blend_modes() ||
 		material.get_blend_mode() != ALPHA_BLEND_ALPHA_BLEND_ALPHA || !mask.x || !mask.y || !mask.z || !mask.w ||
 		type != PRIM_TYPE_TRIS || first < 0 || count != 6 ||
 		!std::isfinite(bubble->depth_plane) || bubble->depth_plane <= 0.0f) {
-		throw std::invalid_argument("Unsupported material or geometry for D3D12 direct Alcubierre pass");
+		throw std::invalid_argument("Unsupported material or geometry for D3D12 Alcubierre lens");
 	}
 	if (!recording.commands || !target.color.ptr || !target.depth.ptr || !target.width || !target.height ||
 		!source.image || source.view.Format != SceneTargets::colorFormat(SceneTargets::Color::Scene) ||
@@ -120,14 +137,22 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 	if (input.elements.size() != 1 || input.elements.front().Format != DXGI_FORMAT_R32G32B32A32_FLOAT) {
 		throw std::invalid_argument("D3D12 Alcubierre lens requires the stock TEX_COORD4 batch layout");
 	}
-	auto* pso = pipeline(input);
+	const auto map = pass == 2 && adaptiveMap ? adaptiveMap->sampled(recording, upload, &material) : std::nullopt;
+	const auto mapWidth = material.get_lens_map_width();
+	const auto mapHeight = material.get_lens_map_height();
+	const bool resolve = map && map->image != source.image && mapWidth > 0 && mapHeight > 0 &&
+		map->image->GetDesc().Width == static_cast<UINT>(mapWidth) &&
+		map->image->GetDesc().Height == static_cast<UINT>(mapHeight);
+	// A pass-2 call without a matching current-recording map keeps the exact direct trace.
+	auto* pso = pipeline(input, resolve);
+	const auto& shaderLayout = resolve ? *_resolveLayout : _layout;
 	LensData lens{};
 	lens.window_width = static_cast<float>(target.width);
 	lens.window_height = static_cast<float>(target.height);
 	lens.warp_bubble = 1.0f;
 	uniforms::convert_warp_bubble(&lens, *bubble, material);
 	const TextureUpload* environment = nullptr;
-	const auto* environmentSlot = environmentBitmap >= 0 && bm_is_valid(environmentBitmap)
+	const auto* environmentSlot = uniforms::warp_environment_usable() && environmentBitmap >= 0 && bm_is_valid(environmentBitmap)
 		? bm_get_slot(environmentBitmap, true) : nullptr;
 	if (environmentSlot && (_rejectedCube != environmentBitmap ||
 		_rejectedCubeSignature != environmentSlot->entry.signature)) {
@@ -161,13 +186,16 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 			entry[2] = (entry[2] + entry[3]) * 0.5f;
 		}
 	}
-	const auto tables = _layout.reserve(descriptors);
+	const auto tables = shaderLayout.reserve(descriptors);
 	const auto slot = [&](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT space, UINT reg) {
-		return _layout.cpuSlot(tables, type, space, reg);
+		return shaderLayout.cpuSlot(tables, type, space, reg);
 	};
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 0), &lens, sizeof(lens));
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1), &matrices, sizeof(matrices));
 	_device->CreateShaderResourceView(source.image, &source.view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 160));
+	if (resolve) {
+		_device->CreateShaderResourceView(map->image, &map->view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 192));
+	}
 	const auto cubeSlot = slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 96);
 	if (environment) {
 		environment->createCubeView(cubeSlot);
@@ -188,7 +216,7 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 	_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 160));
 	_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 96));
 	auto* list = recording.commands;
-	_layout.apply(list, descriptors, tables);
+	shaderLayout.apply(list, descriptors, tables);
 	const D3D12_VIEWPORT viewport{0, 0, lens.window_width, lens.window_height, 0, 1};
 	list->RSSetViewports(1, &viewport);
 	list->RSSetScissorRects(1, &scissor);

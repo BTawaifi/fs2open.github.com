@@ -212,7 +212,7 @@ std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRend
 void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1,
 	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE, bool fog = false,
 	const std::function<void(model_material&)>& configure = {}, bool batched = false,
-	const AlcubierreHullOptics* optics = nullptr, int normal = -1, int spec = -1)
+	const AlcubierreHullOptics* optics = nullptr, int normal = -1, int spec = -1, int ambient = -1)
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
@@ -255,6 +255,7 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	data.sGlowmapIndex = glow < 0 ? -1 : bm_get_array_index(glow);
 	data.sNormalmapIndex = normal < 0 ? -1 : bm_get_array_index(normal);
 	data.sSpecmapIndex = spec < 0 ? -1 : bm_get_array_index(spec);
+	data.sAmbientmapIndex = ambient < 0 ? -1 : bm_get_array_index(ambient);
 	data.fogDensity = 0.0625f;
 	data.fogColor.a1d[0] = data.fogColor.a1d[3] = 1.0f;
 	// Exact ambient-only lighting makes lit and unlit output distinguishable
@@ -291,6 +292,9 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	}
 	if (spec >= 0) {
 		state.set_texture_map(TM_SPECULAR_TYPE, spec);
+	}
+	if (ambient >= 0) {
+		state.set_texture_map(TM_AMBIENT_TYPE, ambient);
 	}
 	if (configure) {
 		configure(state);
@@ -533,8 +537,10 @@ void runFrameBridge()
 		bool deferredFixture = false;
 		bool pointFixture = false;
 		bool directionalFixture = false;
+		bool coneFixture = false;
 		options.warp = true;
 		options.directLens = true;
+		options.adaptiveLensMapDivisor = 3;
 		options.ordinaryDistortion = true;
 		options.imgui = true;
 		options.softParticles = true;
@@ -552,7 +558,7 @@ void runFrameBridge()
 				light.projection.a1d[10] = 0.1f;
 				light.radius = 0.8f;
 				light.sourceRadius = 0.05f;
-				light.diffuse.xyz.y = 0.25f;
+				light.diffuse.xyz.y = 2.0f;
 				lights.push_back(light);
 			}
 			return lights;
@@ -563,6 +569,25 @@ void runFrameBridge()
 				auto green = vmd_zero_vector;
 				green.xyz.y = 0.25f;
 				lights.push_back({green, vmd_z_vector});
+			}
+			return lights;
+		};
+		options.deferredConeLights = [&] {
+			std::vector<dx::EngineFrameBridge::Options::ConeLight> lights;
+			if (coneFixture) {
+				dx::EngineFrameBridge::Options::ConeLight light{};
+				vm_matrix4_set_identity(&light.volume.modelView);
+				vm_matrix4_set_identity(&light.volume.projection);
+				light.volume.modelView.a1d[12] = -1;
+				light.volume.modelView.a1d[13] = 1;
+				light.volume.modelView.a1d[14] = -0.15f;
+				light.volume.projection.a1d[10] = 0.1f;
+				light.volume.radius = 0.8f;
+				light.volume.diffuse.xyz.y = 2.0f;
+				light.direction.xyz.z = -1;
+				light.outerAngle = 0.5f;
+				light.innerAngle = 0.8f;
+				lights.push_back(light);
 			}
 			return lights;
 		};
@@ -654,13 +679,22 @@ void runFrameBridge()
 			deferredFixture = true;
 			Pixel normalPixels{255, 128, 0, 128};
 			Pixel specPixels{96, 96, 96, 128};
+			Pixel aoPixels{0, 255, 128, 255};
 			const int normal = bm_create(32, 1, 1, normalPixels.data(), BMP_TEX_XPARENT);
 			const int spec = bm_create(32, 1, 1, specPixels.data(), BMP_TEX_XPARENT);
-			require(normal >= 0 && spec >= 0, "Could not create deferred normal and specular maps");
-			for (int pass = 0; pass < 4; ++pass) {
+			const int ao = bm_create(32, 1, 1, aoPixels.data(), BMP_TEX_XPARENT);
+			require(normal >= 0 && spec >= 0 && ao >= 0, "Could not create deferred model maps");
+			for (int pass = 0; pass < 7; ++pass) {
 				const bool batched = pass == 1;
 				pointFixture = pass == 2;
 				directionalFixture = pass == 3;
+				coneFixture = pass == 4;
+				const bool aoFixture = pass >= 5;
+				const bool mapped = directionalFixture || aoFixture;
+				if (pass == 6) {
+					aoPixels = {0, 128, 255, 255}; // Green reduces albedo, red leaves ambient visibility.
+					dispatch.gf_update_texture(ao, 32, aoPixels.data(), 1, 1);
+				}
 				dispatch.gf_scene_texture_begin();
 				dispatch.gf_deferred_lighting_begin(true);
 				if (batched) {
@@ -674,21 +708,24 @@ void runFrameBridge()
 					[](model_material& material) {
 						material.set_high_dynamic_range(true);
 						material.set_deferred_lighting(true);
-					}, batched, nullptr, directionalFixture ? normal : -1, directionalFixture ? spec : -1);
+					}, batched, nullptr, mapped ? normal : -1, mapped ? spec : -1, aoFixture ? ao : -1);
 				dispatch.gf_deferred_lighting_end();
 				dispatch.gf_deferred_lighting_finish();
 				dispatch.gf_scene_texture_end();
 				require(bridge.flip(&pixel), "Private G-buffer and stock lighting did not present");
-				if (pointFixture || directionalFixture) {
+				if (pointFixture || directionalFixture || coneFixture) {
 					require(!pixel[0] && pixel[1] > 190 && !pixel[2], "Stock light did not add to the ambient pixel");
 				} else {
-					checkPixel(pixel, batched ? Pixel{0, 0, 0, 255} : Pixel{0, 186, 0, 255});
+					checkPixel(pixel, batched ? Pixel{0, 0, 0, 255} :
+						aoFixture ? Pixel{0, 136, 0, 255} : Pixel{0, 186, 0, 255});
 				}
 			}
 			bm_release(normal);
 			bm_release(spec);
+			bm_release(ao);
 			pointFixture = false;
 			directionalFixture = false;
+			coneFixture = false;
 			deferredFixture = false;
 		}
 
@@ -772,6 +809,18 @@ void runFrameBridge()
 		drawStockModel(dispatch, translucentBitmap, false, 0.5f, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_PREMULTIPLIED);
 		require(bridge.flip(&pixel), "Stock forward model depth/blend fixture did not present");
 		checkPixel(pixel, {0, 127, 128, 255});
+
+		for (const bool wire : {false, true}) {
+			dispatch.gf_set_clear_color(255, 0, 0);
+			dispatch.gf_clear();
+			drawStockModel(dispatch, greenBitmap, false, -0.5f, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_NONE, false,
+				[wire](model_material& state) {
+					state.set_fill_mode(wire ? GR_FILL_MODE_WIRE : GR_FILL_MODE_SOLID);
+					state.set_depth_bias(-1);
+				});
+			require(bridge.flip(&pixel, {16, 16}), "Native stock model raster fixture did not present");
+			checkPixel(pixel, wire ? Pixel{255, 0, 0, 255} : Pixel{0, 255, 0, 255});
+		}
 
 		for (const float z : {-0.5f, 0.5f}) {
 			drawStockModel(dispatch, greenBitmap, false, z, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_NONE, true);

@@ -266,7 +266,11 @@ bool alcReadLensMap(vec3 viewDirection, vec2 mapUV, float pixelsPerRadian, out A
 	for (int y = 0; y < 4; ++y) {
 		for (int x = 0; x < 4; ++x) {
 			ivec2 at = clamp(base + ivec2(x - 1, y - 1), ivec2(0), size - 1);
+#ifdef FSO_D3D12_LENS_RESOLVE
+			texel[y * 4 + x] = texelFetch(distMap, at, 0);
+#else
 			texel[y * 4 + x] = texelFetch(baseMap, ivec3(at.x, at.y, 0), 0);
+#endif
 		}
 	}
 	vec3 sky[16];
@@ -357,13 +361,14 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 	vec2 dUVx = dFdx(screenUV) - dFdx(warpViewRay.xy) / scale;
 	vec2 dUVy = dFdy(screenUV) - dFdy(warpViewRay.xy) / scale;
 	vec3 viewDirection = normalize(warpViewRay);
-#ifdef FSO_D3D12_DIRECT_LENS
+#if defined(FSO_D3D12_DIRECT_LENS) && !defined(FSO_D3D12_LENS_RESOLVE)
 	AlcTrace written = alcTrace(viewDirection, false);
 	alcEntryDepth = written.entry * viewDirection.z;
 	vec3 dWrittenX = dFdx(written.sky);
 	vec3 dWrittenY = dFdy(written.sky);
 	return alcShade(written, screenUV, scale, dWrittenX, dWrittenY, dUVx, dUVy, true);
 #else
+#ifndef FSO_D3D12_LENS_RESOLVE
 	if (warp_grid.x > 2.5 && warp_grid.x < 3.5) {
 		// Entry map: the view depth at which this ray first reaches the field, w = 1 where it does.
 		AlcTrace reached = alcTrace(viewDirection, true);
@@ -379,12 +384,19 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 		vec3 dWrittenY = dFdy(written.sky);
 		return alcShade(written, screenUV, scale, dWrittenX, dWrittenY, dUVx, dUVy, true);
 	}
+#endif
 	AlcTrace trace;
+#ifdef FSO_D3D12_LENS_RESOLVE
+	// The private map writer keeps stock RTT row order; native screen UV is top-down.
+	bool fromMap = alcReadLensMap(viewDirection, vec2(screenUV.x, 1.0 - screenUV.y), pixelsPerRadian, trace);
+#else
 	bool fromMap = alcReadLensMap(viewDirection, vec2(fragTexCoord.x, 1.0 - fragTexCoord.y), pixelsPerRadian, trace);
+#endif
 	if (!fromMap) {
 		trace = alcTrace(viewDirection, false);
 	}
 	alcEntryDepth = trace.entry * viewDirection.z;
+#ifndef FSO_D3D12_LENS_RESOLVE
 	if (warp_grid.x > 3.5 && fromMap) {
 		// The entry map of the emitters that straddle the field is traced exactly, one ray per pixel. The lens map
 		// interpolates the entry, so the depth this pass writes is traced the same way to match it. A pixel that
@@ -392,6 +404,7 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 		AlcTrace reached = alcTrace(viewDirection, true);
 		alcEntryDepth = reached.entry * viewDirection.z;
 	}
+#endif
 	vec3 dSkyX = dFdx(trace.sky);
 	vec3 dSkyY = dFdy(trace.sky);
 	return alcShade(trace, screenUV, scale, dSkyX, dSkyY, dUVx, dUVy, true);

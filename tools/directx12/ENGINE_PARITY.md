@@ -256,7 +256,16 @@ still occur before the development owner is destroyed.
 
 The native pass-1 Alcubierre writer generates the stock packed optical
 transport into a separate float32 target. Its SRV is scoped to the write
-recording and cannot be exposed after discard. The shared game route
-still uses the direct lens; adaptive resolve, entry and layer passes are
-not enabled. The linked fixture submits a real map writer but does not
-verify the transported ray values on Windows yet.
+recording, bubble and effort and cannot be exposed after discard. The
+private lens can opt into paired pass-1/pass-2 adaptive rendering, with
+the stock map acceptance, exact trace fallback and sampled scene depth.
+The default shared lens route still uses direct tracing. Entry, map/entry
+combination and layer passes remain disabled, and the native adaptive
+optical image has not been verified on Windows.
+
+The private deferred pipeline adds stock unshadowed cone volumes and a
+normal/specular/AO variant. Baked AO red feeds the ambient visibility
+channel; green modulates diffuse/specular before lighting. Model PSOs
+apply solid/wire state and OpenGL-compatible filled-face depth bias.
+These are separate exact shader/PSO subsets, not global graphics
+capability claims.

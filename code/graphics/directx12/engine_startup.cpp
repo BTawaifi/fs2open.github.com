@@ -67,6 +67,10 @@ constexpr std::array<AuditedVariant, 4> HullVariants{{
 constexpr AuditedVariant DeferredDiffuse{StockShader::DeferredDiffuseHdr, "private deferred diffuse model"};
 constexpr AuditedVariant DeferredBatched{StockShader::DeferredDiffuseHdrBatched, "private deferred batched model"};
 constexpr AuditedVariant DeferredNormalSpec{StockShader::DeferredDiffuseHdrNormalSpec, "private deferred normal/spec model"};
+constexpr AuditedVariant DeferredNormalSpecAmbient{StockShader::DeferredDiffuseHdrNormalSpecAmbient, "private deferred AO model"};
+constexpr AuditedVariant DeferredCone{StockShader::DeferredCone, "private deferred cone"};
+constexpr AuditedVariant LensMap{StockShader::AlcubierreLensMap, "private adaptive map"};
+constexpr AuditedVariant LensResolve{StockShader::AlcubierreLensResolve, "private adaptive resolve"};
 constexpr AuditedVariant DeferredAmbient{StockShader::DeferredAmbient, "private deferred ambient"};
 constexpr AuditedVariant DeferredPoint{StockShader::DeferredPoint, "private deferred point"};
 constexpr AuditedVariant DeferredDirectional{StockShader::DeferredDirectional, "private deferred directional"};
@@ -79,6 +83,8 @@ struct ShaderOptions {
 	bool deferred;
 	bool deferredPoint;
 	bool deferredDirectional;
+	bool deferredCone;
+	bool adaptiveLens;
 };
 
 bool hasAuditedPair(StockShader shader)
@@ -108,6 +114,10 @@ void requireAuditedPack(const ShaderOptions& options)
 	if (options.directLens) {
 		require(DirectLens);
 	}
+	if (options.adaptiveLens) {
+		require(LensMap);
+		require(LensResolve);
+	}
 	if (options.hdrHull) {
 		for (const auto& variant : HullVariants) {
 			require(variant);
@@ -120,11 +130,12 @@ void requireAuditedPack(const ShaderOptions& options)
 		require(SoftParticle);
 	}
 	if (options.deferred) {
-		for (const auto variant : {DeferredDiffuse, DeferredBatched, DeferredNormalSpec, DeferredAmbient}) {
+		for (const auto variant : {DeferredDiffuse, DeferredBatched, DeferredNormalSpec, DeferredNormalSpecAmbient, DeferredAmbient}) {
 			require(variant);
 		}
-		if (options.deferredPoint) {
+		if (options.deferredPoint || options.deferredCone) {
 			require(DeferredPoint);
+			require(DeferredCone);
 		}
 		if (options.deferredDirectional) {
 			require(DeferredDirectional);
@@ -170,6 +181,8 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, const
 			case deferred: return DeferredDiffuse.shader;
 			case deferred | MODEL_SDR_FLAG_TRANSFORM: return DeferredBatched.shader;
 			case deferred | MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC: return DeferredNormalSpec.shader;
+			case deferred | MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC | MODEL_SDR_FLAG_AMBIENT:
+				return DeferredNormalSpecAmbient.shader;
 			default: return std::nullopt;
 			}
 		}
@@ -387,7 +400,11 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	}
 	const ShaderOptions shaders{options.directLens, options.ordinaryDistortion, options.softParticles,
 		options.directLens && static_cast<bool>(options.toneMapping), options.deferredAmbient.has_value(),
-		static_cast<bool>(options.deferredPointLights), static_cast<bool>(options.deferredDirectionalLights)};
+		static_cast<bool>(options.deferredPointLights), static_cast<bool>(options.deferredDirectionalLights),
+		static_cast<bool>(options.deferredConeLights), options.adaptiveLensMapDivisor > 0};
+	if (shaders.adaptiveLens && (!shaders.directLens || options.adaptiveLensMapDivisor > 16)) {
+		throw std::invalid_argument("Private DX12 adaptive lens requires the direct path and a valid divisor");
+	}
 	if (shaders.deferred && !options.toneMapping) {
 		throw std::invalid_argument("Private DX12 deferred lighting requires an HDR scene provider");
 	}
@@ -395,7 +412,7 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		!std::isfinite(options.deferredAmbient->xyz.y) || !std::isfinite(options.deferredAmbient->xyz.z))) {
 		throw std::invalid_argument("Private DX12 deferred lighting requires finite ambient color");
 	}
-	if (!shaders.deferred && (shaders.deferredPoint || shaders.deferredDirectional)) {
+	if (!shaders.deferred && (shaders.deferredPoint || shaders.deferredDirectional || shaders.deferredCone)) {
 		throw std::invalid_argument("Private DX12 light providers require the deferred geometry and ambient path");
 	}
 	requireAuditedPack(shaders);

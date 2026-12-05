@@ -23,7 +23,8 @@ function(fso_add_d3d12_shader_pack target repo_root)
 			stock-nanovg stock-video-yuv distortion-ordinary stock-particle-soft model-deferred-diffuse-hdr deferred-ambient deferred-point
 			model-deferred-diffuse-hdr-batched model-forward-diffuse-hdr-hull model-forward-lit-hdr-hull
 			model-forward-glow-hdr-hull model-forward-lit-glow-hdr-hull
-			deferred-directional alcubierre-lens-map model-deferred-diffuse-hdr-normal-spec)
+			deferred-directional alcubierre-lens-map model-deferred-diffuse-hdr-normal-spec
+			deferred-cone alcubierre-lens-resolve model-deferred-diffuse-hdr-normal-spec-ambient)
 		foreach(stage v f)
 			list(APPEND files "${pack}/${shader}-${stage}.dxil")
 		endforeach()

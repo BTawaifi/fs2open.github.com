@@ -9,6 +9,7 @@ constexpr UINT ModelSpace = 1, DiffuseRegister = 32, MaterialSlots = 16, SceneRe
 // Match materialTextures[1] in the translated stock model shader.
 constexpr UINT GlowRegister = DiffuseRegister + 1, TransformRegister = 96;
 constexpr UINT SpecularRegister = DiffuseRegister + 2, NormalRegister = DiffuseRegister + 3;
+constexpr UINT AmbientRegister = DiffuseRegister + 5;
 constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, DiffuseRegister, MaterialSlots},
@@ -93,7 +94,7 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	  _hasDepth(format.depth != DXGI_FORMAT_UNKNOWN),
 	  _hasGBuffer(std::any_of(format.gBufferFormats.begin(), format.gBufferFormats.end(),
 		  [](DXGI_FORMAT value) { return value != DXGI_FORMAT_UNKNOWN; })), _hullOptics(format.hullOptics),
-	  _batchedTransforms(format.batchedTransforms), _normalSpec(format.normalSpec)
+	  _batchedTransforms(format.batchedTransforms), _normalSpec(format.normalSpec), _ambient(format.ambient)
 {
 	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
@@ -119,6 +120,9 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	if (_normalSpec && (!_hasGBuffer || _batchedTransforms || _hullOptics || _glow)) {
 		throw std::invalid_argument("Native normal/specular model requires an unmixed G-buffer pipeline");
 	}
+	if (_ambient && !_normalSpec) {
+		throw std::invalid_argument("Native model AO requires its stock normal/specular permutation");
+	}
 	if (_batchedTransforms && (!_hasGBuffer || _hullOptics)) {
 		throw std::invalid_argument("Native transform-buffer permutation is limited to private G-buffer geometry");
 	}
@@ -128,7 +132,9 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	pso.PS = pixel;
 	pso.InputLayout = input;
 	pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-	pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pso.RasterizerState.FillMode = format.fill;
+	pso.RasterizerState.DepthBias = format.depthBias;
+	pso.RasterizerState.SlopeScaledDepthBias = format.slopeDepthBias ? 1.0f : 0.0f;
 	pso.RasterizerState.CullMode = format.cull;
 	pso.RasterizerState.FrontCounterClockwise = format.frontCounterClockwise;
 	pso.RasterizerState.DepthClipEnable = TRUE;
@@ -158,7 +164,8 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
 	const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow, UINT8 stencilRef, const FrameUpload::Slice* warp,
-	const FrameUpload::Slice* transforms, const TextureUpload* specular, const TextureUpload* normal) const
+	const FrameUpload::Slice* transforms, const TextureUpload* specular, const TextureUpload* normal,
+	const TextureUpload* ambient) const
 {
 	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
@@ -170,6 +177,7 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 		_normalSpec != (specular != nullptr) || _normalSpec != (normal != nullptr) ||
 		(specular && (!specular->available(upload) || specular->layerCount() != 1)) ||
 		(normal && (!normal->available(upload) || normal->layerCount() != 1)) ||
+		_ambient != (ambient != nullptr) || (ambient && (!ambient->available(upload) || ambient->layerCount() != 1)) ||
 		_glow != (glow != nullptr) || (glow && !glow->available(upload)) ||
 		_hullOptics != (warp != nullptr) || (warp &&
 			(!warp->resource || !warp->gpu || warp->gpu % alignment || warp->size < warpPaddedSize))) {
@@ -187,6 +195,9 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 	if (specular) {
 		upload.retain(specular->resource());
 		upload.retain(normal->resource());
+	}
+	if (ambient) {
+		upload.retain(ambient->resource());
 	}
 	const auto tables = _layout.reserve(descriptors);
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{constants.gpu, paddedSize};
@@ -227,6 +238,8 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 			specular->createArrayView(slot);
 		} else if (reg == NormalRegister && normal) {
 			normal->createArrayView(slot);
+		} else if (reg == AmbientRegister && ambient) {
+			ambient->createArrayView(slot);
 		} else {
 			_device->CreateShaderResourceView(nullptr, &unusedMaterial, slot);
 		}

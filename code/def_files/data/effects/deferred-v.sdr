@@ -51,7 +51,7 @@ void main()
 	// This specialized pass has no volume geometry or vertex inputs.
 	vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 	gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
-#elif defined(FSO_D3D12_DEFERRED_POINT)
+#elif defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_CONE)
 	gl_Position = projMatrix * modelViewMatrix * vec4(vertPosition.xyz * scale, 1.0);
 #else
 	if (lightType == LT_DIRECTIONAL || lightType == LT_AMBIENT) {

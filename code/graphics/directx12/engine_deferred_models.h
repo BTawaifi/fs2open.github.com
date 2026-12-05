@@ -24,7 +24,8 @@ public:
 		const indexed_vertex_source& source, const vertex_buffer& mesh, std::size_t group);
 
 private:
-	const ForwardModel& pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise, bool batched, bool normalSpec);
+	const ForwardModel& pipeline(const InputAssembly& input, const model_material& material, BOOL frontCounterClockwise,
+		bool batched, bool normalSpec, bool ambient);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore& _buffers;
 	EngineUniforms& _uniforms;

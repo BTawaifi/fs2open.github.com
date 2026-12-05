@@ -25,10 +25,12 @@ constexpr SceneTargets::Color Inputs[] = {
 };
 
 static_assert(sizeof(deferred_light_data) == 80 && offsetof(deferred_light_data, diffuseLightColor) == 0 &&
+	offsetof(deferred_light_data, coneAngle) == 12 && offsetof(deferred_light_data, coneInnerAngle) == 28 &&
+	offsetof(deferred_light_data, coneDir) == 32 && offsetof(deferred_light_data, dualCone) == 44 &&
 	offsetof(deferred_light_data, scale) == 48 && offsetof(deferred_light_data, lightRadius) == 60 &&
 	offsetof(deferred_light_data, sourceRadius) == 72);
 static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, projMatrix) == 64);
-static_assert(static_cast<int>(Light_Type::Point) == 1);
+static_assert(static_cast<int>(Light_Type::Point) == 1 && static_cast<int>(Light_Type::Cone) == 3);
 static_assert(sizeof(deferred_global_data) == 112 && offsetof(deferred_global_data, invScreenWidth) == 64 &&
 	offsetof(deferred_global_data, invScreenHeight) == 68 && offsetof(deferred_global_data, nearPlane) == 72);
 
@@ -46,14 +48,8 @@ DeferredPointPass::DeferredPointPass(ID3D12Device* device)
 	: _device(device), _geometry(device), _layout(device, Layout, std::size(Layout))
 {
 	requireStockShaderSupport(device);
-	const auto shader = embeddedStockShader(StockShader::DeferredPoint);
-	if (!shader) {
-		throw std::runtime_error("D3D12 deferred point light requires its audited stock shader");
-	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
 	pso.pRootSignature = _layout.signature();
-	pso.VS = shader.vertex;
-	pso.PS = shader.pixel;
 	const D3D12_INPUT_ELEMENT_DESC position{
 		"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0,
 	};
@@ -77,8 +73,17 @@ DeferredPointPass::DeferredPointPass(ID3D12Device* device)
 	pso.SampleDesc.Count = 1;
 	pso.NumRenderTargets = 1;
 	pso.RTVFormats[0] = SceneTargets::colorFormat(SceneTargets::Color::Composite);
-	check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(_pipeline.GetAddressOf())),
-		"Create stock D3D12 deferred point light pipeline");
+	const auto makePipeline = [&](StockShader kind, auto& pipeline, const char* error) {
+		const auto shader = embeddedStockShader(kind);
+		if (!shader) {
+			throw std::runtime_error(error);
+		}
+		pso.VS = shader.vertex;
+		pso.PS = shader.pixel;
+		check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(pipeline.GetAddressOf())), error);
+	};
+	makePipeline(StockShader::DeferredPoint, _pointPipeline, "Create stock D3D12 deferred point light pipeline");
+	makePipeline(StockShader::DeferredCone, _conePipeline, "Create stock D3D12 deferred cone light pipeline");
 
 	const auto sphere = graphics::util::generate_sphere_mesh(16, 16);
 	_vertexBuffer = _geometry.create(BufferStore::Usage::Static);
@@ -92,15 +97,54 @@ void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
 	const vec3d& diffuseColor, float radius, float sourceRadius, float nearPlane, bool openGlClipDepth)
 {
+	if (!std::isfinite(sourceRadius) || sourceRadius < 0) {
+		throw std::invalid_argument("Invalid D3D12 deferred point light source radius");
+	}
+	deferred_light_data light{};
+	light.diffuseLightColor = diffuseColor;
+	light.lightType = static_cast<int>(Light_Type::Point);
+	light.lightRadius = radius;
+	light.sourceRadius = sourceRadius;
+	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
+		_pointPipeline.Get());
+}
+
+void DeferredPointPass::drawCone(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+	const vec3d& diffuseColor, float radius, const vec3d& coneDir, float coneAngle, float coneInnerAngle,
+	bool dualCone, float nearPlane, bool openGlClipDepth)
+{
+	if (!std::isfinite(coneDir.xyz.x) || !std::isfinite(coneDir.xyz.y) || !std::isfinite(coneDir.xyz.z) ||
+		!std::isfinite(coneAngle) || !std::isfinite(coneInnerAngle)) {
+		throw std::invalid_argument("Invalid D3D12 deferred cone light direction or angle");
+	}
+	deferred_light_data light{};
+	light.diffuseLightColor = diffuseColor;
+	light.lightType = static_cast<int>(Light_Type::Cone);
+	light.lightRadius = radius;
+	light.coneDir = coneDir; // Stock GLSL receives l.vec2 verbatim.
+	light.coneAngle = coneAngle;
+	light.coneInnerAngle = coneInnerAngle;
+	light.dualCone = dualCone ? 1 : 0;
+	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
+		_conePipeline.Get());
+}
+
+void DeferredPointPass::drawVolume(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+	deferred_light_data light, float nearPlane, bool openGlClipDepth, ID3D12PipelineState* pipeline)
+{
+	const auto& diffuseColor = light.diffuseLightColor;
+	const auto radius = light.lightRadius;
 	const auto finiteMatrix = [](const matrix4& matrix) {
 		return std::all_of(std::begin(matrix.a1d), std::end(matrix.a1d), [](float v) { return std::isfinite(v); });
 	};
 	if (!list || !target.composite || !target.output.ptr || !target.width || !target.height ||
 		!std::isfinite(nearPlane) || nearPlane <= 0 || !std::isfinite(radius * 1.05f) || radius <= 0 ||
-		!std::isfinite(sourceRadius) || sourceRadius < 0 || !std::isfinite(diffuseColor.xyz.x) ||
+		!std::isfinite(diffuseColor.xyz.x) ||
 		!std::isfinite(diffuseColor.xyz.y) || !std::isfinite(diffuseColor.xyz.z) ||
 		!finiteMatrix(lightMatrices.modelViewMatrix) || !finiteMatrix(lightMatrices.projMatrix)) {
-		throw std::invalid_argument("Invalid D3D12 deferred point light inputs");
+		throw std::invalid_argument("Invalid D3D12 deferred light volume inputs");
 	}
 	const auto matchesTarget = [&target](ID3D12Resource* image, DXGI_FORMAT format) {
 		if (!image) {
@@ -112,7 +156,7 @@ void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 			desc.MipLevels == 1 && desc.SampleDesc.Count == 1;
 	};
 	if (!matchesTarget(target.composite, SceneTargets::colorFormat(SceneTargets::Color::Composite))) {
-		throw std::invalid_argument("D3D12 deferred point light requires the stock non-MSAA composite");
+		throw std::invalid_argument("D3D12 deferred light volume requires the stock non-MSAA composite");
 	}
 	for (const auto kind : Inputs) {
 		const auto& input = target.colors[static_cast<UINT>(kind)];
@@ -120,15 +164,10 @@ void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 		if (!matchesTarget(input.image, format) || input.image == target.composite || input.view.Format != format ||
 			input.view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
 			input.view.Texture2D.MostDetailedMip || input.view.Texture2D.MipLevels != 1) {
-			throw std::invalid_argument("D3D12 deferred point light requires independent stock G-buffer inputs");
+			throw std::invalid_argument("D3D12 deferred light volume requires independent stock G-buffer inputs");
 		}
 	}
 
-	deferred_light_data light{};
-	light.diffuseLightColor = diffuseColor;
-	light.lightType = static_cast<int>(Light_Type::Point);
-	light.lightRadius = radius;
-	light.sourceRadius = sourceRadius;
 	light.scale.xyz.x = light.scale.xyz.y = light.scale.xyz.z = radius * 1.05f;
 	matrix_uniforms matrices = lightMatrices;
 	if (openGlClipDepth) {
@@ -167,7 +206,7 @@ void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 	list->OMSetRenderTargets(1, &target.output, FALSE, nullptr);
 	list->RSSetViewports(1, &viewport);
 	list->RSSetScissorRects(1, &rect);
-	list->SetPipelineState(_pipeline.Get());
+	list->SetPipelineState(pipeline);
 	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	const auto vertices = _geometry.bind(_vertexBuffer, list, upload);
 	const auto indices = _geometry.bind(_indexBuffer, list, upload);

@@ -1,4 +1,5 @@
 #include "engine_deferred_models.h"
+#include "engine_model_raster_state.h"
 
 #include "bmpman/bmpman.h"
 #include "graphics/material.h"
@@ -53,27 +54,29 @@ EngineDeferredModels::EngineDeferredModels(ID3D12Device* device, BufferStore& bu
 	}
 }
 
-const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise,
-	bool batched, bool normalSpec)
+const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, const model_material& material,
+	BOOL frontCounterClockwise, bool batched, bool normalSpec, bool ambient)
 {
-	std::vector<UINT> key{static_cast<UINT>(cullBack), static_cast<UINT>(frontCounterClockwise), static_cast<UINT>(batched),
-		static_cast<UINT>(normalSpec)};
+	ForwardModel::Format format{SceneTargets::colorFormat(SceneTargets::Color::Scene), SceneTargets::DepthFormat};
+	setModelRasterState(format, material, frontCounterClockwise);
+	std::vector<UINT> key{static_cast<UINT>(format.cull), static_cast<UINT>(frontCounterClockwise),
+		static_cast<UINT>(batched), static_cast<UINT>(normalSpec), static_cast<UINT>(format.fill),
+		static_cast<UINT>(format.depthBias), static_cast<UINT>(format.slopeDepthBias), static_cast<UINT>(ambient)};
 	for (const auto& element : input.elements) {
 		key.insert(key.end(), {element.SemanticIndex, element.Format, element.AlignedByteOffset});
 	}
 	if (const auto found = _pipelines.find(key); found != _pipelines.end()) {
 		return *found->second;
 	}
-	ForwardModel::Format format{SceneTargets::colorFormat(SceneTargets::Color::Scene), SceneTargets::DepthFormat};
-	format.cull = cullBack ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
-	format.frontCounterClockwise = frontCounterClockwise;
 	format.batchedTransforms = batched;
 	format.normalSpec = normalSpec;
+	format.ambient = ambient;
 	for (UINT i = 0; i < format.gBufferFormats.size(); ++i) {
 		format.gBufferFormats[i] = SceneTargets::colorFormat(static_cast<SceneTargets::Color>(i + 1));
 	}
 	const D3D12_INPUT_LAYOUT_DESC layout{input.elements.data(), static_cast<UINT>(input.elements.size())};
 	const auto shader = batched ? embeddedStockShader(StockShader::DeferredDiffuseHdrBatched) :
+		ambient ? embeddedStockShader(StockShader::DeferredDiffuseHdrNormalSpecAmbient) :
 		(normalSpec ? embeddedStockShader(StockShader::DeferredDiffuseHdrNormalSpec) : _shader);
 	if (!shader) {
 		throw std::runtime_error("D3D12 requested G-buffer shader is unavailable");
@@ -98,12 +101,13 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	const auto batched = material.is_batched();
 	const auto colorMask = material.get_color_mask();
 	constexpr auto mappedFlags = MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC;
-	const bool normalSpec = !batched && flags == (supported | mappedFlags);
+	const bool ambient = !batched && flags == (supported | mappedFlags | MODEL_SDR_FLAG_AMBIENT);
+	const bool normalSpec = ambient || (!batched && flags == (supported | mappedFlags));
 	if ((!normalSpec && flags != (supported | (batched ? MODEL_SDR_FLAG_TRANSFORM : 0))) ||
 		material.get_shader_type() != SDR_TYPE_MODEL || material.get_hull_optics() ||
 		material.get_layer_filter() || material.get_clip_plane().enabled || material.uses_thick_outlines() ||
 		material.is_shadow_casting() || material.get_animated_effect() >= 0 || material.has_buffer_blend_modes() ||
-		material.get_fill_mode() != GR_FILL_MODE_SOLID || material.get_depth_bias() || material.is_stencil_enabled() ||
+		material.is_stencil_enabled() ||
 		material.get_depth_mode() != ZBUFFER_TYPE_FULL || material.get_blend_mode() != ALPHA_BLEND_NONE ||
 		!colorMask.x || !colorMask.y || !colorMask.z || !colorMask.w) {
 		throw std::invalid_argument("Material needs unsupported D3D12 G-buffer model features");
@@ -141,13 +145,14 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	// own single-layer SRV, so only rewrite the indices after checking them.
 	const TextureUpload* specular = nullptr;
 	const TextureUpload* normal = nullptr;
+	const TextureUpload* ambientMap = nullptr;
 	constexpr std::int32_t NativeLayer = 0;
 	if (normalSpec) {
 		const auto resolveMap = [&](int handle, std::size_t offset) -> const TextureUpload* {
 			std::int32_t recordedLayer;
 			std::memcpy(&recordedLayer, constants.cpu + offset, sizeof(recordedLayer));
 			if (!bm_is_valid(handle) || recordedLayer != bm_get_array_index(handle)) {
-				throw std::invalid_argument("Native G-buffer normal/specular map disagrees with ModelData");
+				throw std::invalid_argument("Native G-buffer material map disagrees with ModelData");
 			}
 			const auto& image = _bitmaps.resolve(handle, false, recording, upload);
 			if (image.layerCount() != 1) {
@@ -158,6 +163,9 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 		};
 		specular = resolveMap(material.get_specular_map(), offsetof(ModelData, sSpecmapIndex));
 		normal = resolveMap(material.get_texture_map(TM_NORMAL_TYPE), offsetof(ModelData, sNormalmapIndex));
+		if (ambient) {
+			ambientMap = resolveMap(material.get_texture_map(TM_AMBIENT_TYPE), offsetof(ModelData, sAmbientmapIndex));
+		}
 	}
 	const auto& diffuse = _bitmaps.resolve(bitmap, false, recording, upload);
 	if (diffuse.layerCount() != 1) {
@@ -182,8 +190,9 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 		std::memcpy(&previousStride, constants.cpu + offsetof(ModelData, prev_transform_stride), sizeof(previousStride));
 		transforms = _transforms.bind(upload, _buffers, source, mesh, group, matrixOffset, previousStride);
 	}
-	pipeline(input, material.get_cull_mode(), frontCounterClockwise, batched, normalSpec).bind(recording.commands, descriptors, upload,
-		output, constants, diffuse, diffuseSampler(material), nullptr, 0, nullptr, batched ? &transforms : nullptr, specular, normal);
+	pipeline(input, material, frontCounterClockwise, batched, normalSpec, ambient).bind(recording.commands, descriptors, upload,
+		output, constants, diffuse, diffuseSampler(material), nullptr, 0, nullptr,
+		batched ? &transforms : nullptr, specular, normal, ambientMap);
 	recordModelPart(recording.commands, _buffers, upload, source, mesh, group);
 }
 

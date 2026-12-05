@@ -7,6 +7,8 @@
 
 #include <unordered_map>
 
+struct AlcubierreBubbleView;
+
 namespace graphics::directx12 {
 
 // Stock pass 1 only: ray direction/depth/frequency map, not a scene color
@@ -22,7 +24,8 @@ public:
 		int first, int count, gr_buffer_handle vertices);
 	// The next draw may sample the most recent successfully recorded map
 	// on the same list and upload ticket only, before another write.
-	std::optional<SceneTargets::SampledColor> sampled(const SwapChain::Recording& recording, FrameUpload& upload) const;
+	std::optional<SceneTargets::SampledColor> sampled(const SwapChain::Recording& recording, FrameUpload& upload,
+		const distortion_material* forResolve = nullptr) const;
 
 private:
 	void ensure(UINT width, UINT height);
@@ -37,6 +40,8 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _rtv;
 	std::shared_ptr<const FrameUpload::Ticket> _ready;
 	ID3D12GraphicsCommandList* _readyList = nullptr;
+	const AlcubierreBubbleView* _readyBubble = nullptr;
+	int _readyEffort = 0;
 };
 
 } // namespace graphics::directx12

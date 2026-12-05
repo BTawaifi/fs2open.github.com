@@ -1,4 +1,5 @@
 #include "engine_forward_models.h"
+#include "engine_model_raster_state.h"
 
 #include "bmpman/bmpman.h"
 #include "geometry.h"
@@ -62,8 +63,7 @@ void validateMaterial(const model_material& material)
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
 	if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported) ||
 		material.uses_thick_outlines() || material.is_shadow_casting() || material.get_animated_effect() >= 0 ||
-		material.has_buffer_blend_modes() || material.get_fill_mode() != GR_FILL_MODE_SOLID ||
-		material.get_depth_bias()) {
+		material.has_buffer_blend_modes()) {
 		throw std::invalid_argument("Material requires a D3D12 model pipeline outside the diffuse forward subset");
 	}
 }
@@ -159,10 +159,9 @@ ModelStencil stencilFor(const model_material& material, int globalMode)
 ForwardModel::Format formatFor(const model_material& material, const EngineForwardModels::Frame& frame, bool glow)
 {
 	ForwardModel::Format format{frame.colorFormat, frame.depthFormat};
-	format.cull = material.get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
-	// Reflecting the RTT projection matches Vulkan's viewport parity. Face
-	// winding remains a framebuffer-space choice and should not flip again.
-	format.frontCounterClockwise = frame.frontCounterClockwise;
+	// Face winding is a framebuffer-space choice; RTT projection parity is
+	// already handled independently from the rasterizer.
+	setModelRasterState(format, material, frame.frontCounterClockwise);
 	format.glow = glow;
 	switch (material.get_depth_mode()) {
 	case ZBUFFER_TYPE_NONE: format.depthCompare = format.depthWrite = FALSE; break;
@@ -253,7 +252,9 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 			f.depthCompare == format.depthCompare && f.blend == format.blend &&
 			f.colorWriteMask == format.colorWriteMask && f.coverageAlpha == format.coverageAlpha &&
 			f.stencil == format.stencil && f.hullOptics == format.hullOptics &&
-			f.frontCounterClockwise == format.frontCounterClockwise && entry.stride == mesh.stride &&
+			f.frontCounterClockwise == format.frontCounterClockwise && f.fill == format.fill &&
+			f.depthBias == format.depthBias && f.slopeDepthBias == format.slopeDepthBias &&
+			entry.stride == mesh.stride &&
 			sameNativeLayout(entry.layout, mesh.layout)) {
 			return *entry.pipeline;
 		}

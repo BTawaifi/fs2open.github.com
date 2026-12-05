@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct AlcubierreBubbleView;
+
 namespace graphics::directx12 {
 
 class EngineDirectLens;
@@ -18,6 +20,7 @@ class EngineOrdinaryDistortion;
 class EngineImGui;
 class EngineParticles;
 class EngineDeferredModels;
+class EngineAdaptiveLensMap;
 class DeferredAmbientPass;
 class DeferredPointPass;
 class DeferredDirectionalPass;
@@ -52,6 +55,13 @@ public:
 			vec3d diffuse;
 			vec3d viewDirectionToLight;
 		};
+		struct ConeLight {
+			PointLight volume;
+			vec3d direction;
+			float outerAngle = 0;
+			float innerAngle = 0;
+			bool dual = false;
+		};
 		bool warp = false;
 		bool debug = false;
 		EngineForwardModels::ClipDepth sourceClipDepth = EngineForwardModels::ClipDepth::OpenGL;
@@ -65,6 +75,8 @@ public:
 		// Private probe gate only. Do not advertise full distortion,
 		// adaptive lens map or environment-cubemap support.
 		bool directLens = false;
+		// Positive only for the private stock pass-1/pass-2 pilot.
+		unsigned adaptiveLensMapDivisor = 0;
 		bool ordinaryDistortion = false;
 		bool imgui = false;
 		bool softParticles = false;
@@ -72,6 +84,7 @@ public:
 		std::optional<vec3d> deferredAmbient;
 		std::function<std::vector<PointLight>()> deferredPointLights;
 		std::function<std::vector<DirectionalLight>()> deferredDirectionalLights;
+		std::function<std::vector<ConeLight>()> deferredConeLights;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -125,6 +138,9 @@ private:
 	std::unique_ptr<EngineMovies> _movies;
 	std::unique_ptr<EngineForwardModels> _models;
 	std::unique_ptr<EngineDirectLens> _directLens;
+	std::unique_ptr<EngineAdaptiveLensMap> _adaptiveLensMap;
+	const AlcubierreBubbleView* _adaptiveBubble = nullptr;
+	bool _adaptiveReady = false;
 	std::unique_ptr<EngineOrdinaryDistortion> _ordinaryDistortion;
 	std::unique_ptr<EngineImGui> _imgui;
 	std::unique_ptr<EngineParticles> _particles;
