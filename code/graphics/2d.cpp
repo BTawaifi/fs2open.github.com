@@ -2539,6 +2539,8 @@ SCP_vector<const char*> graphics::directx12::missingGameDispatch(const screen& d
 	REQUIRE_DX12_GAME_HOOK(gf_preload);
 	REQUIRE_DX12_GAME_HOOK(gf_update_texture);
 	REQUIRE_DX12_GAME_HOOK(gf_set_texture_addressing);
+	REQUIRE_DX12_GAME_HOOK(gf_set_line_width);
+	REQUIRE_DX12_GAME_HOOK(gf_sphere);
 	REQUIRE_DX12_GAME_HOOK(gf_render_primitives);
 	REQUIRE_DX12_GAME_HOOK(gf_render_nanovg);
 	REQUIRE_DX12_GAME_HOOK(gf_render_rocket_primitives);
@@ -2560,6 +2562,7 @@ SCP_vector<const char*> graphics::directx12::missingGameDispatch(const screen& d
 	REQUIRE_DX12_GAME_HOOK(gf_deferred_lighting_finish);
 	REQUIRE_DX12_GAME_HOOK(gf_set_cull);
 	REQUIRE_DX12_GAME_HOOK(gf_set_fill_mode);
+	REQUIRE_DX12_GAME_HOOK(gf_zbias);
 	REQUIRE_DX12_GAME_HOOK(gf_zbuffer_get);
 	REQUIRE_DX12_GAME_HOOK(gf_zbuffer_set);
 	REQUIRE_DX12_GAME_HOOK(gf_zbuffer_clear);

@@ -204,3 +204,8 @@ void batching_render_all(bool render_distortions = false);
 // Builds the pipelines of the warp bubble lens and of the layered emitters once, with zero-area draws.
 
 void batching_shutdown();
+
+// A private renderer may only acquire a fresh process-global batcher. End
+// while the same renderer still owns gr_screen's buffer and bitmap dispatch.
+void batching_begin_private_renderer();
+void batching_end_private_renderer() noexcept;

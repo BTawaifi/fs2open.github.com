@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace graphics::directx12 {
 namespace {
@@ -206,6 +207,7 @@ bool EngineBitmaps::remember(int handle, bool alphaMask, Image image)
 			return false;
 		}
 	}
+	image.revision = _nextRevision++;
 	variants.insert_or_assign(handle, std::move(image));
 	return true;
 }
@@ -321,6 +323,15 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 		target->second->color->prepareSampling(frame.commands, upload);
 		return *target->second->color;
 	}
+	return uploadImage(decodedImage(handle, alphaMask), frame, upload);
+}
+
+EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
+{
+	const auto* slot = bm_get_slot(handle, true);
+	if (!slot || slot->entry.type == BM_TYPE_NONE) {
+		throw std::invalid_argument("No live FreeSpace bitmap slot for Direct3D");
+	}
 	const auto c = compressed(slot->entry.comp_type);
 	if (slot->entry.type == BM_TYPE_3D || isCubemap(slot->entry.comp_type) ||
 		(bm_is_compressed(handle) && (!c.bytesPerBlock || alphaMask)) ||
@@ -337,7 +348,7 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 		const auto& entry = slot->entry;
 		if (isPcx(entry)) {
 			stagePcxVariant(handle, entry, alphaMask);
-			return uploadImage(variants.at(handle), frame, upload);
+			return variants.at(handle);
 		}
 		const bool multichannelUserMask = alphaMask && entry.type == BM_TYPE_USER && entry.info.user.bpp > 8;
 		const bool lockCoverage = alphaMask && !multichannelUserMask;
@@ -365,7 +376,92 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 			throw std::runtime_error("Bitmap decoder returned no supported native D3D12 image");
 		}
 	}
-	return uploadImage(found->second, frame, upload);
+	return found->second;
+}
+
+UINT EngineBitmaps::arrayLayerCount(int handle) const
+{
+	if (handle < 0 || !bm_is_valid(handle)) {
+		throw std::invalid_argument("Invalid D3D12 animated bitmap handle");
+	}
+	int layers = 0;
+	if (bm_get_base_frame(handle, &layers) != handle || layers < 1 ||
+		layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION ||
+		handle > std::numeric_limits<int>::max() - (layers - 1)) {
+		throw std::invalid_argument("D3D12 animated bitmap requires a valid base frame and layer count");
+	}
+	// EFF provides independently decodable true-color frames. Legacy ANI
+	// and APNG have bulk-load and shared cursor semantics not verified here.
+	if (layers > 1 && bm_get_type(handle) != BM_TYPE_EFF) {
+		throw std::invalid_argument("D3D12 bitmap arrays currently require stock EFF frames");
+	}
+	return static_cast<UINT>(layers);
+}
+
+const TextureUpload& EngineBitmaps::resolveArray(int handle, const SwapChain::Recording& frame, FrameUpload& upload)
+{
+	const auto layers = arrayLayerCount(handle);
+	if (layers == 1) {
+		return resolve(handle, false, frame, upload);
+	}
+	std::vector<const Image*> images;
+	std::vector<std::uint64_t> revisions;
+	images.reserve(layers);
+	revisions.reserve(layers);
+	for (UINT i = 0; i < layers; ++i) {
+		const int member = handle + static_cast<int>(i);
+		if (!bm_is_valid(member) || bm_get_type(member) != BM_TYPE_EFF ||
+			bm_get_base_frame(member) != handle || bm_get_array_index(member) != static_cast<int>(i)) {
+			throw std::invalid_argument("D3D12 EFF bitmap array is missing a contiguous member");
+		}
+		const auto& image = decodedImage(member, false);
+		if (images.empty() && (image.levels.empty() || image.levels.size() > D3D12_REQ_MIP_LEVELS)) {
+			throw std::runtime_error("Invalid D3D12 EFF mip chain");
+		}
+		if (!images.empty()) {
+			const auto& first = *images.front();
+			const auto sameLevel = [](const Level& a, const Level& b) {
+				return a.pitch == b.pitch && a.size == b.size;
+			};
+			if (image.width != first.width || image.height != first.height || image.format != first.format ||
+				!std::equal(image.levels.begin(), image.levels.end(), first.levels.begin(), first.levels.end(), sameLevel)) {
+				throw std::invalid_argument("D3D12 EFF bitmap array frames do not have the same native format and extent");
+			}
+		}
+		images.push_back(&image);
+		revisions.push_back(image.revision);
+	}
+
+	const auto found = _arrays.find(handle);
+	const bool matching = found != _arrays.end() && found->second.revisions == revisions;
+	if (matching && found->second.native->available(upload)) {
+		return *found->second.native;
+	}
+
+	// D3D12 subresources are mip-major within each array layer. Upload
+	// from the decoded residents without making a second CPU bitmap copy.
+	const auto& first = *images.front();
+	std::vector<TextureUpload::Source> sources;
+	sources.reserve(layers * first.levels.size());
+	for (const auto* image : images) {
+		for (const auto& level : image->levels) {
+			sources.push_back({image->bytes.data() + level.offset, level.pitch, level.size});
+		}
+	}
+	if (matching) {
+		// The old upload may have been discarded before executing.
+		found->second.native->recordUpload(frame.commands, upload, sources.data(), static_cast<UINT>(sources.size()));
+		return *found->second.native;
+	}
+	// Never repurpose a submitted native texture for new frame contents.
+	// Command lists may still reference the old array; FrameUpload owns
+	// those references until their slot fence retires.
+	ImageArray replacement;
+	replacement.revisions = std::move(revisions);
+	replacement.native = std::make_unique<TextureUpload>(_device.Get(), first.width, first.height,
+		static_cast<UINT16>(layers), static_cast<UINT16>(first.levels.size()), first.format);
+	replacement.native->recordUpload(frame.commands, upload, sources.data(), static_cast<UINT>(sources.size()));
+	return *_arrays.insert_or_assign(handle, std::move(replacement)).first->second.native;
 }
 
 int EngineBitmaps::makeTarget(int handle, int* width, int* height, int* bpp, int* levels, int flags)
@@ -487,6 +583,9 @@ void EngineBitmaps::install(screen& target)
 			// Shared bitmap-manager animations call this once per slot.
 			if (slot->entry.type != BM_TYPE_NONE) {
 				_targets.erase(slot->entry.handle);
+				if (slot->entry.type == BM_TYPE_EFF) {
+					_arrays.erase(slot->entry.info.ani.first_frame);
+				}
 				for (auto& variants : _images) {
 					variants.erase(slot->entry.handle);
 				}

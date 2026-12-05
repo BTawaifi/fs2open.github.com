@@ -28,6 +28,7 @@
 static SCP_map<batch_info, primitive_batch> Batching_primitives;
 static SCP_map<batch_buffer_key, primitive_batch_buffer> Batching_buffers;
 static int lineTexture = -1;
+static bool Batching_private_renderer = false;
 
 void primitive_batch::add_triangle(batch_vertex* v0, batch_vertex* v1, batch_vertex *v2)
 {
@@ -2007,4 +2008,44 @@ void batching_shutdown()
 			batch_buffer->buffer_ptr = nullptr;
 		}
 	}
+}
+
+void batching_begin_private_renderer()
+{
+	if (Batching_private_renderer || !Batching_buffers.empty() || !Batching_primitives.empty() ||
+		lineTexture >= 0 || !gr_screen.gf_delete_buffer || !gr_screen.gf_alcubierre_lens_support) {
+		throw std::logic_error("Private graphics renderer requires a fresh stock batcher");
+	}
+	Batching_private_renderer = true;
+}
+
+void batching_end_private_renderer() noexcept
+{
+	if (!Batching_private_renderer) {
+		return;
+	}
+	for (auto& entry : Batching_buffers) {
+		const auto handle = entry.second.buffer_num;
+		if (handle.isValid()) {
+			try {
+				gr_delete_buffer(handle);
+			} catch (...) {
+				// The owner's buffer store still retires unreleased handles.
+			}
+		}
+	}
+	batching_shutdown();
+	Batching_buffers.clear();
+	Batching_primitives.clear();
+	// bm_close owns the bitmap allocation; do not leave its handle cached.
+	lineTexture = -1;
+	Layered_batch_frame = Straddler_batch_frame = Straddler_frame = Entry_owner_frame = -1;
+	for (auto& owner : Entry_owner_ids) {
+		owner = -1;
+	}
+	Entry_map_ready = false;
+	Batching_split_filter = 0;
+	Warp_bubble_frame = -1;
+	Warp_bubble_used = 0;
+	Batching_private_renderer = false;
 }

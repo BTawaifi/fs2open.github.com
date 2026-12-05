@@ -5,7 +5,7 @@
 namespace graphics::directx12 {
 
 // Stock color-only batched bitmaps. Shared batches supply world-space
-// POSITION3/COLOR4/TEX_COORD4, with projective UV and an array slice in UV.z.
+// POSITION3/COLOR4/TEX_COORD4, with projective UV and a constant per-triangle array slice in UV.z.
 class EngineBatchedSprites {
 public:
 	EngineBatchedSprites(ID3D12Device* device, BufferStore& buffers, EngineBitmaps& bitmaps);

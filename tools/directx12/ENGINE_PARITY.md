@@ -171,8 +171,14 @@ untextured/outline model rendering remain unverified.
 A file-backed fixture covers indexed PNG and PCX, including independent
 palette color, raw indices and HUD coverage. Audited DXIL is checked at
 private startup; shader warmup maps only installed exact permutations.
-The batched sprite path uses stock single-texture color draws; animated
-arrays (including stock motion debris), layers and motion output remain
-gaps. The desktop dispatch audit reports null required hooks, not full
-capabilities. Complete UI, movies, remaining model passes, restart cleanup
-and actual game startup are still gates.
+The stock batched color path handles homogeneous file-backed EFF texture
+arrays and keeps replaced resources fence-retained. ANI/APNG arrays,
+layer-filtered sprites and motion-vector output remain gaps. The Rocket
+adapter draws stock indexed textured or untextured triangles, with logical
+translation, native scissor and alpha; full SCPUI and other UI backends
+are not verified. Shared sphere geometry and line width are routed.
+The private batcher releases its own buffers before renderer teardown, and
+the linked fixture checks initial snapshot, far lens, refresh, then near
+lens via the real queue. The desktop dispatch audit reports null required
+hooks, not full capabilities. Complete UI, movies, remaining model passes,
+runtime restart verification and actual game startup are still gates.

@@ -38,6 +38,9 @@ public:
 			const auto hud = _root / "data" / "hud";
 			std::filesystem::create_directories(hud);
 			write(hud / "dx12_vfs_palette.png", PalettePng);
+			write(hud / "dx12_vfs_anim.eff", std::string("$Type: png\n$Frames: 2\n$FPS: 10\n"));
+			write(hud / "dx12_vfs_anim_0000.png", makePalettePng(0, 255, 0));
+			write(hud / "dx12_vfs_anim_0001.png", makePalettePng(0, 0, 255));
 			const auto pcx = makePcx();
 			write(hud / "dx12_vfs_color.pcx", pcx);
 			write(hud / "dx12_vfs_raw.pcx", pcx);
@@ -109,6 +112,25 @@ private:
 		0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x48, 0xaf, 0xa4, 0x71, 0x00, 0x00,
 		0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 	}};
+	static std::array<std::uint8_t, 82> makePalettePng(std::uint8_t red, std::uint8_t green, std::uint8_t blue)
+	{
+		auto bytes = PalettePng;
+		bytes[41] = red;
+		bytes[42] = green;
+		bytes[43] = blue;
+		std::uint32_t crc = 0xffffffff;
+		for (std::size_t i = 37; i < 44; ++i) {
+			crc ^= bytes[i];
+			for (int bit = 0; bit < 8; ++bit) {
+				crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
+			}
+		}
+		crc ^= 0xffffffff;
+		for (int i = 0; i < 4; ++i) {
+			bytes[44 + i] = static_cast<std::uint8_t>(crc >> (24 - 8 * i));
+		}
+		return bytes;
+	}
 	std::filesystem::path _previousDirectory, _root;
 	bool _portable;
 	bool _open = false;

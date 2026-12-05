@@ -23,6 +23,7 @@ FAMILIES = {
     "Gamma": "scene-gamma",
     "BatchedSprites": "batched-sprites-color",
     "AlcubierreDirect": "alcubierre-direct",
+    "RocketUI": "stock-rocket_ui",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"

@@ -1,6 +1,7 @@
 #include "engine_frame_bridge.h"
 #include "engine_batched_sprites.h"
 #include "engine_direct_lens.h"
+#include "engine_rocket_ui.h"
 #include "shader_pack.h"
 
 #include "bmpman/bmpman.h"
@@ -59,6 +60,7 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 	_primitives = std::make_unique<EnginePrimitives>(device, primitive.vertex, primitive.pixel,
 		[this](bool needsDepthStencil) { return primitiveTarget(needsDepthStencil); });
 	_batchedSprites = std::make_unique<EngineBatchedSprites>(device, _primitives->buffers(), _primitives->bitmaps());
+	_rocketUI = std::make_unique<EngineRocketUI>(device, _primitives->buffers(), _primitives->bitmaps());
 	_models = std::make_unique<EngineForwardModels>(device, _primitives->buffers(), _primitives->uniforms(),
 		_primitives->bitmaps(), modelShader(StockShader::ForwardDiffuse), modelShader(StockShader::ForwardDiffuseHdr),
 		modelShader(StockShader::ForwardLit), modelShader(StockShader::ForwardLitHdr),
@@ -120,6 +122,7 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_pop_debug_group);
 	remember(_dispatch.gf_render_primitives);
 	remember(_dispatch.gf_render_primitives_batched);
+	remember(_dispatch.gf_render_rocket_primitives);
 	remember(_dispatch.gf_render_model);
 	remember(_dispatch.gf_render_primitives_distortion);
 	remember(_dispatch.gf_setup_frame);
@@ -167,6 +170,23 @@ void EngineFrameBridge::install()
 		if (draw) {
 			_batchedSprites->draw(*draw, *material, type, *layout, first, count, buffer,
 				stencil, _primitives->colorWritesEnabled());
+		}
+	};
+	_dispatch.gf_render_rocket_primitives = [this](interface_material* material, primitive_type type,
+		vertex_layout* layout, int count, gr_buffer_handle vertices, gr_buffer_handle indices) {
+		if (!count) {
+			return;
+		}
+		if (!material || !layout) {
+			throw std::invalid_argument("D3D12 Rocket UI requires material and layout");
+		}
+		const auto stencil = _primitives->stencilMode();
+		const auto draw = primitiveTarget(stencil != GR_STENCIL_NONE || material->is_stencil_enabled());
+		if (draw) {
+			const auto width = _bitmapTarget ? _bitmapTarget->width : draw->recording.width;
+			const auto height = _bitmapTarget ? _bitmapTarget->height : draw->recording.height;
+			_rocketUI->draw(*draw, *material, type, *layout, count, vertices, indices, _dispatch.max_w,
+				_dispatch.max_h, width, height, _primitives->colorWritesEnabled(), stencil);
 		}
 	};
 	_dispatch.gf_sync_fence = [this]() -> gr_sync {

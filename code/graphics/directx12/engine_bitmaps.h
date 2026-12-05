@@ -17,6 +17,9 @@ public:
 	explicit EngineBitmaps(ID3D12Device* device);
 	void install(screen& target);
 	const TextureUpload& resolve(int bitmap, bool alphaMask, const SwapChain::Recording& frame, FrameUpload& upload);
+	// Stock batches use the base bitmap key with a per-vertex slice.
+	UINT arrayLayerCount(int handle) const;
+	const TextureUpload& resolveArray(int handle, const SwapChain::Recording& frame, FrameUpload& upload);
 	bool stage(int handle, const bitmap& data);
 
 	struct RenderTarget {
@@ -37,10 +40,15 @@ private:
 	};
 	struct Image {
 		unsigned signature = 0;
+		std::uint64_t revision = 0;
 		UINT width = 0, height = 0;
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		std::vector<std::uint8_t> bytes;
 		std::vector<Level> levels;
+		std::unique_ptr<TextureUpload> native;
+	};
+	struct ImageArray {
+		std::vector<std::uint64_t> revisions;
 		std::unique_ptr<TextureUpload> native;
 	};
 	struct TargetImage {
@@ -55,12 +63,15 @@ private:
 	bool remember(int handle, bool alphaMask, Image image);
 	void stageMask(int handle, const bitmap& data);
 	void stagePcxVariant(int handle, const bitmap_entry& entry, bool alphaMask);
+	Image& decodedImage(int handle, bool alphaMask);
 	const TextureUpload& uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	// Alpha mask and color interpretations must not alias the same native
 	// texture, even when the bitmap manager uses the same logical handle.
 	std::array<std::unordered_map<int, Image>, 2> _images;
 	Image _white;
+	std::uint64_t _nextRevision = 1;
+	std::unordered_map<int, ImageArray> _arrays;
 	std::unordered_map<int, std::shared_ptr<TargetImage>> _targets;
 	// Keep a released-but-current target alive until its write state is closed.
 	std::shared_ptr<TargetImage> _activeTarget;

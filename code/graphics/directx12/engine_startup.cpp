@@ -3,8 +3,11 @@
 
 #include "bmpman/bmpman.h"
 #include "graphics/grinternal.h"
+#include "graphics/util/primitives.h"
+#include "render/batching.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -48,6 +51,7 @@ constexpr AuditedVariant ToneMap{StockShader::ToneMap, "SDR tone map"};
 constexpr AuditedVariant SceneCopy{StockShader::SceneCopy, "scene copy"};
 constexpr AuditedVariant Gamma{StockShader::Gamma, "SDR gamma"};
 constexpr AuditedVariant BatchedSprites{StockShader::BatchedSprites, "batched color sprites"};
+constexpr AuditedVariant RocketUI{StockShader::RocketUI, "Rocket UI"};
 constexpr AuditedVariant DirectLens{StockShader::AlcubierreDirect, "private Alcubierre direct lens"};
 
 bool hasAuditedPair(StockShader shader)
@@ -68,7 +72,7 @@ void requireAuditedPack(bool directLens)
 				variant.name);
 		}
 	};
-	for (const auto variant : {DefaultMaterial, ToneMap, SceneCopy, Gamma, BatchedSprites}) {
+	for (const auto variant : {DefaultMaterial, ToneMap, SceneCopy, Gamma, BatchedSprites, RocketUI}) {
 		require(variant);
 	}
 	for (const auto& variant : ForwardVariants) {
@@ -92,6 +96,8 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool 
 		return flags == 0 ? std::optional{Gamma.shader} : std::nullopt;
 	case SDR_TYPE_BATCHED_BITMAP:
 		return flags == 0 ? std::optional{BatchedSprites.shader} : std::nullopt;
+	case SDR_TYPE_ROCKET_UI:
+		return flags == 0 ? std::optional{RocketUI.shader} : std::nullopt;
 	case SDR_TYPE_EFFECT_DISTORTION:
 		return directLens && flags == SDR_FLAG_DISTORT_ALCUBIERRE ?
 			std::optional{DirectLens.shader} : std::nullopt;
@@ -331,7 +337,10 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		gr_screen.gf_reset_clip();
 		initializingBitmaps = true;
 		bm_init();
+		installSharedGeometryHooks();
+		batching_begin_private_renderer();
 	} catch (...) {
+		releaseSharedGeometryHooks();
 		if (initializingBitmaps) {
 			bm_close();
 		}
@@ -350,6 +359,8 @@ EngineStartup::~EngineStartup()
 	} catch (...) {
 		// The bridge still drains the graphics queue during destruction.
 	}
+	batching_end_private_renderer();
+	releaseSharedGeometryHooks();
 	// bm_close still needs the renderer's live free-data callbacks.
 	bm_close();
 	_restoreDispatch();
@@ -359,6 +370,88 @@ EngineStartup::~EngineStartup()
 	if (_restoreScreen) {
 		_restoreScreen();
 	}
+}
+
+
+void EngineStartup::installSharedGeometryHooks()
+{
+	_restoreGeometry = [lineWidth = gr_screen.gf_set_line_width, sphere = gr_screen.gf_sphere,
+			oldWidth = gr_screen.line_width, oldLuaWidth = gr_lua_screen.line_width]() mutable noexcept {
+		gr_screen.gf_set_line_width = std::move(lineWidth);
+		gr_screen.gf_sphere = std::move(sphere);
+		gr_screen.line_width = oldWidth;
+		gr_lua_screen.line_width = oldLuaWidth;
+	};
+	// NanoVG reads the shared width at path creation; this is not a claim of
+	// wide hardware 3D line support. Mirror OpenGL's per-Lua-context value.
+	gr_screen.gf_set_line_width = [](float width) {
+		if (!std::isfinite(width) || width <= 0.0f) {
+			throw std::invalid_argument("Invalid D3D12 shared line width");
+		}
+		if (gr_lua_context_active()) {
+			gr_lua_screen.line_width = width;
+		} else {
+			gr_screen.line_width = width;
+		}
+	};
+	gr_screen.gf_sphere = [this](material* state, float /* ignored by legacy backends too */) {
+		drawStockSphere(state);
+	};
+}
+
+void EngineStartup::releaseSharedGeometryHooks() noexcept
+{
+	if (_sphereBuffer.isValid()) {
+		try {
+			// The BufferStore retains submitted storage through the frame
+			// fence even after the logical handle is deleted.
+			gr_delete_buffer(_sphereBuffer);
+		} catch (...) {
+			// Bridge destruction also owns the store after an error.
+		}
+		_sphereBuffer = {};
+	}
+	if (_restoreGeometry) {
+		_restoreGeometry();
+		_restoreGeometry = {};
+	}
+}
+
+void EngineStartup::drawStockSphere(material* state)
+{
+	if (!state) {
+		throw std::invalid_argument("D3D12 stock sphere requires a material");
+	}
+	if (!_sphereBuffer.isValid()) {
+		// Same topology/ordering as the other backends. Expand indices
+		// once into the existing nonindexed native default material path.
+		// Like the stock backends, use the shared transform without extra scale.
+		const auto mesh = graphics::util::generate_sphere_mesh(16, 16);
+		SCP_vector<float> expanded;
+		expanded.reserve(mesh.indices.size() * 3);
+		for (const auto index : mesh.indices) {
+			const auto first = static_cast<std::size_t>(index) * 3;
+			expanded.push_back(mesh.vertices.at(first));
+			expanded.push_back(mesh.vertices.at(first + 1));
+			expanded.push_back(mesh.vertices.at(first + 2));
+		}
+		if (!_sphereLayout.get_num_vertex_components()) {
+			_sphereLayout.add_vertex_component(vertex_format_data::POSITION3, sizeof(float) * 3, 0);
+		}
+		const auto buffer = gr_create_buffer(BufferType::Vertex, BufferUsageHint::Static);
+		if (!buffer.isValid()) {
+			throw std::runtime_error("Could not allocate D3D12 stock sphere geometry");
+		}
+		try {
+			gr_update_buffer_data(buffer, expanded.size() * sizeof(float), expanded.data());
+		} catch (...) {
+			gr_delete_buffer(buffer);
+			throw;
+		}
+		_sphereVertexCount = static_cast<int>(mesh.indices.size());
+		_sphereBuffer = buffer;
+	}
+	gr_render_primitives(state, PRIM_TYPE_TRIS, &_sphereLayout, 0, _sphereVertexCount, _sphereBuffer, 0);
 }
 
 } // namespace graphics::directx12

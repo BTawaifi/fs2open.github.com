@@ -27,6 +27,7 @@ enum class StockShader {
 	ForwardGlowHdrFog,
 	ForwardLitGlowFog,
 	ForwardLitGlowHdrFog,
+	RocketUI,
 };
 
 struct StockShaderPair {

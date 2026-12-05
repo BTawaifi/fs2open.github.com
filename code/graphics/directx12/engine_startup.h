@@ -37,11 +37,19 @@ public:
 	EngineFrameBridge& frameBridge() noexcept { return *_bridge; }
 
 private:
+	void installSharedGeometryHooks();
+	void releaseSharedGeometryHooks() noexcept;
+	void drawStockSphere(material* state);
+
 	std::unique_ptr<os::GraphicsOperations> _ownedPlatform;
 	std::unique_ptr<os::Viewport> _viewport;
 	std::unique_ptr<EngineFrameBridge> _bridge;
 	std::function<void()> _restoreDispatch;
 	std::function<void()> _restoreScreen;
+	std::function<void()> _restoreGeometry;
+	gr_buffer_handle _sphereBuffer;
+	vertex_layout _sphereLayout;
+	int _sphereVertexCount = 0;
 };
 
 } // namespace graphics::directx12

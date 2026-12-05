@@ -1054,12 +1054,12 @@ typedef struct screen {
 		const gr_buffer_handle& instance_buffer,
 		int num_instances)>
 		gf_render_decals;
-	void (*gf_render_rocket_primitives)(interface_material* material_info,
+	std::function<void(interface_material* material_info,
 		primitive_type prim_type,
 		vertex_layout* layout,
 		int n_indices,
 		gr_buffer_handle vertex_buffer,
-		gr_buffer_handle index_buffer);
+		gr_buffer_handle index_buffer)> gf_render_rocket_primitives;
 
 	std::function<bool(gr_capability capability)> gf_is_capable;
 	std::function<bool(gr_property property, void* destination)> gf_get_property;

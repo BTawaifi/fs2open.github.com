@@ -343,6 +343,31 @@ def verify_batched_sprites(info, dump, signature, fragment):
         raise RuntimeError("DXIL batched sprite signatures disagree with stock POSITION3/COLOR4/TEX_COORD4")
 
 
+def verify_rocket_ui(info, dump, actual, signature, fragment):
+    # Keep the stock ShaderLayout and host RocketData in lockstep.
+    required = {("b", 0, 2): 1}
+    if fragment:
+        required.update({("t", 32, 1): 1, ("s", 32, 1): 1})
+        textures = [(t["set"], t["binding"], t["type"]) for t in info.get("textures", [])]
+        if textures != [(1, 1, "sampler2DArray")]:
+            raise RuntimeError("Rocket UI expects one stock 2D-array texture")
+    if actual != required:
+        raise RuntimeError(f"DXIL Rocket UI bindings disagree with native root layout: {actual}")
+    blocks = info.get("ubos", [])
+    if len(blocks) != 1 or (blocks[0]["set"], blocks[0]["binding"], blocks[0]["block_size"]) != (2, 0, 84):
+        raise RuntimeError("Unexpected Rocket UI constant block")
+    members = info["types"][blocks[0]["type"]]["members"]
+    offsets = (0, 64, 72, 76, 80)
+    section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    rows = re.findall(r"(?m)^;\s*.*?\b_\d+_m(\d+);[; ]*; Offset:\s*(\d+)", section)
+    if (tuple(m["offset"] for m in members) != offsets
+            or {int(i): int(offset) for i, offset in rows} != dict(enumerate(offsets))):
+        raise RuntimeError("Rocket UI constant offsets disagree with the native draw ABI")
+    if not fragment:
+        inputs = {name: (value["mask"], value["type"]) for name, value in signature["in"].items()}
+        if inputs != {"texcoord0": ("xy", "float"), "texcoord1": ("xyzw", "float"), "texcoord2": ("xy", "float")}:
+            raise RuntimeError(f"Unexpected D3D12 Rocket UI vertex inputs: {inputs}")
+
 def dxil_signatures(dump):
     # Read the first signature tables (not the later PSV interpolation tables).
     block = dump.split("; Pipeline Runtime Information:",1)[0]
@@ -443,6 +468,8 @@ def main():
                 if group == "alcubierre-direct":
                     verify_direct_lens(reflection, dump, fragment=name == "f")
                 signature = dxil_signatures(dump)
+                if group == "stock-rocket_ui":
+                    verify_rocket_ui(reflection, dump, actual, signature, fragment=name == "f")
                 if group == "batched-sprites-color":
                     verify_batched_sprites(reflection, dump, signature, fragment=name == "f")
                 if group == "alcubierre-direct":

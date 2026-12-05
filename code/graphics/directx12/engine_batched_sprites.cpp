@@ -53,14 +53,9 @@ void EngineBatchedSprites::draw(const EnginePrimitives::DrawFrame& frame, batche
 		throw std::invalid_argument("Unsupported stock D3D12 batched sprite material or geometry");
 	}
 	const auto handle = material.get_texture_map(TM_BASE_TYPE);
-	// The stock batch groups by base frame and preserves each sprite's
-	// frame in UV.z. Until native animation arrays exist, don't bind a
-	// single bitmap where a batch expects a real array.
-	int frames = 0;
-	if (!bm_is_valid(handle) || bm_get_base_frame(handle, &frames) != handle || frames < 1 ||
-		(frames > 1 && bm_is_texture_array(handle))) {
-		throw std::invalid_argument("D3D12 batched sprites require a single stock bitmap");
-	}
+	// Stock batching groups by bm_get_base_frame and preserves each
+	// animated sprite's frame in UV.z. Use the same bmpman layer count.
+	const auto layers = _bitmaps.arrayLayerCount(handle);
 	const auto& uv = spriteUv(layout);
 	const auto& raw = _buffers.data(vertices.value());
 	const auto vertexCount = raw.size() / uv.stride;
@@ -68,15 +63,23 @@ void EngineBatchedSprites::draw(const EnginePrimitives::DrawFrame& frame, batche
 		vertexCount - static_cast<std::size_t>(first)) {
 		throw std::out_of_range("D3D12 batched sprite vertex span exceeds its native buffer");
 	}
+	float triangleLayer = 0.0f;
 	for (int i = 0; i < count; ++i) {
 		float layerAndProjection[2];
 		const auto at = (static_cast<std::size_t>(first) + i) * uv.stride + uv.offset + sizeof(float) * 2;
 		std::memcpy(layerAndProjection, raw.data() + at, sizeof(layerAndProjection));
-		if (layerAndProjection[0] != 0.0f || !std::isfinite(layerAndProjection[1]) || layerAndProjection[1] <= 0.0f) {
-			throw std::invalid_argument("D3D12 batched sprite vertices require slice zero and a valid projective UV");
+		const auto layer = layerAndProjection[0];
+		if (!std::isfinite(layer) || layer < 0.0f || layer >= static_cast<float>(layers) ||
+			std::floor(layer) != layer || !std::isfinite(layerAndProjection[1]) || layerAndProjection[1] <= 0.0f) {
+			throw std::invalid_argument("D3D12 batched sprite vertices require a valid array slice and projective UV");
+		}
+		if (i % 3 == 0) {
+			triangleLayer = layer;
+		} else if (layer != triangleLayer) {
+			throw std::invalid_argument("D3D12 batched sprite triangles must not interpolate between bitmap layers");
 		}
 	}
-	const auto& texture = _bitmaps.resolve(handle, false, frame.recording, frame.upload);
+	const auto& texture = _bitmaps.resolveArray(handle, frame.recording, frame.upload);
 	_pass.draw(frame.recording.commands, _buffers, frame.upload, frame.descriptors, frame.target,
 		{material, layout, type, vertices, 0, first, count, texture, 0, 0.0f, colorWritesEnabled, globalStencilMode});
 }
