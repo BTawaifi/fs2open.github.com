@@ -1,5 +1,9 @@
 #ifdef VULKAN
+// Native passes using only fragment position must not allocate an unused
+// UV varying ahead of SV_Position in their vertex output signature.
+#ifndef FSO_D3D12_FULLSCREEN_POSITION_ONLY
 layout(location = 0) out vec2 fragTexCoord;
+#endif
 #else
 in vec4 vertPosition;
 in vec4 vertTexCoord;
@@ -10,12 +14,14 @@ void main()
 {
 #ifdef VULKAN
 	vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+#ifndef FSO_D3D12_FULLSCREEN_POSITION_ONLY
 #ifdef FSO_D3D12_TOP_LEFT_FULLSCREEN
 	// D3D12's fixed viewport maps NDC +Y to the top of the target,
 	// and Texture2D UV zero is at the top. Match their orientation.
 	fragTexCoord = vec2(pos.x, 1.0 - pos.y);
 #else
 	fragTexCoord = pos;
+#endif
 #endif
 	gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
 #else

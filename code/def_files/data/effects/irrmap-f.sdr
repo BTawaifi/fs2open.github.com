@@ -11,7 +11,9 @@ precision highp samplerCube;
 layout(location = 0) out vec4 fragOut0;
 
 #ifdef VULKAN
+#ifndef FSO_D3D12_FULLSCREEN_POSITION_ONLY
 layout(location = 0) in vec2 fragTexCoord;
+#endif
 layout(set = 1, binding = 1) uniform samplerCube envmap;
 #else
 uniform samplerCube envmap;

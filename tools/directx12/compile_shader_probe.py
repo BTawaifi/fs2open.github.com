@@ -61,6 +61,8 @@ def stock_stages(root):
         elif kind == "COPY_WORLD":
             flags = ("FSO_D3D12", "FSO_D3D12_COPY_WORLD")
             yield "stock-copy_world-array", vertex, pixel, flags + ("COPY_ARRAY",)
+        elif kind == "IRRADIANCE_MAP_GEN":
+            flags = ("FSO_D3D12_FULLSCREEN_POSITION_ONLY",)
         elif kind == "MSAA_RESOLVE":
             flags = ("SAMPLES_4",)
         elif kind == "NANOVG":
@@ -122,7 +124,7 @@ PRESENTATION_STAGES = (*FXAA_STAGES,
         ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_VOLUMETRICS", "DO_EDGE_SMOOTHING", "NOISE")),
     ("scene-fog-depth", "post-v.sdr", "fog-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-tonemap", "post-v.sdr", "tonemapping-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
-    ("environment-irradiance", "post-v.sdr", "irrmap-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("environment-irradiance", "post-v.sdr", "irrmap-f.sdr", ("FSO_D3D12_FULLSCREEN_POSITION_ONLY",)),
     ("scene-copy", "post-v.sdr", "copy-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-gamma", "post-v.sdr", "gamma-correct-f.sdr",
         ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_SDR_UNORM_GAMMA")),
@@ -619,7 +621,7 @@ def dxil_signatures(dump):
     result = {"in": {}, "out": {}}
     active = None
     seen = set()
-    expression = re.compile(r"^;\s*(\w+)\s+(\d+)\s+([xyzw]+|N/A)\s+(?:\d+|N/A|oDepth\w*|oMask|oStencilRef)\s+(\w+)\s+(\w+)\b")
+    expression = re.compile(r"^;\s*(\w+)\s+(\d+)\s+([xyzw]+|N/A)\s+(\d+|N/A|oDepth\w*|oMask|oStencilRef)\s+(\w+)\s+(\w+)\b")
     for line in block.splitlines():
         if line.startswith("; Input signature:"):
             active = "in"
@@ -628,8 +630,8 @@ def dxil_signatures(dump):
             active = "out"
             seen.add(active)
         elif active and (match := expression.match(line)):
-            name, index, mask, system, fmt = match.groups()
-            result[active][name.lower() + index] = {"mask": mask, "system": system, "type": fmt}
+            name, index, mask, register, system, fmt = match.groups()
+            result[active][name.lower() + index] = {"mask": mask, "register": register, "system": system, "type": fmt}
         elif active and re.match(r"^;\s*\w+\s+\d+\s+", line):
             raise RuntimeError(f"Unrecognized DXIL signature row: {line}")
     if seen != {"in", "out"}:
@@ -639,10 +641,13 @@ def dxil_signatures(dump):
 def compare_pair(vertex, pixel):
     mismatch = []
     for key, dst in pixel["in"].items():
-        if dst["system"] != "NONE":
+        # These values are carried by the VS→PS signature. Rasterizer-only
+        # inputs (e.g. SV_IsFrontFace and SV_SampleIndex) have no VS producer.
+        if dst["system"] not in {"NONE", "POS", "CLIPDST", "CULLDST"}:
             continue
         src = vertex["out"].get(key)
-        if src is None or src["type"] != dst["type"] or not set(dst["mask"]).issubset(src["mask"]):
+        if (src is None or src["type"] != dst["type"] or src["system"] != dst["system"] or
+                src["register"] != dst["register"] or not set(dst["mask"]).issubset(src["mask"])):
             mismatch.append(key)
     return mismatch
 
