@@ -16,6 +16,8 @@
 #include <fstream>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace dx = graphics::directx12;
 namespace {
@@ -568,7 +570,7 @@ void validateStockSmaa(const dx::Device& device, const std::filesystem::path& sh
 	dx::TextureUpload result(gpu, SmaaSide, SmaaSide, 1, 1, format, true);
 	const auto view = [](dx::TextureUpload& texture) {
 		D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-		desc.Format = format;
+		desc.Format = texture.resource()->GetDesc().Format;
 		desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 		desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		desc.Texture2D.MipLevels = 1;
