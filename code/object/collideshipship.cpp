@@ -296,12 +296,9 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 				mc.submodel_num = submodel;
 
 				if ( model_collide(&mc) ) {
-					if (mc.hit_dist < ship_ship_hit_info->hit_time ) {
+					if (mc.hit_dist < ship_ship_hit_info->hit_time &&
+							set_moving_hit_struct_info(ship_ship_hit_info, &mc, pm, pmi, flFrametime)) {
 						valid_hit_occured = 1;
-
-						// set up ship_ship_hit_info common
-						set_hit_struct_info(ship_ship_hit_info, &mc, true);
-						model_instance_local_to_global_point(&ship_ship_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
 
 						// set up ship_ship_hit_info for rotating submodel
 						if (!ship_ship_hit_info->edge_hit) {
@@ -336,7 +333,7 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 			if (mc.hit_dist < ship_ship_hit_info->hit_time) {
 				valid_hit_occured = 1;
 
-				set_hit_struct_info(ship_ship_hit_info, &mc, false);
+				set_hit_struct_info(ship_ship_hit_info, &mc);
 
 				// get collision normal if not edge hit
 				if (!ship_ship_hit_info->edge_hit) {
@@ -577,54 +574,8 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 		vel_heavy_m = vel_from_rotvel_heavy_m;
 	}
 
-	// if collision from rotating submodel of heavy obj, add in vel from rotvel of submodel
-	vec3d local_vel_from_submodel;
-
-	if (ship_ship_hit_info->submodel_move_hit) {
-		polymodel *pm;
-		polymodel_instance *pmi = NULL;
-		int model_instance_num = -1;
-
-		if (heavy->type == OBJ_SHIP) {
-			pm = model_get(heavy_sip->model_num);
-			model_instance_num = Ships[heavy->instance].model_instance_num;
-			pmi = model_get_instance(model_instance_num);
-		} else if (heavy->type == OBJ_ASTEROID) {
-			pm = model_get(Asteroid_info[Asteroids[heavy->instance].asteroid_type].subtypes[Asteroids[heavy->instance].asteroid_subtype].model_number);
-			model_instance_num = Asteroids[heavy->instance].model_instance_num;
-			pmi = model_get_instance(model_instance_num);
-		} else if (heavy->type == OBJ_DEBRIS) {
-			pm = model_get(Debris[heavy->instance].model_num);
-		} else if (heavy->type == OBJ_PROP) {
-			prop* propp = prop_id_lookup(heavy->instance);
-			pm = model_get(Prop_info[propp->prop_info_index].model_num);
-			model_instance_num = propp->model_instance_num;
-			pmi = model_get_instance(model_instance_num);
-		} else {
-			// we should have caught this already
-			Int3();
-			pm = NULL;
-		}
-		
-		//Previously, a side effect of moving submodel collision excluded turrets from imparting momentum to colliders
-		if ( pmi != nullptr && pm->submodel[ship_ship_hit_info->heavy_submodel_num].rotation_type != MOVEMENT_TYPE_TURRET) {
-			//Find the global movement of the position that hit the ship
-			vec3d last_frame_col_pos, col_pos;
-			model_instance_local_to_global_point(&last_frame_col_pos, &ship_ship_hit_info->hit_pos, pm, pmi, ship_ship_hit_info->heavy_submodel_num, &heavy->orient, &heavy->pos, true);
-			model_instance_local_to_global_point(&col_pos, &ship_ship_hit_info->hit_pos, pm, pmi, ship_ship_hit_info->heavy_submodel_num, &heavy->orient, &heavy->pos);
-
-			//Calculate the movement speed from that
-			vm_vec_sub(&local_vel_from_submodel, &col_pos, &last_frame_col_pos);
-
-			//By artificially inflating moving submodel collision speed by 20%, the chance to accidentally tunnel through fast (~100m/s) moving submodels is drastically reduced with only very little noticeable in-game change
-			vm_vec_scale2(&local_vel_from_submodel, 1.2f, flFrametime);
-		} else {
-			vm_vec_zero(&local_vel_from_submodel);
-		}
-	} else {
-		// didn't collide with submodel
-		vm_vec_zero(&local_vel_from_submodel);
-	}
+	// The winning moving hit snapshots its material velocity before collision callbacks.
+	const vec3d& local_vel_from_submodel = ship_ship_hit_info->moving_contact_velocity;
 
 	vm_vec_unrotate(&world_rotvel_light_m, &lighter->phys_info.rotvel, &lighter->orient);		// light's world rotvel before collision
 	vm_vec_cross(&vel_from_rotvel_light_m, &world_rotvel_light_m, &ship_ship_hit_info->r_light);	// light's velocity from rotvel before collision

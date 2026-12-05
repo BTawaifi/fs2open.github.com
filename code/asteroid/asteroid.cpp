@@ -1347,11 +1347,9 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 					mc.submodel_num = submodel;
 
 					if ( model_collide(&mc) ) {
-						if ( mc.hit_dist < asteroid_hit_info->hit_time ) {
+						if (mc.hit_dist < asteroid_hit_info->hit_time &&
+								set_moving_hit_struct_info(asteroid_hit_info, &mc, pm, pmi, flFrametime)) {
 							mc_ret_val = 1;
-
-							// set up asteroid_hit_info common
-							set_hit_struct_info(asteroid_hit_info, &mc, true);
 
 							// set up asteroid_hit_info for rotating submodel
 							if (!asteroid_hit_info->edge_hit) {
@@ -1386,7 +1384,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 				if (mc.hit_dist < asteroid_hit_info->hit_time) {
 					mc_ret_val = 1;
 
-					set_hit_struct_info(asteroid_hit_info, &mc, false);
+					set_hit_struct_info(asteroid_hit_info, &mc);
 
 					// get collision normal if not edge hit
 					if (!asteroid_hit_info->edge_hit) {
@@ -1415,7 +1413,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 		mc_ret_val = model_collide(&mc);
 
 		if (mc_ret_val) {
-			set_hit_struct_info(asteroid_hit_info, &mc, false);
+			set_hit_struct_info(asteroid_hit_info, &mc);
 
 			// set normal if not edge hit
 			if ( !asteroid_hit_info->edge_hit ) {

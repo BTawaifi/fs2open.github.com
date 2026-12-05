@@ -1059,12 +1059,9 @@ int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, co
 					mc.submodel_num = submodel;
 
 					if ( model_collide(&mc) ) {
-						if ( mc.hit_dist < debris_hit_info->hit_time ) {
+						if (mc.hit_dist < debris_hit_info->hit_time &&
+								set_moving_hit_struct_info(debris_hit_info, &mc, pm, pmi, flFrametime)) {
 							mc_ret_val = 1;
-
-							// set up debris_hit_info common
-							set_hit_struct_info(debris_hit_info, &mc, true);
-							model_instance_local_to_global_point(&debris_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
 
 							// set up debris_hit_info for rotating submodel
 							if (!debris_hit_info->edge_hit) {
@@ -1099,7 +1096,7 @@ int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, co
 				if (mc.hit_dist < debris_hit_info->hit_time) {
 					mc_ret_val = 1;
 
-					set_hit_struct_info(debris_hit_info, &mc, false);
+					set_hit_struct_info(debris_hit_info, &mc);
 
 					// get collision normal if not edge hit
 					if (!debris_hit_info->edge_hit) {
@@ -1129,7 +1126,7 @@ int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, co
 		mc_ret_val = model_collide(&mc);
 
 		if (mc_ret_val) {
-			set_hit_struct_info(debris_hit_info, &mc, false);
+			set_hit_struct_info(debris_hit_info, &mc);
 
 			// set normal if not edge hit
 			if ( !debris_hit_info->edge_hit ) {

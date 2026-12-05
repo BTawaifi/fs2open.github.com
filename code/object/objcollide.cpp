@@ -11,6 +11,7 @@
 #include "cmdline/cmdline.h"
 #include "globalincs/linklist.h"
 #include "io/timer.h"
+#include "model/model.h"
 #include "object/objcollide.h"
 #include "object/object.h"
 #include "object/objectdock.h"
@@ -22,6 +23,7 @@
 #include "utils/threading.h"
 
 #include <array>
+#include <cmath>
 #include <limits>
 
 
@@ -551,7 +553,7 @@ int collide_remove_weapons( )
 
 }
 
-void set_hit_struct_info(collision_info_struct *hit, mc_info *mc, bool submodel_move_hit)
+void set_hit_struct_info(collision_info_struct* hit, const mc_info* mc)
 {
 	hit->edge_hit = mc->edge_hit;
 	hit->hit_pos = mc->hit_point_world;
@@ -559,7 +561,49 @@ void set_hit_struct_info(collision_info_struct *hit, mc_info *mc, bool submodel_
 	hit->heavy_model_num = mc->model_num;
 	hit->heavy_submodel_num = mc->hit_submodel;
 
-	hit->submodel_move_hit = submodel_move_hit;
+	hit->moving_contact_velocity = vmd_zero_vector;
+}
+
+bool set_moving_hit_struct_info(collision_info_struct* hit, const mc_info* mc, const polymodel* pm,
+	const polymodel_instance* pmi, float frame_time)
+{
+	const int submodel = mc->hit_submodel;
+	if (pm == nullptr || pmi == nullptr || submodel < 0 || submodel >= pm->n_models ||
+			!std::isfinite(mc->hit_dist) || !is_valid_vec(&mc->hit_point)) {
+		return false;
+	}
+
+	// The moving MC_SUBMODEL query reports a material point in the hit submodel's local frame.
+	// Compute its heavy-relative world position and velocity before any collision callback can change the pose.
+	const matrix* orient = &hit->heavy->orient;
+	vec3d current_hit_pos;
+	model_instance_local_to_global_point(&current_hit_pos, &mc->hit_point, pm, pmi, submodel, orient, &vmd_zero_vector);
+	if (!is_valid_vec(&current_hit_pos)) {
+		return false;
+	}
+
+	set_hit_struct_info(hit, mc);
+	hit->hit_pos = current_hit_pos;
+
+	// Turrets historically do not contribute collision momentum.
+	if (pm->submodel[submodel].rotation_type == MOVEMENT_TYPE_TURRET ||
+			!std::isfinite(frame_time) || !(frame_time > 0.0f)) {
+		return true;
+	}
+
+	vec3d last_hit_pos;
+	// Hold the object basis and center fixed: its rotation/translation is handled by the caller.
+	model_instance_local_to_global_point(&last_hit_pos, &mc->hit_point, pm, pmi, submodel, orient, &vmd_zero_vector, true);
+	if (is_valid_vec(&last_hit_pos)) {
+		vec3d velocity;
+		vm_vec_sub(&velocity, &current_hit_pos, &last_hit_pos);
+		// Preserve the historic 20% movement inflation for fast-moving submodels.
+		vm_vec_scale2(&velocity, 1.2f, frame_time);
+		if (is_valid_vec(&velocity)) {
+			hit->moving_contact_velocity = velocity;
+		}
+	}
+	return true;
 }
 
 //Previously, this was done with 
@@ -569,6 +613,7 @@ void init_collision_info_struct(collision_info_struct *cis)
 {
 	memset(cis, -1, sizeof(collision_info_struct));
 	cis->is_landing = false;
+	cis->moving_contact_velocity = vmd_zero_vector;
 }
 
 void obj_add_collider(int obj_index)
