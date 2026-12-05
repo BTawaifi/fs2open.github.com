@@ -545,10 +545,24 @@ void model_draw_list::set_light_filter(const vec3d *pos, float rad)
 
 void model_draw_list::add_buffer_draw(const model_material *render_material, const indexed_vertex_source *vert_src, const vertex_buffer *buffer, size_t texi, uint tmap_flags)
 {
+	add_buffer_draw_impl(render_material, vert_src, buffer, texi, tmap_flags, true);
+}
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+void model_draw_list::addExplicitPreviewDraw(const model_material& material, const indexed_vertex_source& source,
+	const vertex_buffer& mesh, size_t group)
+{
+	add_buffer_draw_impl(&material, &source, &mesh, group, 0, false);
+}
+#endif
+
+void model_draw_list::add_buffer_draw_impl(const model_material* render_material, const indexed_vertex_source* vert_src,
+	const vertex_buffer* buffer, size_t texi, uint tmap_flags, bool apply_scene_policy)
+{
 	queued_buffer_draw draw_data;
 	draw_data.render_material = *render_material;
 
-	{
+	if (apply_scene_policy) {
 		auto possibly_deferred = draw_data.render_material.get_depth_mode() == ZBUFFER_TYPE_FULL
 			&& gr_is_capable(gr_capability::CAPABILITY_DEFERRED_LIGHTING) && light_deferred_enabled();
 
@@ -646,6 +660,43 @@ void model_draw_list::init()
 		}	
 	}
 }
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+bool model_draw_list::visitPreparedModelDraws(const PreparedModelVisitor& visitor)
+{
+	return visitor && visitIndexedPreparedModelDraws([&](std::size_t, const queued_buffer_draw& draw,
+		const graphics::model_uniform_data& constants) { return visitor(draw, constants); });
+}
+
+bool model_draw_list::visitIndexedPreparedModelDraws(const IndexedPreparedModelVisitor& visitor)
+{
+	if (!visitor || !_initialized || !_dataBuffer.isCurrent() || _keys.empty() ||
+		_warpDrawCount || !Arcs.empty() || !Insignias.empty() || !Outlines.empty()) {
+		return false;
+	}
+	auto& aligner = _dataBuffer.aligner();
+	if (_keys.size() != _elements.size() || _keys.size() != aligner.getNumElements()) {
+		return false;
+	}
+	for (std::size_t ordinal = 0; ordinal < _keys.size(); ++ordinal) {
+		const int key = _keys[ordinal];
+		if (key < 0 || static_cast<std::size_t>(key) >= _elements.size()) {
+			return false;
+		}
+		const auto& draw = _elements[key];
+		// The stock builder writes uniforms by sorted ordinal, not by
+		// _elements index. Check that the compiled draw still names it.
+		if (draw.warp_buffer_offset != INVALID_SIZE ||
+			draw.uniform_buffer_offset != _dataBuffer.getAlignerElementOffset(ordinal)) {
+			return false;
+		}
+		if (!visitor(static_cast<std::size_t>(key), draw, *aligner.getTypedElement<graphics::model_uniform_data>(ordinal))) {
+			return false;
+		}
+	}
+	return true;
+}
+#endif
 
 void model_draw_list::render_all(gr_zbuffer_type depth_mode)
 {
@@ -1587,6 +1638,19 @@ static void push_object_transform(model_draw_list* scene, int objnum, const vec3
 	scene->push_transform(pos, orient, at_object_pos ? &objp->last_pos : pos, at_object_pos ? &objp->last_orient : orient);
 }
 
+static void set_temporal_world_identity(model_material& material, int objnum, int modelNum,
+	const vec3d* pos, const matrix* orient)
+{
+	if (gr_screen.mode == GraphicsAPI::Direct3D12 && Gr_motion_vectors_active && objnum >= 0 && objnum < MAX_OBJECTS) {
+		const auto& obj = Objects[objnum];
+		// Preview/cockpit copies and synthetic placements do not share
+		// the object's world pose, even if tagged with its object number.
+		if (&obj.pos == pos && &obj.orient == orient) {
+			material.set_temporal_identity(obj.signature, modelNum);
+		}
+	}
+}
+
 void submodel_render_queue(const model_render_params *render_info, model_draw_list *scene, const polymodel *pm, const polymodel_instance *pmi, int submodel_num, const matrix *orient, const vec3d *pos)
 {
 	Assert(!pmi || pm->id == pmi->model_num);
@@ -1636,6 +1700,7 @@ void submodel_render_queue(const model_render_params *render_info, model_draw_li
 
 	//set to true since D3d and OGL need the api matrices set
 	push_object_transform(scene, render_info->get_object_number(), pos, orient);
+	set_temporal_world_identity(rendering_material, render_info->get_object_number(), pm->id, pos, orient);
 	rendering_material.set_velocity_output(true);
 
 	
@@ -3042,6 +3107,7 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 	}
 
 	push_object_transform(scene, objnum, pos, orient);
+	set_temporal_world_identity(rendering_material, objnum, model_num, pos, orient);
 
 	// The skybox moves with the camera, so its pixels are better served by camera reprojection at the far plane.
 	rendering_material.set_velocity_output(model_num != Nmodel_num);
@@ -3136,7 +3202,11 @@ void model_render_queue(const model_render_params* interp, model_draw_list* scen
 
 	rendering_material.set_depth_bias(0);
 
-	if ( !(model_flags & MR_NO_BATCH) && pm->flags & PM_FLAG_BATCHED
+	if (
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+		!scene->privatePreviewUnbatched() &&
+#endif
+		!(model_flags & MR_NO_BATCH) && pm->flags & PM_FLAG_BATCHED
 		&& !(is_outlines_only || is_outlines_only_htl) ) {
 		// always set batched rendering on if supported
 		tmap_flags |= TMAP_FLAG_BATCH_TRANSFORMS;

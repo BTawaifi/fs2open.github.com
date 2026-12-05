@@ -69,7 +69,7 @@ def main():
         "release_blockers": [
             "Private game ownership is deliberately gated. The diagnostic does not run normal game initialization or prove ordinary exit.",
             "Explicit assignments do not prove active options, native output, or full material or mod parity.",
-            "Private profile permits SDR, deferred lighting, FXAA and optional raster CSM; rejects HDR10, FSR, native-scale HUD, SMAA, MSAA and raytraced shadows. Stock RGBA8 volumetric nebulae are enabled in the private profile; native mission validation remains pending.",
+            "Private profile permits SDR, allows forward or deferred lighting with or without post-processing, and supports FXAA and optional raster CSM. Hardware HDR10 is an explicit validation-only flag, not a game option. FSR, native-scale HUD, SMAA, MSAA and raytraced shadows remain gated. Stock RGBA8 volumetric nebulae are enabled in the private profile; native mission validation remains pending.",
             "Native stock S3TC (BC1/2/3) and BPTC (BC7) depend on sampled 2D/cube and mip support on the actual device. DX10 array/volume aliases are rejected.",
             "Ordinary game loop, loaded stock and mod missions, Alcubierre gameplay and physical GPU are unverified.",
         ],

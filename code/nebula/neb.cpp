@@ -1139,6 +1139,15 @@ void neb2_pre_render(camid cid)
 		return;
 	}
 
+#ifndef NEB2_THUMBNAIL
+	// The old POF thumbnail has no consumer in ordinary builds. Native
+	// DX12 would otherwise open desktop composition before the world pass
+	// (or try a synchronous display readback inside the world pass).
+	if (gr_screen.mode == GraphicsAPI::Direct3D12) {
+		return;
+	}
+#endif
+
 	// set the view clip
 	gr_screen.clip_width = this_esize;
 	gr_screen.clip_height = this_esize;

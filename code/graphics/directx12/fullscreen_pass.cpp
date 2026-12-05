@@ -9,10 +9,14 @@ constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 0, 1},
 };
 
-ShaderLayout makeFullscreenLayout(ID3D12Device* device, bool constants, bool depth)
+ShaderLayout makeFullscreenLayout(ID3D12Device* device, bool constants, bool depth, UINT sources)
 {
+	if (sources < 1 || sources > 3 || (depth && sources != 1)) {
+		throw std::invalid_argument("Invalid D3D12 fullscreen source descriptor count");
+	}
 	std::vector<ShaderLayout::Register> registers(std::begin(Registers),
 		std::end(Registers) - (constants ? 0 : 1));
+	registers[0].count = registers[1].count = sources;
 	if (depth) {
 		registers.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 128, 1});
 		registers.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 128, 1});
@@ -23,13 +27,20 @@ ShaderLayout makeFullscreenLayout(ID3D12Device* device, bool constants, bool dep
 } // namespace
 
 FullscreenPass::FullscreenPass(ID3D12Device* device, DXGI_FORMAT destinationFormat, UINT constantBytes,
-	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel, D3D12_SRV_DIMENSION sourceDimension, bool additive, bool usesSceneDepth)
+	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel, D3D12_SRV_DIMENSION sourceDimension, bool additive,
+	bool usesSceneDepth, bool pointSampleSource, UINT contiguousSources, UINT destinationSamples, bool normalizedIndependentDepth)
 	: _device(device), _constantBytes(constantBytes), _destinationFormat(destinationFormat),
-	  _sourceDimension(sourceDimension), _usesSceneDepth(usesSceneDepth),
-	  _layout(makeFullscreenLayout(device, constantBytes != 0, usesSceneDepth))
+	  _sourceDimension(sourceDimension), _usesSceneDepth(usesSceneDepth), _pointSampleSource(pointSampleSource),
+	  _normalizedIndependentDepth(normalizedIndependentDepth),
+	  _contiguousSources(contiguousSources), _destinationSamples(destinationSamples),
+	  _layout(makeFullscreenLayout(device, constantBytes != 0, usesSceneDepth, contiguousSources))
 {
 	if (_constantBytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16 || destinationFormat == DXGI_FORMAT_UNKNOWN ||
+		(normalizedIndependentDepth && (!usesSceneDepth || !pointSampleSource || contiguousSources != 1)) ||
 		(_sourceDimension != D3D12_SRV_DIMENSION_TEXTURE2D && _sourceDimension != D3D12_SRV_DIMENSION_TEXTURECUBE) ||
+		(contiguousSources > 1 && _sourceDimension != D3D12_SRV_DIMENSION_TEXTURE2D) ||
+		(destinationSamples != 1 && ((destinationSamples != 4 && destinationSamples != 8 && destinationSamples != 16) ||
+			additive || usesSceneDepth || contiguousSources != 1 || _sourceDimension != D3D12_SRV_DIMENSION_TEXTURE2D)) ||
 		!vertex.pShaderBytecode || !vertex.BytecodeLength || !pixel.pShaderBytecode || !pixel.BytecodeLength) {
 		throw std::invalid_argument("Invalid D3D12 fullscreen shader contract");
 	}
@@ -41,6 +52,7 @@ FullscreenPass::FullscreenPass(ID3D12Device* device, DXGI_FORMAT destinationForm
 	pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
 	pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 	pso.RasterizerState.DepthClipEnable = TRUE;
+	pso.RasterizerState.MultisampleEnable = _destinationSamples > 1;
 	pso.DepthStencilState.DepthEnable = FALSE;
 	pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
 	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
@@ -55,7 +67,7 @@ FullscreenPass::FullscreenPass(ID3D12Device* device, DXGI_FORMAT destinationForm
 	color.LogicOp = D3D12_LOGIC_OP_NOOP;
 	color.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 	pso.SampleMask = UINT_MAX;
-	pso.SampleDesc.Count = 1;
+	pso.SampleDesc.Count = _destinationSamples;
 	pso.NumRenderTargets = 1;
 	pso.RTVFormats[0] = destinationFormat;
 	check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(_pipeline.GetAddressOf())),
@@ -65,38 +77,62 @@ FullscreenPass::FullscreenPass(ID3D12Device* device, DXGI_FORMAT destinationForm
 void FullscreenPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const Target& target, const Source& source, const void* constants, const Source* depth) const
 {
-	if (!list || !target.image || !source.image || target.image == source.image ||
+	record(list, descriptors, upload, target, &source, 1, constants, depth);
+}
+
+void FullscreenPass::drawSources(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const Target& target, const Source* sources, UINT count, const void* constants) const
+{
+	record(list, descriptors, upload, target, sources, count, constants, nullptr);
+}
+
+void FullscreenPass::record(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const Target& target, const Source* sources, UINT count, const void* constants, const Source* depth) const
+{
+	if (!list || !target.image || !sources || count != _contiguousSources ||
 		!target.color.ptr || !target.width || !target.height ||
 		target.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || target.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
 		static_cast<bool>(_constantBytes) != static_cast<bool>(constants) || _usesSceneDepth != (depth != nullptr)) {
 		throw std::invalid_argument("Invalid D3D12 fullscreen pass targets or constants");
 	}
 	const auto output = target.image->GetDesc();
-	const auto input = source.image->GetDesc();
 	if (output.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || output.Format != _destinationFormat ||
-		output.SampleDesc.Count != 1 || target.width > output.Width || target.height > output.Height ||
-		input.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || input.SampleDesc.Count != 1 ||
-		source.view.ViewDimension != _sourceDimension ||
-		(_sourceDimension == D3D12_SRV_DIMENSION_TEXTURECUBE && (input.DepthOrArraySize != 6 || input.Width != input.Height)) ||
-		source.view.Format == DXGI_FORMAT_UNKNOWN) {
-		throw std::invalid_argument("Fullscreen pass requires compatible, single-sample texture views");
+		output.SampleDesc.Count != _destinationSamples || (_destinationSamples > 1 && output.SampleDesc.Quality != 0) ||
+		target.width > output.Width || target.height > output.Height) {
+		throw std::invalid_argument("Fullscreen pass requires a compatible output format and sample count");
+	}
+	for (UINT n = 0; n < count; ++n) {
+		const auto& source = sources[n];
+		if (!source.image || target.image == source.image) {
+			throw std::invalid_argument("Fullscreen input is absent or aliases the output");
+		}
+		const auto input = source.image->GetDesc();
+		if (input.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || input.SampleDesc.Count != 1 ||
+			source.view.ViewDimension != _sourceDimension ||
+			(_sourceDimension == D3D12_SRV_DIMENSION_TEXTURECUBE && (input.DepthOrArraySize != 6 || input.Width != input.Height)) ||
+			source.view.Format == DXGI_FORMAT_UNKNOWN) {
+			throw std::invalid_argument("Fullscreen pass requires compatible, single-sample texture views");
+		}
 	}
 	if (depth && (!depth->image || depth->image == target.image ||
 		depth->view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D || depth->view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
-		depth->image->GetDesc().Width != target.width || depth->image->GetDesc().Height != target.height ||
+		(!_normalizedIndependentDepth &&
+			(depth->image->GetDesc().Width != target.width || depth->image->GetDesc().Height != target.height)) ||
 		depth->image->GetDesc().SampleDesc.Count != 1)) {
 		throw std::invalid_argument("D3D12 fullscreen depth source disagrees with the target");
 	}
 	const auto tables = _layout.reserve(descriptors);
-	_device->CreateShaderResourceView(source.image, &source.view,
-		_layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32));
 	D3D12_SAMPLER_DESC sampler{};
-	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+	sampler.Filter = _pointSampleSource ? D3D12_FILTER_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
 	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
 	sampler.MaxAnisotropy = 1;
 	sampler.MaxLOD = D3D12_FLOAT32_MAX;
-	_device->CreateSampler(&sampler, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32));
+	for (UINT n = 0; n < count; ++n) {
+		_device->CreateShaderResourceView(sources[n].image, &sources[n].view,
+			_layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32 + n));
+		_device->CreateSampler(&sampler, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32 + n));
+	}
 	if (depth) {
 		// Exact full-size pixel centers do not need depth filtering.
 		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;

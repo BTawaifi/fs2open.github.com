@@ -3,6 +3,8 @@
 #include "graphics/2d.h"
 #include "render/3d.h"
 
+#include <cstdint>
+
 namespace graphics {
 struct velocity_camera_data;
 }
@@ -20,6 +22,9 @@ extern bool Gr_motion_vectors_active;
 
 // Records the current view and projection as the main scene's camera, once per rendered scene.
 void gr_capture_scene_camera();
+void gr_get_scene_sky_projection(matrix4* view_proj);
+// Changes when the world camera for the active eye is captured; compare for equality only.
+std::uint64_t gr_scene_camera_capture_serial();
 // The cockpit has its own near plane, FOV and frame, so draws between these use a separate camera. It's drawn around the
 // origin at offsets that turn with the ship and move with its sway, so the camera needs both, and the orientation last frame.
 void gr_begin_cockpit_camera(const matrix* ship_orient, const matrix* ship_last_orient, const vec3d* sway);

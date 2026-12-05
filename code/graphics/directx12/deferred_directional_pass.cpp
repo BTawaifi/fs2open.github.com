@@ -26,6 +26,11 @@ constexpr ShaderLayout::Register ShadowLayout[]{
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 224, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 224, 1},
 };
+constexpr ShaderLayout::Register RayLayout[]{
+	Layout[0], Layout[1], Layout[2],
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 64, 1},
+};
+
 using Cascades = DeferredDirectionalShadow::CascadeConstants;
 static_assert(sizeof(Cascades) == 720 && offsetof(Cascades, projections) == 112 &&
 	offsetof(Cascades, distances) == 624 && offsetof(Cascades, smoothness) == 656 && offsetof(Cascades, penumbra) == 688);
@@ -172,6 +177,21 @@ void DeferredDirectionalPass::draw(ID3D12GraphicsCommandList* list, FrameDescrip
 	const SceneTargets::DeferredLightingViews& target, const vec3d& diffuseRgb,
 	const vec3d& viewDirectionToLight, float nearPlane, const DeferredDirectionalShadow* shadow) const
 {
+	drawInternal(list, descriptors, upload, target, diffuseRgb, viewDirectionToLight, nearPlane, shadow, nullptr);
+}
+
+void DeferredDirectionalPass::drawRayTraced(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const SceneTargets::DeferredLightingViews& target, const vec3d& diffuseRgb,
+	const vec3d& viewDirectionToLight, float nearPlane, const SceneTargets::SampledColor& visibility) const
+{
+	drawInternal(list, descriptors, upload, target, diffuseRgb, viewDirectionToLight, nearPlane, nullptr, &visibility);
+}
+
+void DeferredDirectionalPass::drawInternal(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const SceneTargets::DeferredLightingViews& target, const vec3d& diffuseRgb,
+	const vec3d& viewDirectionToLight, float nearPlane, const DeferredDirectionalShadow* shadow,
+	const SceneTargets::SampledColor* visibility) const
+{
 	const auto squaredLength = vm_vec_mag_squared(&viewDirectionToLight);
 	if (!list || !target.composite || !target.output.ptr || !target.width || !target.height ||
 		!std::isfinite(nearPlane) || nearPlane <= 0 ||
@@ -218,7 +238,29 @@ void DeferredDirectionalPass::draw(ID3D12GraphicsCommandList* list, FrameDescrip
 		light.enable_shadows = 1;
 		global.inv_view_matrix = shadow->inverseView;
 	}
-	const auto& layout = shadow ? *_shadowLayout : _layout;
+	if (visibility) {
+		const auto& view = visibility->view;
+		if (!matchesTarget(visibility->image, DXGI_FORMAT_R32_FLOAT) || visibility->image == target.composite ||
+			view.Format != DXGI_FORMAT_R32_FLOAT || view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+			view.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
+			view.Texture2D.MostDetailedMip || view.Texture2D.MipLevels != 1 || view.Texture2D.PlaneSlice ||
+			view.Texture2D.ResourceMinLODClamp != 0) {
+			throw std::invalid_argument("D3D12 directional ray shadow requires same-size single-layer R32_FLOAT visibility");
+		}
+		Microsoft::WRL::ComPtr<IUnknown> sourceDevice, drawDevice;
+		check(visibility->image->GetDevice(IID_PPV_ARGS(&sourceDevice)), "Identify D3D12 ray visibility device");
+		check(_device->QueryInterface(IID_PPV_ARGS(&drawDevice)), "Identify D3D12 deferred light device");
+		if (sourceDevice.Get() != drawDevice.Get()) {
+			throw std::invalid_argument("D3D12 ray visibility belongs to a different device");
+		}
+		if (!_rayPipeline) {
+			auto layout = std::make_unique<ShaderLayout>(_device.Get(), RayLayout, std::size(RayLayout));
+			_rayPipeline = createDirectional(_device.Get(), *layout, StockShader::DeferredDirectionalRayVisibility);
+			_rayLayout = std::move(layout);
+		}
+		light.enable_shadows = 1;
+	}
+	const auto& layout = visibility ? *_rayLayout : (shadow ? *_shadowLayout : _layout);
 	const auto tables = layout.reserve(descriptors);
 	const auto slot = [&](D3D12_DESCRIPTOR_RANGE_TYPE kind, UINT space, UINT reg) {
 		return layout.cpuSlot(tables, kind, space, reg);
@@ -233,6 +275,13 @@ void DeferredDirectionalPass::draw(ID3D12GraphicsCommandList* list, FrameDescrip
 			const auto sampler = reg == 64 ? ShadowCascades::comparisonSampler() : ShadowCascades::rawSampler();
 			_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, reg));
 		}
+	}
+	if (visibility) {
+		upload.retain(visibility->image);
+		upload.retain(_rayPipeline.Get());
+		upload.retain(layout.signature());
+		_device->CreateShaderResourceView(visibility->image, &visibility->view,
+			slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 64));
 	}
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 0), &light, sizeof(light));
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 1), &global, sizeof(global));
@@ -255,7 +304,7 @@ void DeferredDirectionalPass::draw(ID3D12GraphicsCommandList* list, FrameDescrip
 	list->OMSetRenderTargets(1, &target.output, FALSE, nullptr);
 	list->RSSetViewports(1, &viewport);
 	list->RSSetScissorRects(1, &rect);
-	list->SetPipelineState(shadow ? _shadowPipeline.Get() : _pipeline.Get());
+	list->SetPipelineState(visibility ? _rayPipeline.Get() : (shadow ? _shadowPipeline.Get() : _pipeline.Get()));
 	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	list->DrawInstanced(3, 1, 0, 0);
 }

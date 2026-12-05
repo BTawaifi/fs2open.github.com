@@ -1,12 +1,13 @@
 # Whole-engine Direct3D 12 acceptance
 
-**Status: in development, not a selectable game renderer.** The isolated
-native Win32 and shader probes exercise prerequisites only. The goal is a
+**Status: experimental desktop renderer in Windows validation builds only.**
+The existing default is unchanged; there is no release-ready DX12 build.
+Standalone WARP, cross-compilation and shader probes exercise prerequisites only. The goal is a
 complete renderer for the existing Windows game, not a separate warp renderer.
 Physics, missions, multiplayer simulation, and scripting remain common code.
 
 Run `python3 tools/directx12/backend_contract.py` to derive the current surface
-from `code/graphics/2d.h`. This base has 107 renderer hooks. The optional
+from `code/graphics/2d.h`. Read the current count from that tool. The optional
 `--backend` argument takes implementation paths and fails for missing or
 obvious stub assignments. It is a guard against incomplete wiring, not proof
 that an assigned implementation is correct. For perspective, the current
@@ -44,7 +45,9 @@ copy those as working DX12 features.
   then verify output parity against the game. State transitions, resource
   ownership and in-flight lifetime have to be designed for D3D12, not removed.
 
-## Native implementation checkpoint
+## Native implementation history
+
+The entries below describe the scope and limitations at each earlier checkpoint.
 
 The stock default-material primitive hook now has a native implementation:
 shared color/texture/clip/depth/stencil state, native uploaded buffers and
@@ -331,6 +334,25 @@ private launch, since an ordinary game session can write pilot and settings
 data. Do not enable VR, editor windows, HDR10, or unimplemented upscalers in
 the stock test profile. The private menu offers only None and FXAA for
 post-process anti-aliasing, and hides MSAA, HDR and raytraced-shadow controls.
+
+Stock lightshafts use the audited shader, sample current world and completed
+cockpit depth, and run after FXAA and before stock table effects. A new scene
+cannot borrow a previous cockpit mask. The linked Windows probe covers those
+paths but is separate from real stock mission visuals.
+
+The HDR10 viewport encoder has a separate opt-in hardware entry point:
+`-dx12 -dx12_dev_hdr10 -hdr 200,1000`. It requires successful output
+negotiation, does not enable the regular HDR menu, and is not native test
+evidence. The following optional paths do not change the shipping renderer or its
+default settings. See [README.md](README.md) for invocation details.
+
+| Area | What the current source supports | What remains unverified or unsupported |
+| --- | --- | --- |
+| HDR10 | Hardware-only explicit desktop path; distinct SDR screenshot and packed PQ readbacks in the linked probe. | Physical HDR output, display transitions, stock gameplay and normal HDR option. |
+| SMAA | Opt-in desktop Low, Medium, High and Ultra using audited shader pairs and stock lookup textures. | Native visual/reference comparisons for the linked presets and normal menu support. |
+| Ray queries | Explicit deferred first-sun and finite point/cone/tube receiver paths; each local receiver is opt-in and ineligible lights use ordinary shading. Added private ambient/IBL AO and inline rays for a narrow first-sun forward model path. | Native/game parity and positive forward coverage. |
+| FSR | Opt-in AMD SDK dispatch and a controlled actual mission path for opaque authored-motion models, including an ambient/directional-only deferred profile, scaled depth and native-resolution HUD. Incompatible preflight cases use the native spatial path. | Native AMD run, complete stock and Alcubierre history/coverage, normal gameplay/setting. |
+| OpenXR | Private headset probe, loaded briefing preview and controlled authored mission preview, with static batched desktop LOD capture and a once-rendered timer overlay. | Native headset run, general mission world, cockpit and HUD coverage, controller/mirror parity, and desktop pacing with a stalled runtime. |
 
 The current-frame PNG callback can capture an active RGBA8 2D target or
 desktop composition without presenting. It does not substitute an earlier

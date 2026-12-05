@@ -28,6 +28,8 @@ public:
 		// Stock bitmap targets use a positive Vulkan viewport with the
 		// Y-up RTT projection. Emulate that sign in D3D clip space.
 		bool flipClipY = false;
+		D3D12_CPU_DESCRIPTOR_HANDLE hudCoverage{};
+		std::array<float, 2> rasterJitterUv{};
 	};
 	struct Request {
 		const material& state;
@@ -48,7 +50,8 @@ public:
 	};
 
 	DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
-		ShaderFamily family = ShaderFamily::Default);
+		ShaderFamily family = ShaderFamily::Default, D3D12_SHADER_BYTECODE hudPixel = {});
+	bool prepareHudCoverage(const Target& target, const Request& draw) noexcept;
 	void draw(ID3D12GraphicsCommandList* list, BufferStore& buffers, FrameUpload& upload,
 		FrameDescriptors& descriptors, const Target& target, const Request& draw);
 
@@ -57,7 +60,7 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	ShaderLayout _layout;
 	ShaderFamily _family;
-	std::vector<std::uint8_t> _vertex, _pixel;
+	std::vector<std::uint8_t> _vertex, _pixel, _hudPixel;
 	std::map<std::vector<int64_t>, Microsoft::WRL::ComPtr<ID3D12PipelineState>> _pipelines;
 };
 

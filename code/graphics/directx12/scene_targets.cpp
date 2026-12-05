@@ -1,6 +1,7 @@
 #include "scene_targets.h"
 #include "fullscreen_pass.h"
 #include "shader_pack.h"
+#include "stock_msaa_resolve.h"
 
 #include <algorithm>
 #include <iterator>
@@ -9,6 +10,7 @@ namespace graphics::directx12 {
 namespace {
 
 constexpr DXGI_FORMAT Hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr std::array<float, 4> MotionClear{1000, 0, 0, 0};
 constexpr DXGI_FORMAT DepthResource = DXGI_FORMAT_R24G8_TYPELESS;
 constexpr DXGI_FORMAT DepthSample = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
 constexpr auto SamplingState = static_cast<D3D12_RESOURCE_STATES>(
@@ -151,7 +153,7 @@ struct SceneTargets::LensSnapshot {
 	UINT levels = 1;
 };
 
-SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
+SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height, bool geometryMotion)
 	: _device(device), _width(width), _height(height)
 {
 	if (!device || !width || !height) {
@@ -160,7 +162,7 @@ SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
 
 	D3D12_DESCRIPTOR_HEAP_DESC desc{};
 	desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-	desc.NumDescriptors = ColorCount;
+	desc.NumDescriptors = ColorCount + (geometryMotion ? 1 : 0);
 	check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(_rtvs.GetAddressOf())), "Create D3D12 scene color descriptor heap");
 	desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
 	desc.NumDescriptors = 4;
@@ -185,6 +187,17 @@ SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
 		_colorHandles[i] = rtv;
 	}
 
+	if (geometryMotion) {
+		const auto attachment = texture(width, height, Hdr, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		D3D12_CLEAR_VALUE clear{};
+		clear.Format = Hdr;
+		std::copy(MotionClear.begin(), MotionClear.end(), clear.Color);
+		check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &attachment, SamplingState, &clear,
+			IID_PPV_ARGS(_geometryMotion.GetAddressOf())), "Allocate D3D12 scene geometry motion");
+		_motionHandle = rtv;
+		device->CreateRenderTargetView(_geometryMotion.Get(), nullptr, _motionHandle);
+	}
+
 	const auto depth = texture(width, height, DepthResource, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
 	D3D12_CLEAR_VALUE depthClear{};
 	depthClear.Format = DepthFormat;
@@ -204,10 +217,26 @@ SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
 
 SceneTargets::~SceneTargets() = default;
 
-void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear)
+void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear, FrameUpload* upload)
 {
 	if (_active || !list) {
 		throw std::logic_error("Cannot start a second D3D12 scene geometry pass");
+	}
+	if (_geometryMotion) {
+		if (!clear || !upload) {
+			throw std::invalid_argument("Native motion requires a cleared scene and active upload slot");
+		}
+		auto ticket = upload->ticket();
+		if (upload->owns(_motionTicket)) {
+			throw std::logic_error("Native geometry motion allows one cleared scene per recording segment");
+		}
+		upload->retain(_geometryMotion.Get());
+		upload->retain(_depth.Get());
+		_motionTicket = std::move(ticket);
+		_motionList = list;
+		const auto barrier = transition(_geometryMotion.Get(), SamplingState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		list->ResourceBarrier(1, &barrier);
+		list->ClearRenderTargetView(_motionHandle, MotionClear.data(), 0, nullptr);
 	}
 	std::array<D3D12_RESOURCE_BARRIER, ColorCount + 1> barriers{};
 	for (UINT i = 0; i < ColorCount; ++i) {
@@ -215,7 +244,7 @@ void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear)
 	}
 	barriers.back() = transition(_depth.Get(), SamplingState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-	list->OMSetRenderTargets(ColorCount, _colorHandles.data(), FALSE, &_depthHandle);
+
 	if (clear) {
 		for (UINT i = 0; i < ColorCount; ++i) {
 			list->ClearRenderTargetView(_colorHandles[i], Defaults[i].data(), 0, nullptr);
@@ -223,10 +252,13 @@ void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear)
 		list->ClearDepthStencilView(_depthHandle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
 	}
 	_active = list;
+	_temporalParticles = false;
 	_phase = Phase::Forward;
+	_msaaWorldAllowed = clear && !_geometryMotion;
 	_deferredFinished = false;
-	_cockpitDepthActive = _worldDeferredFinished = _worldPositionOverwritten = false;
+	_cockpitDepthActive = _cockpitDepthFinished = _worldDeferredFinished = _worldPositionOverwritten = false;
 	_effectReady = _modelEffectReady = _lensReady = _particleDepthReading = _particleReadsPosition = false;
+	restoreGeometryTargets(list);
 }
 
 void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
@@ -242,16 +274,32 @@ void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
 	}
 	barriers.back() = transition(_depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+	if (_geometryMotion) {
+		const auto barrier = transition(_geometryMotion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, SamplingState);
+		list->ResourceBarrier(1, &barrier);
+	}
+	if (_temporalParticles) {
+		const D3D12_RESOURCE_BARRIER masks[]{
+			transition(_particleMasks[0].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, SamplingState),
+			transition(_particleMasks[1].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, SamplingState)};
+		list->ResourceBarrier(2, masks);
+	}
+
 	_active = nullptr;
 	_effectReady = _modelEffectReady = _lensReady = false;
 }
 
 void SceneTargets::abandonGeometry() noexcept
 {
+	_temporalParticles = false;
+	_msaaTicket.reset();
+	_msaaWorldAllowed = false;
+	_motionTicket.reset();
+	_motionList = nullptr;
 	_active = nullptr;
 	_phase = Phase::Forward;
 	_deferredFinished = false;
-	_cockpitDepthActive = _worldDeferredFinished = _worldPositionOverwritten = false;
+	_cockpitDepthActive = _cockpitDepthFinished = _worldDeferredFinished = _worldPositionOverwritten = false;
 	_effectReady = _modelEffectReady = _lensReady = _particleDepthReading = _particleReadsPosition = false;
 }
 
@@ -319,6 +367,7 @@ void SceneTargets::endCockpitDepth(ID3D12GraphicsCommandList* list)
 	const auto barrier = transition(_cockpitDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
 	list->ResourceBarrier(1, &barrier);
 	_cockpitDepthActive = false;
+	_cockpitDepthFinished = true;
 	_deferredFinished = _worldDeferredFinished;
 	_worldDeferredFinished = false;
 	restoreGeometryTargets(list);
@@ -379,8 +428,7 @@ void SceneTargets::beginDeferredGeometry(ID3D12GraphicsCommandList* list, bool c
 		transition(emissive, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
 	};
 	list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
-	const auto depth = activeDepthHandle();
-	list->OMSetRenderTargets(DeferredOutputCount, _colorHandles.data(), FALSE, &depth);
+	bindDeferredGeometryTargets(list);
 	if (clearNonColor) {
 		// Like the stock single-sample pass, preserve incoming emissive
 		// and depth; only the optional G-buffer channels are reset here.
@@ -392,10 +440,56 @@ void SceneTargets::beginDeferredGeometry(ID3D12GraphicsCommandList* list, bool c
 	_phase = Phase::DeferredGeometry;
 }
 
+void SceneTargets::beginMsaaDeferredGeometry(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const StockMsaaResolve& resolve)
+{
+	requirePhase(list, Phase::Forward);
+	if (!_msaaWorldAllowed || _cockpitDepthActive || _deferredFinished || _effectReady || _lensReady ||
+		(_msaa && _msaa->samples() != resolve.sampleCount())) {
+		throw std::logic_error("DX12 MSAA requires a fresh cleared world scene, no motion, and a stable sample count");
+	}
+	if (!_msaa) {
+		const auto copy = embeddedStockShader(StockShader::SceneCopy);
+		if (!copy) {
+			throw std::runtime_error("DX12 MSAA background seed requires audited stock scene-copy shaders");
+		}
+		_msaa = std::make_unique<StockMsaaGBuffer>(_device.Get(), _width, _height, resolve.sampleCount(), copy.vertex, copy.pixel);
+	}
+	const auto background = describeColor(Color::Scene);
+	auto ticket = upload.ticket();
+	_msaa->begin(list, descriptors, upload, {background.image, background.view});
+	_msaaTicket = std::move(ticket);
+	_msaaWorldAllowed = false;
+	_phase = Phase::MsaaDeferredGeometry;
+}
+
+void SceneTargets::resolveMsaaDeferredGeometry(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const StockMsaaResolve& resolve, float horizontalFov)
+{
+	requirePhase(list, Phase::MsaaDeferredGeometry);
+	if (!upload.owns(_msaaTicket) || _msaa->samples() != resolve.sampleCount()) {
+		throw std::logic_error("DX12 MSAA resolve must use the raster recording and its matching sample count");
+	}
+	static_assert(DeferredOutputCount == StockMsaaResolve::ColorCount);
+	StockMsaaResolve::Target target{{}, {}, _depth.Get(), _depthHandle, _width, _height};
+	for (UINT i = 0; i < DeferredOutputCount; ++i) {
+		target.colors[i] = _colors[i].Get();
+		target.rtvs[i] = _colorHandles[i];
+	}
+	resolve.draw(list, descriptors, upload, _msaa->sources(), target, horizontalFov);
+	_msaaTicket.reset();
+	_phase = Phase::DeferredGeometry;
+	bindDeferredGeometryTargets(list);
+}
+
 SceneTargets::DeferredGeometryViews SceneTargets::deferredGeometryViews(ID3D12GraphicsCommandList* list) const
 {
+	if (_phase == Phase::MsaaDeferredGeometry) {
+		requirePhase(list, Phase::MsaaDeferredGeometry);
+		return {_msaa->colorHandles(), _msaa->depthHandle(), _width, _height, {}, _msaa->samples()};
+	}
 	requirePhase(list, Phase::DeferredGeometry);
-	DeferredGeometryViews result{{}, activeDepthHandle(), _width, _height};
+	DeferredGeometryViews result{{}, activeDepthHandle(), _width, _height, _motionHandle};
 	std::copy_n(_colorHandles.begin(), result.colors.size(), result.colors.begin());
 	return result;
 }
@@ -404,6 +498,13 @@ void SceneTargets::beginDecals(ID3D12GraphicsCommandList* list)
 {
 	requirePhase(list, Phase::DeferredGeometry);
 	auto* normal = _colors[static_cast<UINT>(Color::Normal)].Get();
+	auto* depth = activeDepthImage();
+	// After stock MSAA resolution these are the original single-sample
+	// attachments, not the multisample aliases bound during model raster.
+	if (normal == depth || normal->GetDesc().SampleDesc.Count != 1 || depth->GetDesc().SampleDesc.Count != 1 ||
+		normal->GetDesc().Format != Hdr || depth->GetDesc().Format != DepthResource) {
+		throw std::logic_error("DX12 decal snapshot requires resolved single-sample scene normal and depth");
+	}
 	if (!_decalNormal) {
 		D3D12_HEAP_PROPERTIES heap{};
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -417,7 +518,7 @@ void SceneTargets::beginDecals(ID3D12GraphicsCommandList* list)
 	const D3D12_RESOURCE_BARRIER before[]{
 		transition(normal, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
 		transition(_decalNormal.Get(), SamplingState, D3D12_RESOURCE_STATE_COPY_DEST),
-		transition(activeDepthImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+		transition(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE,
 			D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
 	};
 	list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
@@ -434,9 +535,14 @@ SceneTargets::DecalViews SceneTargets::decalViews(ID3D12GraphicsCommandList* lis
 {
 	requirePhase(list, Phase::Decals);
 	auto normal = describeColor(Color::Normal);
+	const auto depth = describeDepth();
+	const auto readDepth = _cockpitDepthActive ? _readCockpitDepthHandle : _readDepthHandle;
+	if (!_decalNormal || _decalNormal.Get() == normal.image || _decalNormal.Get() == depth.image ||
+		!readDepth.ptr || readDepth.ptr == activeDepthHandle().ptr) {
+		throw std::logic_error("DX12 decals require a distinct normal snapshot and the read-only resolved DSV");
+	}
 	normal.image = _decalNormal.Get();
-	return {_colorHandles, _cockpitDepthActive ? _readCockpitDepthHandle : _readDepthHandle,
-		describeDepth(), normal, _width, _height};
+	return {_colorHandles, readDepth, depth, normal, _width, _height};
 }
 
 void SceneTargets::endDecals(ID3D12GraphicsCommandList* list)
@@ -446,8 +552,7 @@ void SceneTargets::endDecals(ID3D12GraphicsCommandList* list)
 	const auto barrier = transition(activeDepthImage(),
 		D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
 	list->ResourceBarrier(1, &barrier);
-	const auto depth = activeDepthHandle();
-	list->OMSetRenderTargets(DeferredOutputCount, _colorHandles.data(), FALSE, &depth);
+	bindDeferredGeometryTargets(list);
 	_phase = Phase::DeferredGeometry;
 }
 
@@ -572,7 +677,25 @@ void SceneTargets::requireActiveSnapshotList(ID3D12GraphicsCommandList* list) co
 void SceneTargets::restoreGeometryTargets(ID3D12GraphicsCommandList* list) const noexcept
 {
 	const auto depth = activeDepthHandle();
-	list->OMSetRenderTargets(_deferredFinished ? 1 : ColorCount, _colorHandles.data(), FALSE, &depth);
+	if (_geometryMotion) {
+		const D3D12_CPU_DESCRIPTOR_HANDLE targets[]{_colorHandles[0], _motionHandle};
+		list->OMSetRenderTargets(static_cast<UINT>(std::size(targets)), targets, FALSE, &depth);
+	} else {
+		list->OMSetRenderTargets(_deferredFinished ? 1 : ColorCount, _colorHandles.data(), FALSE, &depth);
+	}
+}
+
+void SceneTargets::bindDeferredGeometryTargets(ID3D12GraphicsCommandList* list) const noexcept
+{
+	const auto depth = activeDepthHandle();
+	if (_geometryMotion) {
+		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, DeferredOutputCount + 1> targets{};
+		std::copy_n(_colorHandles.begin(), DeferredOutputCount, targets.begin());
+		targets.back() = _motionHandle;
+		list->OMSetRenderTargets(static_cast<UINT>(targets.size()), targets.data(), FALSE, &depth);
+	} else {
+		list->OMSetRenderTargets(DeferredOutputCount, _colorHandles.data(), FALSE, &depth);
+	}
 }
 
 void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list)
@@ -630,11 +753,11 @@ void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list, FrameD
 			}
 		}
 	}
-	const bool lensOnly = lensRefresh && wantLens && _lensReady;
+	const bool lensOnly = lensRefresh && wantLens && _lensReady && !_lensFailed;
 	if (!lensOnly) {
 		captureEffectSnapshot(list);
 	}
-	if (!wantLens || !_lens) {
+	if (!wantLens || !_lens || _lensFailed) {
 		return;
 	}
 
@@ -644,6 +767,23 @@ void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list, FrameD
 	_lens->copyBase(list, source, lensOnly ? D3D12_RESOURCE_STATE_RENDER_TARGET : SamplingState);
 	try {
 		_lens->buildMips(list, descriptors, upload, _width, _height);
+	} catch (const HResultError& error) {
+		restoreGeometryTargets(list);
+		if (error.code() != E_OUTOFMEMORY && error.code() != DXGI_ERROR_UNSUPPORTED) {
+			throw;
+		}
+		// Each completed mip dispatch left its resources in their normal
+		// states; the failed allocation was before the next copy barriers.
+		// Do not publish a partial chain or release objects already bound
+		// by earlier passes in this recording.
+		_lensFailed = true;
+		if (lensOnly) {
+			// Unlike the initial snapshot, a lens-only refresh did not
+			// update the ordinary copy. Refresh it now, so the next bubble
+			// still sees farther bubbles rendered earlier in this scene.
+			captureEffectSnapshot(list);
+		}
+		return;
 	} catch (...) {
 		restoreGeometryTargets(list);
 		throw;
@@ -715,7 +855,86 @@ DXGI_FORMAT SceneTargets::colorFormat(Color color)
 SceneTargets::WritableViews SceneTargets::sceneGeometryViews(ID3D12GraphicsCommandList* list) const
 {
 	requirePhase(list, Phase::Forward);
-	return {_colorHandles[static_cast<UINT>(Color::Scene)], activeDepthHandle(), _width, _height};
+	return {_colorHandles[static_cast<UINT>(Color::Scene)], activeDepthHandle(), _width, _height, _motionHandle};
+}
+
+SceneTargets::MotionResolveInputs SceneTargets::motionResolveInputs(ID3D12GraphicsCommandList* list,
+	FrameUpload& upload) const
+{
+	if (!_geometryMotion || _active || !list || list != _motionList || !upload.owns(_motionTicket)) {
+		throw std::logic_error("Native motion resolve requires the finished scene in this recording segment");
+	}
+	// Only the depth attachment changes in cockpit scope, as in Vulkan.
+	// An authored cockpit sample carries its own inverse view Z in motion B;
+	// faint cockpit samples preserve all of the existing RGB motion/depth.
+	// The restored world depth is used only when no draw authored motion.
+	MotionResolveInputs result{describeDepth(), {_geometryMotion.Get(), hdrView()}, describeColor(Color::Scene)};
+	if (_temporalParticles) {
+		auto maskView = hdrView();
+		maskView.Format = DXGI_FORMAT_R8_UNORM;
+		result.particles = ParticleCoverage{{_particleOpaqueSnapshot.Get(), hdrView()},
+			{_particleMasks[0].Get(), maskView}, {_particleMasks[1].Get(), maskView}};
+	}
+	return result;
+}
+
+SceneTargets::ParticleMaskHandles SceneTargets::beginTemporalParticles(ID3D12GraphicsCommandList* list, FrameUpload& upload)
+{
+	requirePhase(list, Phase::Forward);
+	if (_cockpitDepthActive || _deferredFinished || !_geometryMotion || !upload.owns(_motionTicket) || list != _motionList) {
+		throw std::logic_error("Native temporal particles require the current opaque forward-motion scene");
+	}
+	if (_temporalParticles) {
+		return _particleMaskHandles;
+	}
+	if (!_particleMaskRtvs) {
+		D3D12_DESCRIPTOR_HEAP_DESC rtvs{};
+		rtvs.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtvs.NumDescriptors = 2;
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+		check(_device->CreateDescriptorHeap(&rtvs, IID_PPV_ARGS(heap.GetAddressOf())), "Create temporal-particle mask RTVs");
+		D3D12_HEAP_PROPERTIES properties{};
+		properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+		properties.CreationNodeMask = properties.VisibleNodeMask = 1;
+		const auto opaque = texture(_width, _height, Hdr, D3D12_RESOURCE_FLAG_NONE);
+		check(_device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &opaque, SamplingState, nullptr,
+			IID_PPV_ARGS(_particleOpaqueSnapshot.ReleaseAndGetAddressOf())), "Allocate opaque temporal-particle snapshot");
+		const auto mask = texture(_width, _height, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+		const auto stride = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		for (std::size_t i = 0; i < _particleMasks.size(); ++i) {
+			check(_device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &mask, SamplingState, nullptr,
+				IID_PPV_ARGS(_particleMasks[i].ReleaseAndGetAddressOf())), "Allocate temporal particle mask");
+			_device->CreateRenderTargetView(_particleMasks[i].Get(), nullptr, handle);
+			_particleMaskHandles[i] = handle;
+			handle.ptr += stride;
+		}
+		_particleMaskRtvs = std::move(heap);
+	}
+	auto* scene = _colors[0].Get();
+	upload.retain(scene);
+	upload.retain(_particleOpaqueSnapshot.Get());
+	for (const auto& mask : _particleMasks) {
+		upload.retain(mask.Get());
+	}
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	const D3D12_RESOURCE_BARRIER begin[]{
+		transition(scene, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+		transition(_particleOpaqueSnapshot.Get(), SamplingState, D3D12_RESOURCE_STATE_COPY_DEST),
+		transition(_particleMasks[0].Get(), SamplingState, D3D12_RESOURCE_STATE_RENDER_TARGET),
+		transition(_particleMasks[1].Get(), SamplingState, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+	list->ResourceBarrier(4, begin);
+	list->CopyResource(_particleOpaqueSnapshot.Get(), scene);
+	const D3D12_RESOURCE_BARRIER copied[]{
+		transition(scene, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+		transition(_particleOpaqueSnapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, SamplingState)};
+	list->ResourceBarrier(2, copied);
+	const float zero[4]{};
+	for (const auto handle : _particleMaskHandles) {
+		list->ClearRenderTargetView(handle, zero, 0, nullptr);
+	}
+	_temporalParticles = true;
+	return _particleMaskHandles;
 }
 
 SceneTargets::SampledColor SceneTargets::sampledColor(Color color) const
@@ -774,6 +993,15 @@ void SceneTargets::depthView(D3D12_CPU_DESCRIPTOR_HANDLE slot) const
 	}
 	const auto sampled = describeDepth();
 	_device->CreateShaderResourceView(sampled.image, &sampled.view, slot);
+}
+
+SceneTargets::LightshaftDepth SceneTargets::lightshaftDepth() const
+{
+	if (_active || _cockpitDepthActive) {
+		throw std::logic_error("Native lightshafts require a completed scene depth pass");
+	}
+	const auto world = describeDepth();
+	return {world, _cockpitDepthFinished ? std::optional<SampledColor>{{_cockpitDepth.Get(), world.view}} : std::nullopt};
 }
 
 SceneTargets::SampledColor SceneTargets::describeDepth() const

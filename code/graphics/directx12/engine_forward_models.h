@@ -3,6 +3,8 @@
 #include "engine_bitmaps.h"
 #include "engine_uniforms.h"
 #include "forward_model.h"
+#include "shader_pack.h"
+#include "temporal_motion.h"
 
 #include <optional>
 
@@ -16,6 +18,16 @@ class EngineForwardModels {
 public:
 	enum class ClipDepth { OpenGL, ZeroToOne };
 	struct ShaderPair { D3D12_SHADER_BYTECODE vertex, pixel; };
+	// Audited optional MRT bytecode. Underlying storage outlives this adapter.
+	struct MotionShaders {
+		StockShaderPair ordinary, batched, hull, batchedHull, csm, batchedCsm;
+	};
+	struct TemporalPoseDiagnostic {
+		TemporalMatrix sourcePrior{}, stagedPrior{};
+		bool usedAcceptedPose = false;
+	};
+	using PoseObserver = std::function<void(const TemporalPoseDiagnostic&)>;
+	using BatchRowObserver = std::function<void(const TemporalBatchRowDiagnostic&)>;
 	struct Frame {
 		const SwapChain::Recording& recording;
 		FrameUpload& upload;
@@ -32,13 +44,27 @@ public:
 		bool hullOptics = false;
 		std::optional<ShadowCascades::SampledDepth> shadowDepth = std::nullopt;
 		bool allowMissingShadowDepth = false;
+		struct TemporalRaster {
+			float jitterU, jitterV, mipLodBias;
+			bool* wroteModel = nullptr;
+			TemporalMatrix capturedWorldClip{};
+			const TemporalMatrix* acceptedWorldClip = nullptr;
+			TemporalObjectHistory* objectHistory = nullptr;
+			const PoseObserver* poseObserver = nullptr;
+			const BatchRowObserver* batchRowObserver = nullptr;
+		};
+		std::optional<TemporalRaster> temporalRaster = std::nullopt;
+		// Only supplied for an explicitly selected ordinary world forward
+		// scope; preview, cockpit/hull and temporal diagnostics keep CSM.
+		std::optional<ForwardModel::RayScene> forwardRayShadow = std::nullopt;
 	};
 	using ActiveFrame = std::function<std::optional<Frame>()>;
 	using SceneSource = std::function<std::optional<ForwardModel::SceneSample>()>;
 
 	EngineForwardModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
 		EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ShaderPair lit, ShaderPair litHdr,
-		ActiveFrame activeFrame, EngineModelTransforms* transforms = nullptr, SceneSource sceneSource = {});
+		ActiveFrame activeFrame, EngineModelTransforms* transforms = nullptr, SceneSource sceneSource = {},
+		const MotionShaders* motionShaders = nullptr);
 	void install(screen& dispatch);
 
 private:
@@ -60,6 +86,7 @@ private:
 	ActiveFrame _activeFrame;
 	EngineModelTransforms* _transforms;
 	SceneSource _sceneSource;
+	MotionShaders _motionShaders;
 	std::vector<Cached> _pipelines;
 };
 

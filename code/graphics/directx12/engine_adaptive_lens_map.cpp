@@ -49,9 +49,21 @@ EngineAdaptiveLensMap::EngineAdaptiveLensMap(ID3D12Device* device, BufferStore& 
 
 void EngineAdaptiveLensMap::ensure(UINT width, UINT height)
 {
+	if (_unavailable && (_unavailable->width != width || _unavailable->height != height)) {
+		_unavailable.reset();
+	}
 	if (_map && _map->GetDesc().Width == width && _map->GetDesc().Height == height) {
 		return;
 	}
+	if (_unavailable) {
+		throw HResultError(_unavailable->reason, "Native D3D12 optional lens map unavailable at this extent");
+	}
+	const auto allocationCheck = [&](HRESULT result, const char* operation) {
+		if (result == E_OUTOFMEMORY || result == DXGI_ERROR_UNSUPPORTED) {
+			_unavailable = UnavailableExtent{width, height, result};
+		}
+		check(result, operation);
+	};
 	D3D12_RESOURCE_DESC desc{};
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 	desc.Width = width;
@@ -66,13 +78,13 @@ void EngineAdaptiveLensMap::ensure(UINT width, UINT height)
 	D3D12_CLEAR_VALUE clear{};
 	clear.Format = Format;
 	Microsoft::WRL::ComPtr<ID3D12Resource> map;
-	check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, ReadState, &clear,
+	allocationCheck(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, ReadState, &clear,
 		IID_PPV_ARGS(map.GetAddressOf())), "Allocate native D3D12 Alcubierre map");
 	D3D12_DESCRIPTOR_HEAP_DESC rtv{};
 	rtv.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
 	rtv.NumDescriptors = 1;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> views;
-	check(_device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(views.GetAddressOf())), "Create native D3D12 lens map RTV");
+	allocationCheck(_device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(views.GetAddressOf())), "Create native D3D12 lens map RTV");
 	_device->CreateRenderTargetView(map.Get(), nullptr, views->GetCPUDescriptorHandleForHeapStart());
 	_map = std::move(map);
 	_rtv = std::move(views);

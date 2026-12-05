@@ -33,6 +33,12 @@ layout(set = 1, binding = 1) uniform sampler2D sTextures[16];
 #define NormalBuffer sTextures[1]
 #define PositionBuffer sTextures[2]
 #define SpecBuffer sTextures[3]
+#if defined(FSO_D3D12_DEFERRED_DIRECTIONAL_RAY_VISIBILITY) || defined(FSO_D3D12_DEFERRED_POINT_RAY_VISIBILITY) || defined(FSO_D3D12_DEFERRED_CONE_RAY_VISIBILITY) || defined(FSO_D3D12_DEFERRED_TUBE_RAY_VISIBILITY)
+layout(set = 1, binding = 2) uniform sampler2D RayDirectionalVisibility;
+#endif
+#ifdef FSO_D3D12_DEFERRED_AMBIENT_RAY_AO
+layout(set = 1, binding = 2) uniform sampler2D RayAmbientVisibility;
+#endif
 
 layout(set = 0, binding = 2) uniform sampler2DArrayShadow shadow_map;
 layout(set = 0, binding = 7) uniform sampler2DArray shadow_map_raw;
@@ -320,16 +326,20 @@ void main()
 		discard;
 
 #ifdef FSO_D3D12_DEFERRED_AMBIENT
-	// Same unshadowed ambient and environment BRDF as the stock branch.
+	// Use the same modulated baked AO for ambient and environment.
 	vec4 ambientDiffuse = texture(ColorBuffer, screenPos);
-	vec3 ambient = diffuseLightColor * ambientDiffuse.rgb * position_buffer.w;
+	float bakedAo = position_buffer.w;
+#ifdef FSO_D3D12_DEFERRED_AMBIENT_RAY_AO
+	bakedAo *= texelFetch(RayAmbientVisibility, ivec2(gl_FragCoord.xy), 0).r;
+#endif
+	vec3 ambient = diffuseLightColor * ambientDiffuse.rgb * bakedAo;
 #ifdef ENV_MAP
 	vec4 normalData = texture(NormalBuffer, screenPos);
 	vec3 normal = normalize(normalData.xyz);
 	vec3 eyeDir = normalize(-position);
 	float roughness = clamp(1.0f - normalData.a, 0.0f, 1.0f);
 	vec3 envLight;
-	ComputeEnvLight(roughness * roughness, position_buffer.w, reflect(-eyeDir, normal), eyeDir, normal,
+	ComputeEnvLight(roughness * roughness, bakedAo, reflect(-eyeDir, normal), eyeDir, normal,
 		ambientDiffuse, texture(SpecBuffer, screenPos), envLight);
 	ambient += envLight;
 #endif
@@ -384,7 +394,13 @@ void main()
 		float lightDist;
 		GetLightInfo(position, alpha, reflectDir, lightDir, attenuation, area_normalisation, lightDist);
 
-#if defined(FSO_D3D12_DEFERRED_DIRECTIONAL_CSM) || (!defined(FSO_D3D12_DEFERRED_POINT) && !defined(FSO_D3D12_DEFERRED_DIRECTIONAL) && !defined(FSO_D3D12_DEFERRED_CONE) && !defined(FSO_D3D12_DEFERRED_TUBE))
+#if defined(FSO_D3D12_DEFERRED_DIRECTIONAL_RAY_VISIBILITY) || defined(FSO_D3D12_DEFERRED_POINT_RAY_VISIBILITY) || defined(FSO_D3D12_DEFERRED_CONE_RAY_VISIBILITY) || defined(FSO_D3D12_DEFERRED_TUBE_RAY_VISIBILITY)
+		// The per-light compute pass has already traced in this same
+		// G-buffer/view/receiver scope. Do not filter adjacent visibility.
+		if (enable_shadows != 0) {
+			attenuation *= texelFetch(RayDirectionalVisibility, ivec2(gl_FragCoord.xy), 0).r;
+		}
+#elif defined(FSO_D3D12_DEFERRED_DIRECTIONAL_CSM) || (!defined(FSO_D3D12_DEFERRED_POINT) && !defined(FSO_D3D12_DEFERRED_DIRECTIONAL) && !defined(FSO_D3D12_DEFERRED_CONE) && !defined(FSO_D3D12_DEFERRED_TUBE))
 		if (enable_shadows != 0) {
 #ifdef RT_SHADOWS
 			// Ray origin in TLAS-relative space; see deferred_global_data (uniform_structs.h).

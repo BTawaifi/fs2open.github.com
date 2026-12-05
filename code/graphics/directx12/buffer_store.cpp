@@ -63,6 +63,15 @@ const std::vector<std::uint8_t>& BufferStore::data(int handle) const
 	return _entries.at(handle).bytes;
 }
 
+std::optional<std::uint64_t> BufferStore::staticRevision(int handle) const noexcept
+{
+	const auto entry = _entries.find(handle);
+	if (entry == _entries.end() || entry->second.usage != Usage::Static || entry->second.bytes.empty()) {
+		return std::nullopt;
+	}
+	return entry->second.version;
+}
+
 void BufferStore::erase(int handle)
 {
 	// Bound GPU copies are retained by FrameUpload until their slot fence.

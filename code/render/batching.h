@@ -109,7 +109,7 @@ public:
 
 	size_t load_buffer(batch_vertex* buffer, size_t n_verts);
 
-	size_t num_verts() { return Vertices.size();  }
+	size_t num_verts() const noexcept { return Vertices.size(); }
 
 	// Gives every vertex from first_vertex on the same movement since last frame. Null leaves them without.
 	void set_motion(size_t first_vertex, const vec3d* motion);
@@ -205,6 +205,11 @@ void batching_add_quad(int texture, vertex *verts, primitive_batch* batch, float
 void batching_add_tri(int texture, vertex *verts, primitive_batch* batch);
 
 void batching_render_all(bool render_distortions = false);
+// Private stock FSR route. Validate before consuming; never drop or
+// reorder unrelated items to manufacture a particle-only terminal pass.
+void batching_render_private_temporal_particles();
+bool batching_private_temporal_queue_empty() noexcept;
+void batching_discard_private_temporal_queue() noexcept;
 
 // Builds the pipelines of the warp bubble lens and of the layered emitters once, with zero-area draws.
 

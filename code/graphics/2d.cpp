@@ -27,7 +27,15 @@
 #include "debugconsole/console.h"
 #include "executor/global_executors.h"
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
+#include "graphics/directx12/desktop_requirements.h"
 #include "graphics/directx12/engine_startup.h"
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+#include "graphics/directx12/native_openxr_game_preview.h"
+#endif
+#include "graphics/directx12/private_compute_pack.h"
+#include "graphics/directx12/private_fsr_mission_pack.h"
+#include "graphics/directx12/private_msaa_pack.h"
+#include "graphics/directx12/stock_smaa.h"
 #include "lighting/lighting.h"
 #include "lighting/lighting_profiles.h"
 #endif
@@ -75,8 +83,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #define GR_CAPABILITY_ENTRY(capability) gr_capability_def{ gr_capability::CAPABILITY_##capability, #capability }
@@ -2166,10 +2176,22 @@ constexpr bool PrivateDx12HardwareValidationBuild = false;
 // dispatch is still live. Neither gr_init_sub nor legacy gr_close executes.
 struct PrivateDx12GameOwner {
 	std::unique_ptr<graphics::directx12::EngineStartup> renderer;
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	std::unique_ptr<graphics::directx12::NativeOpenXRGamePreview> openxrModelPreview;
+#endif
 	std::function<void()> releaseDesktopUi;
+	std::optional<bool> previousHdrOutputActive;
+	bool reportedPrivateFsrSpatial = false;
 
 	~PrivateDx12GameOwner()
 	{
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+		// The session borrows the bridge's native device and command queue.
+		openxrModelPreview.reset();
+#endif
+		if (previousHdrOutputActive) {
+			Gr_hdr_output_active = *previousHdrOutputActive;
+		}
 		if (renderer) {
 			auto& bridge = renderer->frameBridge();
 			try { bridge.discardFrame(); } catch (...) {}
@@ -2182,6 +2204,102 @@ struct PrivateDx12GameOwner {
 };
 
 std::unique_ptr<PrivateDx12GameOwner> Private_dx12_game;
+}
+
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+graphics::directx12::NativeOpenXRGamePreview* gr_private_dx12_openxr_preview() noexcept
+{
+	return Private_dx12_game && Cmdline_dx12_dev_xr_model_preview ? Private_dx12_game->openxrModelPreview.get() : nullptr;
+}
+
+graphics::directx12::NativeOpenXRGamePreview* gr_private_dx12_xr_mission_preview() noexcept
+{
+	return Private_dx12_game && Cmdline_dx12_dev_xr_mission_preview ? Private_dx12_game->openxrModelPreview.get() : nullptr;
+}
+#endif
+
+bool gr_begin_private_xr_mission_frame(const vec3d& eye, const matrix& orientation, float zNear, float zFar) noexcept
+{
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	if (auto* preview = gr_private_dx12_xr_mission_preview()) {
+		preview->beginMissionFrame(eye, orientation, zNear, zFar);
+		return true;
+	}
+#endif
+	(void)eye;
+	(void)orientation;
+	(void)zNear;
+	(void)zFar;
+	return false;
+}
+
+void gr_seal_private_xr_mission_capture() noexcept
+{
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	if (auto* preview = gr_private_dx12_xr_mission_preview()) {
+		preview->sealMissionCapture();
+	}
+#endif
+}
+
+void gr_submit_private_xr_mission_frame() noexcept
+{
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	if (auto* preview = gr_private_dx12_xr_mission_preview()) {
+		preview->renderMissionFrame();
+	}
+#endif
+}
+
+bool gr_private_fsr_mission_enabled() noexcept
+{
+	return Private_dx12_game && Private_dx12_game->renderer &&
+		Private_dx12_game->renderer->frameBridge().privateStockFsrMission();
+}
+
+bool gr_private_fsr_draw_skipped() noexcept
+{
+	return gr_private_fsr_mission_enabled() && Private_dx12_game->renderer->frameBridge().privateStockFsrSceneSkipped();
+}
+
+bool gr_private_fsr_drawable_needs_native() noexcept
+{
+	return gr_private_fsr_mission_enabled() && Private_dx12_game->renderer->frameBridge().privateStockFsrDrawableNeedsNative();
+}
+
+void gr_authorize_private_fsr_mission_frame(bool eligible, bool nativeSpatial)
+{
+	if (!gr_private_fsr_mission_enabled()) {
+		throw std::logic_error("Private DX12 FSR authorization requires an active private mission owner");
+	}
+	const auto& manager = graphics::Post_processing_manager;
+	const bool neutralTable = manager && std::none_of(manager->getPostEffects().begin(), manager->getPostEffects().end(),
+		[](const auto& effect) { return effect.always_on || effect.intensity != effect.default_intensity; });
+	using Plan = graphics::directx12::EngineFrameBridge::PrivateStockFsrPlan;
+	const bool compatible = eligible && neutralTable && Gr_post_processing_enabled &&
+		gr_bloom_intensity() == 0 && Gr_aa_mode == AntiAliasMode::None && Gr_fsr_mode == FsrMode::Off && Shadow_quality == ShadowQuality::Disabled;
+	Private_dx12_game->renderer->frameBridge().authorizePrivateStockFsrScene(
+		compatible ? (nativeSpatial ? Plan::SpatialNative : Plan::TemporalScaled) : Plan::Reject);
+	if (nativeSpatial && !Private_dx12_game->reportedPrivateFsrSpatial) {
+		Private_dx12_game->reportedPrivateFsrSpatial = true;
+		mprintf(("DX12 private stock mission FSR: selected native spatial rendering before world raster\n"));
+	}
+}
+
+void gr_discard_private_fsr_mission_frame() noexcept
+{
+	if (gr_private_fsr_mission_enabled()) {
+		try { Private_dx12_game->renderer->frameBridge().discardFrame(); } catch (...) {}
+	}
+}
+
+void gr_close_private_xr_mission() noexcept
+{
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	if (auto* preview = gr_private_dx12_xr_mission_preview()) {
+		preview->endMission();
+	}
+#endif
 }
 #endif
 
@@ -2931,9 +3049,167 @@ static void gr_remove_unsupported_graphics_options(bool supportsHdr)
 	shadows_remove_unsupported_options();
 }
 
+static std::string Gr_init_failure_detail;
+
+const char* gr_init_failure_detail() noexcept
+{
+	return Gr_init_failure_detail.empty() ? nullptr : Gr_init_failure_detail.c_str();
+}
+
+static bool gr_fail_dx12_init(std::string detail)
+{
+	Gr_init_failure_detail = std::move(detail);
+	mprintf(("%s\n", Gr_init_failure_detail.c_str()));
+	std::fprintf(stderr, "%s\n", Gr_init_failure_detail.c_str());
+	return false;
+}
+
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
+static std::optional<graphics::directx12::StockSmaaPreset> gr_private_dx12_smaa_selection()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_smaa;
+#else
+	return std::nullopt;
+#endif
+}
+
+static unsigned gr_private_dx12_dxr_ao_samples()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return static_cast<unsigned>(Cmdline_dx12_dev_dxr_ao);
+#else
+	return 0;
+#endif
+}
+
+static bool gr_private_dx12_dxr_tube_requested()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_dxr_tube;
+#else
+	return false;
+#endif
+}
+
+static bool gr_private_dx12_dxr_cone_requested()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_dxr_cone || gr_private_dx12_dxr_tube_requested();
+#else
+	return false;
+#endif
+}
+
+static bool gr_private_dx12_dxr_point_requested()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_dxr_point || gr_private_dx12_dxr_cone_requested();
+#else
+	return false;
+#endif
+}
+
+static bool gr_private_dx12_dxr_forward_requested()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_dxr_forward;
+#else
+	return false;
+#endif
+}
+
+static bool gr_private_dx12_dxr_sun_requested()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_dxr_sun || gr_private_dx12_dxr_point_requested() || gr_private_dx12_dxr_forward_requested();
+#else
+	return false;
+#endif
+}
+
+static std::string gr_private_dx12_dxr_error(const char* reason)
+{
+	const auto flag = gr_private_dx12_dxr_tube_requested() ? "-dx12_dev_dxr_tube" :
+		(gr_private_dx12_dxr_cone_requested() ? "-dx12_dev_dxr_cone" :
+			(gr_private_dx12_dxr_point_requested() ? "-dx12_dev_dxr_point" :
+				(gr_private_dx12_dxr_forward_requested() ? "-dx12_dev_dxr_forward" : "-dx12_dev_dxr_sun")));
+	return std::string(flag) + reason;
+}
+
+static unsigned gr_private_dx12_msaa_samples()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_msaa;
+#else
+	return 0;
+#endif
+}
+
+static bool gr_private_dx12_xr_preview_requested()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_xr_model_preview || Cmdline_dx12_dev_xr_mission_preview;
+#else
+	return false;
+#endif
+}
+
+static std::filesystem::path gr_private_dx12_fsr_mission_directory()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return std::filesystem::u8path(Cmdline_dx12_dev_fsr_mission_directory);
+#else
+	return {};
+#endif
+}
+
+static bool gr_private_dx12_hdr10_requested()
+{
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	return Cmdline_dx12_dev_hdr10;
+#else
+	return false;
+#endif
+}
+
+static std::optional<graphics::directx12::ViewportRenderer::Hdr10Output> gr_private_dx12_hdr10_output()
+{
+	if (!gr_private_dx12_hdr10_requested()) {
+		return std::nullopt;
+	}
+	if (!Gr_enable_hdr) {
+		throw std::invalid_argument("-dx12_dev_hdr10 also requires HDR output, for example -hdr 200,1000.");
+	}
+	if (!Gr_post_processing_enabled) {
+		throw std::invalid_argument("DX12 HDR10 validation requires post processing to be enabled.");
+	}
+	if (!std::isfinite(Gr_hdr_paperwhite_nits) || !std::isfinite(Gr_hdr_peak_nits) ||
+		Gr_hdr_paperwhite_nits <= 0.0f || Gr_hdr_peak_nits < Gr_hdr_paperwhite_nits || Gr_hdr_peak_nits > 10000.0f) {
+		throw std::invalid_argument("DX12 HDR10 needs 0 < paper white <= peak <= 10000 nits.");
+	}
+	return graphics::directx12::ViewportRenderer::Hdr10Output{Gr_hdr_paperwhite_nits, Gr_hdr_peak_nits};
+}
+
+static std::string gr_private_dx12_desktop_error()
+{
+	using graphics::directx12::DesktopSettings;
+	using graphics::directx12::desktopConfigurationError;
+	DesktopSettings settings;
+	settings.vr = Cmdline_enable_vr;
+	settings.hdr10 = Gr_hdr_output_active || (Gr_enable_hdr && !gr_private_dx12_hdr10_requested());
+	settings.fsr = Gr_fsr_mode != FsrMode::Off;
+	settings.supportedAntiAliasing = Gr_aa_mode == AntiAliasMode::None || gr_is_fxaa_mode(Gr_aa_mode);
+	settings.msaa = Cmdline_msaa_enabled > 0;
+	settings.raytracedShadows = Shadow_quality != ShadowQuality::Disabled &&
+		Shadow_render_method != ShadowRenderMethod::ShadowMap;
+	return desktopConfigurationError(settings);
+}
+
 static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> platform,
-	int width, int height, int depth, float centerAspect)
+	int width, int height, int depth, float centerAspect,
+	std::optional<graphics::directx12::ViewportRenderer::Hdr10Output> hdr10,
+	std::optional<graphics::directx12::SceneExtent> fixedWorld)
 {
 	using namespace graphics::directx12;
 	try {
@@ -2957,25 +3233,17 @@ static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> p
 		} else if (!Cmdline_window) {
 			props.flags.set(os::ViewPortFlags::Fullscreen);
 		}
-		// Limited desktop profile: refuse unsupported configured paths
-		// instead of rewriting preferences or claiming a silent fallback.
-		if (Gr_enable_hdr || Gr_hdr_output_active || Gr_fsr_mode != FsrMode::Off || Gr_native_res_hud ||
-			(Gr_aa_mode != AntiAliasMode::None && !gr_is_fxaa_mode(Gr_aa_mode))) {
-			throw std::runtime_error("Private DX12 supports SDR and stock FXAA (no HDR10, FSR, native-scale HUD or SMAA)");
-		}
-		if (Cmdline_msaa_enabled > 0) {
-			throw std::runtime_error("Private DX12 requires a single-sample G-buffer; disable MSAA");
-		}
-		if (!Gr_post_processing_enabled || !light_deferred_enabled()) {
-			throw std::runtime_error("Private DX12 desktop profile requires scene post-processing and deferred lighting");
-		}
 		const bool rasterShadows = Shadow_quality != ShadowQuality::Disabled;
-		if (rasterShadows && Shadow_render_method != ShadowRenderMethod::ShadowMap) {
-			throw std::runtime_error("Private DX12 desktop profile supports stock raster cascades, not raytraced shadows");
-		}
 
 		EngineFrameBridge::Options options{};
 		options.stockDesktopProfile = true;
+		options.fixedSceneExtent = fixedWorld;
+		options.nativeResolutionHud = fixedWorld.has_value() && Gr_native_res_hud;
+		options.timestamps = true; // The bridge advertises queries only when the queue has a valid clock.
+		options.hdr10 = hdr10;
+		if (hdr10) {
+			options.hdrOutputChanged = [](bool active) noexcept { Gr_hdr_output_active = active; };
+		}
 		options.imgui = true;
 		options.softParticles = Gr_enable_soft_particles;
 		options.ordinaryDistortion = options.directLens = true;
@@ -2986,33 +3254,124 @@ static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> p
 		options.stockEnvironmentLighting = Cmdline_env != 0;
 		options.stockVolumetricNebula = true;
 		options.stockShadowCaster = options.stockForwardCsm = options.stockDeferredDirectionalCsm = rasterShadows;
+		if (gr_private_dx12_dxr_sun_requested()) {
+			const auto shader = embeddedPrivateCompute(PrivateComputeShader::DirectionalRayVisibility);
+			if (!shader.pShaderBytecode || !shader.BytecodeLength) {
+				throw std::invalid_argument(gr_private_dx12_dxr_error(" requires FSO_D3D12_EMBED_PRIVATE_COMPUTE."));
+			}
+			options.privateDirectionalRayVisibility = shader;
+			options.privateForwardRayReceiver = gr_private_dx12_dxr_forward_requested();
+			if (gr_private_dx12_dxr_point_requested()) {
+				const auto pointShader = embeddedPrivateCompute(PrivateComputeShader::PointRayVisibility);
+				if (!pointShader.pShaderBytecode || !pointShader.BytecodeLength) {
+					throw std::invalid_argument(gr_private_dx12_dxr_error(" requires the audited point visibility shader."));
+				}
+				options.privatePointRayVisibility = pointShader;
+				options.privateConeRayReceiver = gr_private_dx12_dxr_cone_requested();
+				options.privateTubeRayReceiver = gr_private_dx12_dxr_tube_requested();
+			}
+			// Keep the stock raster producer/forward receivers, but make
+			// the deferred directional receiver exclusively ray based.
+			options.stockDeferredDirectionalCsm = false;
+		}
+		if (const auto samples = gr_private_dx12_dxr_ao_samples()) {
+			const auto aoShader = embeddedPrivateCompute(PrivateComputeShader::AmbientRayOcclusion);
+			if (!aoShader.pShaderBytecode || !aoShader.BytecodeLength) {
+				throw std::invalid_argument("-dx12_dev_dxr_ao requires the audited ambient occlusion shader.");
+			}
+			options.privateRayAmbient = EngineFrameBridge::Options::RayAmbient{aoShader, samples};
+		}
+		if (const auto samples = gr_private_dx12_msaa_samples()) {
+			options.privateStockMsaa = embeddedPrivateMsaa(samples);
+			if (!options.privateStockMsaa) {
+				throw std::invalid_argument("-dx12_dev_msaa requires FSO_D3D12_EMBED_PRIVATE_MSAA.");
+			}
+		}
 		options.tablePostEffects = true;
 		// Stock command-line and table parsing set this same value even when
 		// the in-game options manager is disabled (as in GL and Vulkan).
 		options.vsync = [] { return Gr_enable_vsync; };
-		options.antiAliasing = [] {
-			if (Gr_aa_mode == AntiAliasMode::None || gr_is_fxaa_mode(Gr_aa_mode)) {
-				return Gr_aa_mode;
-			}
-			throw std::runtime_error("Private DX12 cannot switch to an unaudited anti-aliasing method");
-		};
+		if (const auto smaa = gr_private_dx12_smaa_selection()) {
+			options.privateSmaa = smaa;
+			options.privateSmaaDesktopRequest = true;
+		} else {
+			options.antiAliasing = [] {
+				if (Gr_aa_mode == AntiAliasMode::None || gr_is_fxaa_mode(Gr_aa_mode)) {
+					return Gr_aa_mode;
+				}
+				throw std::runtime_error("Private DX12 cannot switch to an unaudited anti-aliasing method");
+			};
+		}
 		options.bloomIntensity = [] { return gr_bloom_intensity(); };
-		options.toneMapping = []() -> std::optional<EngineFrameBridge::ToneMapping> {
+		options.toneMapping = [hdr10]() -> std::optional<EngineFrameBridge::ToneMapping> {
 			namespace ltp = lighting_profiles;
 			const auto algorithm = ltp::current_tonemapper();
 			const auto exposure = ltp::current_exposure();
-			if (algorithm < ltp::TonemapperAlgorithm::Linear || algorithm > ltp::TonemapperAlgorithm::PPC_RGB ||
-				!std::isfinite(exposure) || exposure < 0.0f) {
-				throw std::runtime_error("Private DX12 does not support the active SDR tonemapping profile");
+			const bool hdrActive = hdr10 && Gr_hdr_output_active;
+			const bool supported = hdrActive ? algorithm == ltp::TonemapperAlgorithm::HdrScene :
+				algorithm >= ltp::TonemapperAlgorithm::Linear && algorithm <= ltp::TonemapperAlgorithm::PPC_RGB;
+			if (!supported || !std::isfinite(exposure) || exposure < 0.0f) {
+				throw std::runtime_error("Private DX12 does not support the active tonemapping profile");
 			}
 			const auto ppc = ltp::current_piecewise_intermediates();
 			return EngineFrameBridge::ToneMapping{exposure, static_cast<int>(algorithm), ppc.x0, ppc.y0, ppc.x1,
-				ppc.toe_B, ppc.toe_lnA, ppc.sh_B, ppc.sh_lnA, ppc.sh_offsetX, ppc.sh_offsetY, 0, 0};
+				ppc.toe_B, ppc.toe_lnA, ppc.sh_B, ppc.sh_lnA, ppc.sh_offsetX, ppc.sh_offsetY,
+				hdrActive ? hdr10->paperWhiteNits : 0.0f, hdrActive ? hdr10->peakNits : 0.0f};
 		};
 
+		if (const auto runtime = gr_private_dx12_fsr_mission_directory(); !runtime.empty()) {
+			const auto shaders = embeddedPrivateFsrMission();
+			const auto motionResolve = embeddedPrivateCompute(PrivateComputeShader::MotionDepthResolve);
+			if (!shaders || !motionResolve.pShaderBytecode || !motionResolve.BytecodeLength) {
+				throw std::invalid_argument("Private DX12 mission FSR needs the embedded audited motion, particle and compute shaders.");
+			}
+			auto& motion = options.modelMotion.emplace();
+			motion.sceneScale = {1, 2};
+			motion.forward.ordinary = shaders->ordinary;
+			motion.forward.batched = shaders->batched;
+			motion.forward.hull = shaders->hull;
+			motion.forward.batchedHull = shaders->batchedHull;
+			motion.deferred.ordinary = shaders->deferredOrdinary;
+			motion.deferred.batched = shaders->deferredBatched;
+			auto& fsr = options.privateFsr.emplace();
+			fsr.runtimeDirectory = runtime;
+			fsr.motionResolve = motionResolve;
+			fsr.temporalParticles = shaders->particles;
+			fsr.stockMission = true;
+			fsr.stockNativeFallback = true;
+			fsr.stockDeferred = light_deferred_enabled();
+			// Keep stock forward/deferred optics and cockpit ordering for
+			// frames deliberately routed to full-size native rendering.
+			options.stockSceneDeferredLights = fsr.stockDeferred;
+			options.stockEnvironmentLighting = options.stockVolumetricNebula = false;
+			if (!fsr.stockDeferred) {
+				options.deferredAmbient.reset();
+			}
+			options.antiAliasing = {};
+			options.bloomIntensity = {};
+		}
+
 		auto owner = std::make_unique<PrivateDx12GameOwner>();
+		if (hdr10) {
+			owner->previousHdrOutputActive = Gr_hdr_output_active;
+		}
 		owner->renderer = EngineStartup::bootstrapGameWindow(std::move(platform), props, std::move(options),
 			width, height, depth, centerAspect);
+		if (fixedWorld) {
+			auto* window = owner->renderer->viewport().toSDLWindow();
+			const auto aspect = static_cast<float>(fixedWorld->width) / fixedWorld->height;
+			int nativeWidth = 0, nativeHeight = 0;
+			if (!window || !SDL_SetWindowAspectRatio(window, aspect, aspect) || !SDL_SyncWindow(window) ||
+				!SDL_GetWindowSizeInPixels(window, &nativeWidth, &nativeHeight) ||
+				nativeWidth <= 0 || nativeHeight <= 0 || !compatibleFixedSceneAspect(*fixedWorld,
+					{static_cast<UINT>(nativeWidth), static_cast<UINT>(nativeHeight)})) {
+				throw std::runtime_error("Direct3D 12 could not constrain the window to the fixed world aspect.");
+			}
+		}
+		if (hdr10) {
+			// The bridge only returns after the visible drawable negotiates HDR10.
+			Gr_hdr_output_active = true;
+		}
 		auto missing = missingGameDispatch(gr_screen);
 		if (rasterShadows) {
 			if (!gr_screen.gf_shadow_map_start) {
@@ -3039,6 +3398,11 @@ static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> p
 		if (Shadow_quality != ShadowQuality::Disabled && !gr_is_capable(gr_capability::CAPABILITY_SHADOWS)) {
 			throw std::runtime_error("Private DX12 renderer does not satisfy the selected shadow profile");
 		}
+#if defined(FS_OPENXR) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+		if (gr_private_dx12_xr_preview_requested()) {
+			owner->openxrModelPreview = std::make_unique<NativeOpenXRGamePreview>(owner->renderer->frameBridge());
+		}
+#endif
 		owner->releaseDesktopUi = initializeDevelopmentDesktopUi(false);
 		gr_remove_unsupported_graphics_options(false);
 		options::OptionsManager::instance()->removeOption(MSAAOption);
@@ -3047,21 +3411,17 @@ static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> p
 		Gr_inited = 1;
 		return true;
 	} catch (const std::exception& error) {
-		mprintf(("Private DX12 ownership refused: %s\n", error.what()));
-		std::fprintf(stderr, "Private DX12 ownership refused: %s\n", error.what());
-		return false;
+		return gr_fail_dx12_init(std::string("Direct3D 12 initialization failed: ") + error.what());
 	}
 }
 #endif
 
 bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI d_mode, int d_width, int d_height, int d_depth)
 {
+	Gr_init_failure_detail.clear();
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
 	if (Cmdline_dx12_dev_game && (d_mode != GraphicsAPI::Default || Cmdline_graphics_api != GraphicsAPI::Default)) {
-		constexpr auto detail = "-dx12_dev_game cannot be combined with another explicit renderer choice.\n";
-		mprintf(("%s", detail));
-		std::fprintf(stderr, "%s", detail);
-		return false;
+		return gr_fail_dx12_init("-dx12_dev_game cannot be combined with another explicit renderer choice.");
 	}
 	const bool privateDx12Alias = Cmdline_dx12_dev_game;
 #else
@@ -3072,20 +3432,113 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 	const auto requestedRenderer = privateDx12Alias ? GraphicsAPI::Direct3D12
 		: (Cmdline_graphics_api != GraphicsAPI::Default ? Cmdline_graphics_api : optionRenderer);
 	const bool privateDx12 = requestedRenderer == GraphicsAPI::Direct3D12;
-	if (privateDx12) {
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
-		const bool allowed = (PrivateDx12HardwareValidationBuild || PrivateDx12DesktopLaunchValidated) &&
-			!Gr_inited && !Is_standalone && !Fred_running && !Cmdline_enable_vr && !Cmdline_debug_window &&
-			!Cmdline_dx12_dev_probe && (d_mode == GraphicsAPI::Default || d_mode == GraphicsAPI::Direct3D12);
-		if (!allowed)
-#endif
-		{
-			constexpr auto detail = "Direct3D 12 requires a Windows validation build and a fresh supported desktop profile. "
-				"Use -opengl or -vulkan to override a saved choice.\n";
-			mprintf(("%s", detail));
-			std::fprintf(stderr, "%s", detail);
-			return false;
+	const bool explicitExtent = Cmdline_window_res.has_value() || Cmdline_res ||
+		(d_width != GR_DEFAULT && d_height != GR_DEFAULT);
+	std::optional<graphics::directx12::ViewportRenderer::Hdr10Output> dx12Hdr10;
+	if (const auto runtime = gr_private_dx12_fsr_mission_directory(); !runtime.empty()) {
+		if (!privateDx12 || Cmdline_graphics_api != GraphicsAPI::Direct3D12 || privateDx12Alias || openxr_requested() ||
+			!runtime.is_absolute()) {
+			return gr_fail_dx12_init("-dx12_dev_fsr_mission needs explicit -dx12 and an absolute matching AMD DX12 runtime path.");
 		}
+		if (!graphics::directx12::embeddedPrivateFsrMission()) {
+			return gr_fail_dx12_init("-dx12_dev_fsr_mission requires FSO_D3D12_EMBED_PRIVATE_FSR_MISSION.");
+		}
+		if (gr_private_dx12_msaa_samples() || gr_private_dx12_smaa_selection() || gr_private_dx12_dxr_sun_requested() ||
+			gr_private_dx12_dxr_ao_samples() || gr_private_dx12_hdr10_requested() || gr_private_dx12_xr_preview_requested() ||
+			Cmdline_env || Shadow_quality != ShadowQuality::Disabled || Gr_aa_mode != AntiAliasMode::None ||
+			!Gr_enable_soft_particles || !Gr_post_processing_enabled) {
+			return gr_fail_dx12_init("-dx12_dev_fsr_mission is a separate SDR-output test: turn off environment maps, shadows and ordinary AA, enable post processing and soft particles, and omit other private options.");
+		}
+	}
+	if (const auto samples = gr_private_dx12_msaa_samples()) {
+		if (!privateDx12 || Cmdline_graphics_api != GraphicsAPI::Direct3D12 || privateDx12Alias) {
+			return gr_fail_dx12_init("-dx12_dev_msaa requires explicit -dx12 and a private Windows validation build.");
+		}
+		if (gr_private_dx12_smaa_selection() || gr_private_dx12_dxr_sun_requested() || gr_private_dx12_dxr_ao_samples() ||
+			gr_private_dx12_hdr10_requested() || gr_private_dx12_xr_preview_requested()) {
+			return gr_fail_dx12_init("-dx12_dev_msaa is a separate SDR diagnostic and cannot be combined with private SMAA, DXR, HDR10 or OpenXR.");
+		}
+		if (!light_deferred_enabled() || !Gr_post_processing_enabled || Cmdline_msaa_enabled != 0 || Gr_aa_mode != AntiAliasMode::None) {
+			return gr_fail_dx12_init("-dx12_dev_msaa requires stock deferred lighting, post processing enabled, ordinary MSAA Off and Anti Aliasing None.");
+		}
+		if (!graphics::directx12::embeddedPrivateMsaa(samples)) {
+			return gr_fail_dx12_init("-dx12_dev_msaa requires FSO_D3D12_EMBED_PRIVATE_MSAA.");
+		}
+	}
+	if (gr_private_dx12_xr_preview_requested()) {
+		if (!privateDx12 || Cmdline_graphics_api != GraphicsAPI::Direct3D12 || privateDx12Alias || openxr_requested()) {
+			return gr_fail_dx12_init("Private DX12 OpenXR previews require explicit -dx12 and cannot be combined with the legacy -vr mode.");
+		}
+#ifndef FS_OPENXR
+		return gr_fail_dx12_init("Private DX12 OpenXR previews require FSO_BUILD_WITH_OPENXR.");
+#endif
+	}
+	if (gr_private_dx12_smaa_selection() &&
+		(!privateDx12 || Cmdline_graphics_api != GraphicsAPI::Direct3D12 || privateDx12Alias)) {
+		return gr_fail_dx12_init("-dx12_dev_smaa requires explicit -dx12 and a private Windows validation build.");
+	}
+	if (gr_private_dx12_dxr_sun_requested() &&
+		(!privateDx12 || Cmdline_graphics_api != GraphicsAPI::Direct3D12 || privateDx12Alias)) {
+		return gr_fail_dx12_init(gr_private_dx12_dxr_error(" requires explicit -dx12 and a private Windows validation build."));
+	}
+	if (gr_private_dx12_dxr_ao_samples()) {
+		if (!privateDx12 || Cmdline_graphics_api != GraphicsAPI::Direct3D12 || privateDx12Alias) {
+			return gr_fail_dx12_init("-dx12_dev_dxr_ao requires explicit -dx12 and a private Windows validation build.");
+		}
+		if (!light_deferred_enabled()) {
+			return gr_fail_dx12_init("-dx12_dev_dxr_ao requires stock deferred lighting.");
+		}
+	}
+	if (!privateDx12 && gr_private_dx12_hdr10_requested()) {
+		return gr_fail_dx12_init("-dx12_dev_hdr10 requires the Direct3D 12 game renderer.");
+	}
+#endif
+	if (privateDx12) {
+		bool allowed = false;
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+		allowed = (PrivateDx12HardwareValidationBuild || PrivateDx12DesktopLaunchValidated) &&
+			!Gr_inited && !Is_standalone && !Fred_running && !Cmdline_debug_window && !Cmdline_dx12_dev_probe &&
+			(d_mode == GraphicsAPI::Default || d_mode == GraphicsAPI::Direct3D12);
+#endif
+		if (!allowed) {
+			return gr_fail_dx12_init("Direct3D 12 requires a Windows validation build and a fresh supported desktop profile. "
+				"Use -opengl or -vulkan to override a saved choice.");
+		}
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+		if (const auto smaa = gr_private_dx12_smaa_selection()) {
+			if (Gr_aa_mode != AntiAliasMode::None || !Gr_post_processing_enabled) {
+				return gr_fail_dx12_init("-dx12_dev_smaa requires ordinary Anti Aliasing set to None and post processing enabled.");
+			}
+			if (!graphics::directx12::privateSmaaShaders(*smaa) ||
+				!graphics::directx12::stockSmaaLookupAssetsValid()) {
+				return gr_fail_dx12_init("-dx12_dev_smaa requires FSO_D3D12_EMBED_PRIVATE_SMAA and unchanged stock lookup textures.");
+			}
+		}
+		if (gr_private_dx12_dxr_sun_requested()) {
+			if (!light_deferred_enabled() || Shadow_quality == ShadowQuality::Disabled ||
+				Shadow_render_method != ShadowRenderMethod::ShadowMap) {
+				return gr_fail_dx12_init(gr_private_dx12_dxr_error(" requires stock deferred lighting, shadows enabled, and the ordinary Shadow Map method."));
+			}
+			const auto shader = graphics::directx12::embeddedPrivateCompute(
+				graphics::directx12::PrivateComputeShader::DirectionalRayVisibility);
+			if (!shader.pShaderBytecode || !shader.BytecodeLength) {
+				return gr_fail_dx12_init(gr_private_dx12_dxr_error(" requires FSO_D3D12_EMBED_PRIVATE_COMPUTE."));
+			}
+			if (gr_private_dx12_dxr_point_requested() && Max_rt_shadow_local_lights <= 0) {
+				return gr_fail_dx12_init(gr_private_dx12_dxr_error(" requires a positive local shadow-light budget."));
+			}
+		}
+		auto detail = gr_private_dx12_desktop_error();
+		if (!detail.empty()) {
+			return gr_fail_dx12_init(std::move(detail));
+		}
+		try {
+			dx12Hdr10 = gr_private_dx12_hdr10_output();
+		} catch (const std::invalid_argument& error) {
+			return gr_fail_dx12_init(error.what());
+		}
+#endif
 	}
 	// Do not overwrite the DX12 owner or silently replace its window.
 	if (os::hasBorrowedMainViewport()) {
@@ -3367,7 +3820,32 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
 	if (privateDx12) {
-		return gr_adopt_private_dx12_game(std::move(graphicsOps), width, height, depth, center_aspect_ratio);
+		using graphics::directx12::desktopResolutionDecision;
+		using graphics::directx12::DesktopResolutionDecision;
+		const int outputWidth = Cmdline_window_res ? Cmdline_window_res->first : width;
+		const int outputHeight = Cmdline_window_res ? Cmdline_window_res->second : height;
+		const bool ordinaryWindow = Using_in_game_options ? Gr_configured_window_state == os::ViewportState::Windowed :
+			(Cmdline_window && !Cmdline_fullscreen_window);
+		std::optional<graphics::directx12::SceneExtent> fixedWorld;
+		switch (desktopResolutionDecision(width, height, outputWidth, outputHeight, explicitExtent, ordinaryWindow, Gr_native_res_hud)) {
+		case DesktopResolutionDecision::Compatible:
+			break;
+		case DesktopResolutionDecision::FixedWindowWorld:
+			if (!gr_private_dx12_fsr_mission_directory().empty() || gr_private_dx12_xr_preview_requested()) {
+				return gr_fail_dx12_init("Private DX12 FSR and OpenXR test routes cannot use an independent fixed world size.");
+			}
+			fixedWorld = graphics::directx12::SceneExtent{static_cast<UINT>(width), static_cast<UINT>(height)};
+			break;
+		case DesktopResolutionDecision::InvalidExtent:
+			return gr_fail_dx12_init("Direct3D 12 requires positive render and window dimensions.");
+		case DesktopResolutionDecision::IndependentWorldSize:
+			return gr_fail_dx12_init("Independent DX12 render resolution needs ordinary windowed mode, the same aspect ratio, "
+				"and a window size at least as large as -render_res. Use compatible sizes or select -opengl or -vulkan.");
+		case DesktopResolutionDecision::IndependentHudSize:
+			return gr_fail_dx12_init("Direct3D 12 does not yet support an independent HUD output scale. "
+				"Turn off HUD at output resolution, use matching sizes, or select -opengl or -vulkan.");
+		}
+		return gr_adopt_private_dx12_game(std::move(graphicsOps), width, height, depth, center_aspect_ratio, dx12Hdr10, fixedWorld);
 	}
 #endif
 	// now try to actually init everything...

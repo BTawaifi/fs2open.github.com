@@ -24,6 +24,10 @@ ShaderLayout modelLayout(ID3D12Device* device, const ForwardModel::Format& forma
 	if (format.batchedTransforms) {
 		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, TransformRegister, 1});
 	}
+	if (format.rayShadows) {
+		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 6, 1});
+		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 160, 1});
+	}
 	if (format.rasterShadows) {
 		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 6, 1});
 		for (const UINT reg : {64u, 224u}) {
@@ -98,12 +102,24 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	  _hasDepth(format.depth != DXGI_FORMAT_UNKNOWN),
 	  _hasGBuffer(std::any_of(format.gBufferFormats.begin(), format.gBufferFormats.end(),
 		  [](DXGI_FORMAT value) { return value != DXGI_FORMAT_UNKNOWN; })), _hullOptics(format.hullOptics),
-	  _batchedTransforms(format.batchedTransforms), _normalSpec(format.normalSpec), _ambient(format.ambient), _dynamicMaterial(format.dynamicMaterial), _rasterShadows(format.rasterShadows)
+	  _batchedTransforms(format.batchedTransforms), _normalSpec(format.normalSpec), _ambient(format.ambient), _dynamicMaterial(format.dynamicMaterial), _rasterShadows(format.rasterShadows),
+	  _rayShadows(format.rayShadows), _geometryMotion(format.geometryMotion), _samples(format.samples)
 {
 	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
 		((format.depthCompare || format.depthWrite) && !_hasDepth)) {
 		throw std::invalid_argument("Stock model pipeline requires shaders, vertex input, color and any enabled depth");
+	}
+	if (_samples != 1 && ((_samples != 4 && _samples != 8 && _samples != 16) || !_hasGBuffer || _geometryMotion)) {
+		throw std::invalid_argument("Native MSAA model pipeline requires the 4x/8x/16x stock G-buffer without motion");
+	}
+	if (_rayShadows && (_rasterShadows || _geometryMotion || _hullOptics || _hasGBuffer || !_hasDepth ||
+		!_dynamicMaterial || !format.depthCompare || !format.depthWrite || format.blend != Blend::Opaque ||
+		format.samples != 1 || format.stencil.enabled)) {
+		throw std::invalid_argument("Native forward rays require ordinary single-sample opaque geometry, without CSM or motion");
+	}
+	if (_geometryMotion && (!_dynamicMaterial || !_hasDepth || !format.depthCompare)) {
+		throw std::invalid_argument("Native motion output requires stock dynamic scene geometry and a depth test");
 	}
 	if (format.stencil.enabled && format.depth != DXGI_FORMAT_D24_UNORM_S8_UINT &&
 		format.depth != DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
@@ -145,6 +161,7 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	pso.RasterizerState.CullMode = format.cull;
 	pso.RasterizerState.FrontCounterClockwise = format.frontCounterClockwise;
 	pso.RasterizerState.DepthClipEnable = TRUE;
+	pso.RasterizerState.MultisampleEnable = _samples > 1;
 	pso.DepthStencilState.DepthEnable = format.depthCompare || format.depthWrite;
 	pso.DepthStencilState.DepthWriteMask = format.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
 	pso.DepthStencilState.DepthFunc = format.depthCompare ? D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_ALWAYS;
@@ -156,12 +173,34 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	pso.DepthStencilState.BackFace = stencil.back;
 	pso.BlendState.RenderTarget[0] = blendState(format);
 	pso.SampleMask = UINT_MAX;
-	pso.SampleDesc.Count = 1;
+	pso.SampleDesc.Count = _samples;
 	pso.NumRenderTargets = 1;
 	pso.RTVFormats[0] = format.color;
 	if (_hasGBuffer) {
 		pso.NumRenderTargets += ExtraGBufferTargets;
 		std::copy(format.gBufferFormats.begin(), format.gBufferFormats.end(), pso.RTVFormats + 1);
+	}
+	if (_geometryMotion) {
+		pso.BlendState.IndependentBlendEnable = TRUE;
+		for (UINT i = 1; i < pso.NumRenderTargets; ++i) {
+			pso.BlendState.RenderTarget[i] = pso.BlendState.RenderTarget[0];
+		}
+		const auto index = pso.NumRenderTargets++;
+		pso.RTVFormats[index] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		auto& motion = pso.BlendState.RenderTarget[index];
+		motion.BlendEnable = TRUE;
+		motion.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+		motion.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+		motion.BlendOp = D3D12_BLEND_OP_ADD;
+		motion.SrcBlendAlpha = D3D12_BLEND_ONE;
+		motion.DestBlendAlpha = D3D12_BLEND_ZERO;
+		motion.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+		motion.LogicOp = D3D12_LOGIC_OP_NOOP;
+		// Coverage only selects the RGB source; stock Vulkan does not store
+		// it in the motion texture.
+		motion.RenderTargetWriteMask = (format.colorWriteMask & D3D12_COLOR_WRITE_ENABLE_RED) != 0
+			? D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE
+			: 0;
 	}
 	pso.DSVFormat = format.depth;
 	check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(_pipeline.GetAddressOf())),
@@ -180,12 +219,13 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 
 void ForwardModel::bindMaps(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const Target& target, const FrameUpload::Slice& constants, const Maps& maps, const D3D12_SAMPLER_DESC& sampler,
-	UINT8 stencilRef, const FrameUpload::Slice* warp, const FrameUpload::Slice* transforms, const RasterShadow* shadow, const SceneSample* scene) const
+	UINT8 stencilRef, const FrameUpload::Slice* warp, const FrameUpload::Slice* transforms, const RasterShadow* shadow,
+	const SceneSample* scene, const RayShadow* ray) const
 {
 	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
 	constexpr UINT warpPaddedSize = (ModelWarpBytes + alignment - 1) & ~(alignment - 1);
-	if (!list || !target.color.ptr || _hasDepth != (target.depth.ptr != 0) || target.viewport.Width <= 0 ||
+	if (!list || !target.color.ptr || target.samples != _samples || _hasDepth != (target.depth.ptr != 0) || target.viewport.Width <= 0 ||
 		target.viewport.Height <= 0 || target.scissor.left >= target.scissor.right ||
 		target.scissor.top >= target.scissor.bottom || !constants.resource || !constants.gpu ||
 		constants.gpu % alignment || constants.size < paddedSize || (!_dynamicMaterial && (!maps.diffuse || _normalSpec != (maps.specular != nullptr) ||
@@ -194,6 +234,9 @@ void ForwardModel::bindMaps(ID3D12GraphicsCommandList* list, FrameDescriptors& d
 		_hullOptics != (warp != nullptr) || (warp &&
 			(!warp->resource || !warp->gpu || warp->gpu % alignment || warp->size < warpPaddedSize))) {
 		throw std::invalid_argument("Invalid stock model draw resources or targets");
+	}
+	if (_geometryMotion != (target.motion.ptr != 0)) {
+		throw std::invalid_argument("Native motion PSO and motion RTV must be selected together");
 	}
 	if (std::any_of(target.gBuffer.begin(), target.gBuffer.end(), [this](D3D12_CPU_DESCRIPTOR_HANDLE handle) {
 			return _hasGBuffer != (handle.ptr != 0);
@@ -208,6 +251,15 @@ void ForwardModel::bindMaps(ID3D12GraphicsCommandList* list, FrameDescriptors& d
 			}
 			upload.retain(map->resource());
 		}
+	}
+	if (_rayShadows != (ray != nullptr) || (ray && shadow)) {
+		throw std::invalid_argument("D3D12 forward rays require their own native TLAS lease");
+	}
+	if (ray && (ray->query.commands != list || !ray->query.address ||
+		ray->query.address % D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT ||
+		!ray->constants.gpu || ray->constants.gpu % alignment ||
+		ray->constants.size != ((CascadeConstantBytes + alignment - 1) & ~(alignment - 1)))) {
+		throw std::invalid_argument("DX12 forward ray bindings disagree with the active recording or constants ABI");
 	}
 	if (_rasterShadows != (shadow != nullptr)) {
 		throw std::invalid_argument("D3D12 forward CSM needs its current native cascade binding");
@@ -232,6 +284,15 @@ void ForwardModel::bindMaps(ID3D12GraphicsCommandList* list, FrameDescriptors& d
 		upload.retain(scene->image);
 	}
 	const auto tables = _layout.reserve(descriptors);
+	if (ray) {
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC constants{ray->constants.gpu, static_cast<UINT>(ray->constants.size)};
+		_device->CreateConstantBufferView(&constants, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 6));
+		D3D12_SHADER_RESOURCE_VIEW_DESC as{};
+		as.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+		as.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		as.RaytracingAccelerationStructure.Location = ray->query.address;
+		_device->CreateShaderResourceView(nullptr, &as, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 160));
+	}
 	if (shadow) {
 		const auto& depth = shadow->depth;
 		const auto& data = shadow->constants;
@@ -295,14 +356,17 @@ void ForwardModel::bindMaps(ID3D12GraphicsCommandList* list, FrameDescriptors& d
 	_device->CreateSampler(&sceneSampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, SceneRegister));
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(_pipeline.Get());
+	std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2 + ExtraGBufferTargets> targets{};
+	UINT targetCount = 1;
+	targets[0] = target.color;
 	if (_hasGBuffer) {
-		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 1 + ExtraGBufferTargets> targets{};
-		targets.front() = target.color;
 		std::copy(target.gBuffer.begin(), target.gBuffer.end(), targets.begin() + 1);
-		list->OMSetRenderTargets(static_cast<UINT>(targets.size()), targets.data(), FALSE, &target.depth);
-	} else {
-		list->OMSetRenderTargets(1, &target.color, FALSE, _hasDepth ? &target.depth : nullptr);
+		targetCount += ExtraGBufferTargets;
 	}
+	if (_geometryMotion) {
+		targets[targetCount++] = target.motion;
+	}
+	list->OMSetRenderTargets(targetCount, targets.data(), FALSE, _hasDepth ? &target.depth : nullptr);
 	list->OMSetStencilRef(stencilRef);
 	list->RSSetViewports(1, &target.viewport);
 	list->RSSetScissorRects(1, &target.scissor);

@@ -9,6 +9,10 @@ precision highp sampler2DArray;
 #include "z-compress.sdr"
 
 layout(location = 0) out vec4 fragOut0;
+#ifdef FSO_D3D12_PARTICLE_TEMPORAL
+layout(location = 1) out vec4 particleReactive;
+layout(location = 2) out vec4 particleComposition;
+#endif
 
 #ifdef VULKAN
 layout(location = 0) in vec4 fragTexCoord;
@@ -81,6 +85,9 @@ void main()
 	float offset_len = length(offset);
 	if ( offset_len > fragRadius ) {
 		fragOut0 = vec4(0.0, 0.0, 0.0, 0.0);
+#ifdef FSO_D3D12_PARTICLE_TEMPORAL
+		particleReactive = particleComposition = vec4(0.0);
+#endif
 #if defined(VULKAN) && !defined(FSO_D3D12_PARTICLE_COLOR)
 		fragOut6 = vec4(0.0);
 #endif
@@ -100,8 +107,16 @@ void main()
 		}
 		fragDepthLinear = -fragPosition.z;
 	} else {
+#ifdef FSO_D3D12_PARTICLE_TEMPORAL
+		// Native paired world depth is regular D3D [0,1]. Use the
+		// actual view-space particle depth, not an OpenGL Z inverse.
+		float d = clamp(sceneDepth.x, 0.0, 1.0);
+		sceneDepthLinear = 1.0 / ((1.0 - d) / nearZ + d / farZ);
+		fragDepthLinear = -fragPosition.z;
+#else
 		sceneDepthLinear = ( 2.0 * farZ * nearZ ) / ( farZ + nearZ - sceneDepth.x * (farZ-nearZ) );
 		fragDepthLinear = ( 2.0 * farZ * nearZ ) / ( farZ + nearZ - gl_FragCoord.z * (farZ-nearZ) );
+#endif
 	}
 	// assume UV of 0.5, 0.5 is the centroid of this sphere volume
 	float depthOffset = sqrt((fragRadius*fragRadius) - (offset_len*offset_len));
@@ -111,6 +126,15 @@ void main()
 	fragmentColor.rgb *= (srgb == 1) ? 1.5 : 1.0;
 	fragmentColor = (blend_alpha == 1) ? vec4(fragmentColor.rgb, fragmentColor.a * intensity) : vec4(fragmentColor.rgb * intensity, fragmentColor.a);
 	fragOut0 = max(fragmentColor, vec4(0.0));
+#ifdef FSO_D3D12_PARTICLE_TEMPORAL
+	// Independent R8 blending unions this coverage without altering the
+	// opaque motion/depth. Additive ONE+ONE color is independent of alpha,
+	// so fully reject history anywhere this effect contributes visible RGB.
+	// Use the final, soft-depth-faded value: black or occluded adds nothing.
+	float coverage = blend_alpha == 1 ? clamp(fragOut0.a, 0.0, 1.0)
+		: float(max(fragOut0.r, max(fragOut0.g, fragOut0.b)) > 0.0);
+	particleReactive = particleComposition = vec4(coverage, 0.0, 0.0, coverage);
+#endif
 #if defined(VULKAN) && !defined(FSO_D3D12_PARTICLE_COLOR)
 	fragOut6 = effect_motion(fragVelocityCurClip, fragVelocityPrevClip, fragHasMotion, velocityUvScale, fragOut0);
 #endif

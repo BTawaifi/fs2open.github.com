@@ -30,6 +30,9 @@ public:
 	View bindRange(int handle, std::size_t offset, std::size_t bytes,
 		ID3D12GraphicsCommandList* list, FrameUpload& frame);
 	const std::vector<std::uint8_t>& data(int handle) const;
+	// Cross-frame immutable geometry cache key. Missing, mapped, dynamic
+	// and streaming buffers deliberately never provide a static revision.
+	std::optional<std::uint64_t> staticRevision(int handle) const noexcept;
 
 private:
 	struct Entry {

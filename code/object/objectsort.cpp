@@ -10,6 +10,7 @@
 
 
 #include <algorithm>
+#include <cmath>
 #include <list>
 #include <vector>
 
@@ -37,6 +38,11 @@
 #include "decals/decals.h"
 #include "freespace.h"
 #include "utils/modular_curves.h"
+
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+#include "graphics/directx12/native_openxr_game_preview.h"
+#include "scripting/global_hooks.h"
+#endif
 
 class sorted_obj
 {
@@ -406,6 +412,67 @@ void obj_render_queue_all()
 	shipfx_alcubierre_prepare_frame();
 
 	bool full_neb = is_full_nebula();
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	auto* xrPreview = (!full_neb && !has_transits && Shadow_quality == ShadowQuality::Disabled &&
+		!scripting::hooks::OnObjectRender->isActive())
+		? gr_private_dx12_xr_mission_preview() : nullptr;
+	using Preview = graphics::directx12::NativeOpenXRGamePreview;
+	struct Nomination { const object* owner; int signature, instance; };
+	std::array<Nomination, Preview::MaxMissionProps> xrProps{};
+	Preview::MissionPropRanges xrRanges{};
+	std::size_t xrPropCount = 0;
+	if (xrPreview && xrPreview->canCaptureMissionFrame() && Viewer_obj && Viewer_obj->type == OBJ_SHIP &&
+		!(Viewer_mode & VM_TOPDOWN)) {
+		for (int n = 0; n <= Highest_object_index; ++n) {
+			const auto& candidate = Objects[n];
+			if (&candidate == Viewer_obj || candidate.type == OBJ_NONE ||
+				!candidate.flags[Object::Object_Flags::Renders] ||
+				candidate.flags[Object::Object_Flags::Should_be_dead]) {
+				continue;
+			}
+			if (candidate.type != OBJ_PROP || xrPropCount == xrProps.size() || candidate.instance < 0 ||
+				!std::isfinite(candidate.radius) || candidate.radius <= 0.0f) {
+				xrPropCount = 0;
+				break;
+			}
+			// The desktop can drop objects which are visible to a wide eye
+			// frustum. Never submit a partial world assembled from that list.
+			const bool whollyDesktopVisible = std::all_of(std::begin(check_offsets), std::end(check_offsets),
+				[&](const vec3d& extent) {
+					vec3d point, rotated;
+					vm_vec_scale_add(&point, &candidate.pos, &extent, candidate.radius);
+					return g3_rotate_vector(&rotated, &point) == 0 &&
+						std::all_of(std::begin(rotated.a1d), std::end(rotated.a1d),
+							[](float axis) { return std::isfinite(axis); });
+				});
+			auto* instance = prop_id_lookup(candidate.instance);
+			if (!whollyDesktopVisible || !instance || !instance->mission_authored || instance->objnum != n ||
+				instance->prop_info_index < 0 ||
+				static_cast<std::size_t>(instance->prop_info_index) >= Prop_info.size() ||
+				instance->model_instance_num < 0 ||
+				instance->flags[Prop::Prop_Flags::Render_with_alpha_mult] ||
+				instance->flags[Prop::Prop_Flags::Draw_as_wireframe]) {
+				xrPropCount = 0;
+				break;
+			}
+			const auto* modelInstance = model_get_instance(instance->model_instance_num);
+			const auto* model = modelInstance && modelInstance->model_num >= 0 ? model_get(modelInstance->model_num) : nullptr;
+			const bool lit = !Prop_info[instance->prop_info_index].flags[Prop::Info_Flags::No_lighting] &&
+				!instance->flags[Prop::Prop_Flags::Render_without_light];
+			if (!model || !xrPreview->admitMissionProp(*model, *modelInstance, lit)) {
+				xrPropCount = 0;
+				break;
+			}
+			xrProps[xrPropCount] = {&candidate, candidate.signature, candidate.instance};
+			xrRanges[xrPropCount].lit = lit;
+			if (model->n_models > 1 || model->n_detail_levels > 1) {
+				xrRanges[xrPropCount].batchedModel = model;
+			}
+			++xrPropCount;
+		}
+	}
+	std::size_t xrQueuedProps = 0;
+#endif
 
 	for ( i = 0; i <= Highest_object_index; i++,objp++ ) {
 		if ( (objp->type != OBJ_NONE) && ( objp->flags [Object::Object_Flags::Renders] ) )	{
@@ -441,11 +508,40 @@ void obj_render_queue_all()
 			}
 
             objp->flags.set(Object::Object_Flags::Was_rendered);
-			obj_queue_render(objp, &scene);
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+			const bool xrCandidate = xrQueuedProps < xrPropCount && xrProps[xrQueuedProps].owner == objp &&
+				xrProps[xrQueuedProps].signature == objp->signature && xrProps[xrQueuedProps].instance == objp->instance &&
+				objp->type == OBJ_PROP;
+			if (xrCandidate) {
+				auto& range = xrRanges[xrQueuedProps++];
+				range.first = scene.privatePreparedDrawCount();
+				range.batchFirst = scene.privatePreparedBatchRows().size();
+				if (range.batchedModel) {
+					obj_queue_render(objp, &scene); // Ordinary desktop batch/LOD; no override.
+				} else {
+					scene.queuePrivatePreviewUnbatched([&] { obj_queue_render(objp, &scene); });
+				}
+				const auto batchEnd = scene.privatePreparedBatchRows().size();
+				if (batchEnd >= range.batchFirst) {
+					range.batchCount = batchEnd - range.batchFirst;
+				}
+				range.count = scene.privatePreparedDrawCount() - range.first;
+			} else
+#endif
+			{
+				obj_queue_render(objp, &scene);
+			}
 		}
 	}
 
 	scene.init_render();
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	// All nominated objects must actually contribute. Model IDs/textures
+	// are not provenance: several props can share the same loaded POF.
+	if (xrPreview && xrPropCount && xrQueuedProps == xrPropCount && effect_ships.empty()) {
+		xrPreview->captureMissionWorld(scene, xrRanges, xrPropCount);
+	}
+#endif
 
 	if (Shadow_quality != ShadowQuality::Disabled) {
 		shadow_cascade_params_bind(Num_cockpit_shadow_cascades, Num_shadow_cascades);

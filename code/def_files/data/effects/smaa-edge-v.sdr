@@ -24,6 +24,10 @@ void main() {
 	vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 	fragTexCoord = uv;
 	gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+#ifdef FSO_D3D12_TOP_LEFT_FULLSCREEN
+	uv.y = 1.0 - uv.y;
+	fragTexCoord = uv;
+#endif
 	SMAAEdgeDetectionVS(uv, fragOffset);
 }
 #else

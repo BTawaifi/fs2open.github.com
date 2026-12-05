@@ -1,8 +1,12 @@
 #include "viewport.h"
+#include "engine_post_effects.h"
 #include "shader_pack.h"
+#include "stock_smaa.h"
 
 #include <SDL3/SDL_video.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <string>
 
@@ -22,12 +26,52 @@ HWND nativeWindow(SDL_Window* window)
 	return hwnd;
 }
 
+std::optional<ViewportRenderer::Hdr10Output> validateHdr10(std::optional<ViewportRenderer::Hdr10Output> hdr10, bool warp)
+{
+	if (hdr10 && (warp || !std::isfinite(hdr10->paperWhiteNits) || !std::isfinite(hdr10->peakNits) ||
+			hdr10->paperWhiteNits <= 0 || hdr10->peakNits < hdr10->paperWhiteNits || hdr10->peakNits > 10000)) {
+		throw std::invalid_argument("D3D12 HDR10 requires hardware and 0 < paper white <= peak <= 10000 nits");
+	}
+	return hdr10;
+}
+
+SceneRenderScale validateScale(SceneRenderScale scale)
+{
+	if (!validSceneScale(scale)) {
+		throw std::invalid_argument("D3D12 scene scale must be a positive ratio no larger than one");
+	}
+	return scale;
+}
+
+std::optional<SceneExtent> validateFixedScene(std::optional<SceneExtent> extent, SceneRenderScale scale)
+{
+	if (extent && (scale.numerator != scale.denominator || !extent->width || !extent->height ||
+		extent->width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || extent->height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)) {
+		throw std::invalid_argument("D3D12 fixed world extent requires valid dimensions and no relative scale");
+	}
+	return extent;
+}
+
 } // namespace
 
-ViewportRenderer::ViewportRenderer(SDL_Window* window, bool warp, bool debug)
-	: _window(window), _hwnd(nativeWindow(window)), _device(Device::create(warp, debug)), _uploads(_device.gpu.Get()),
-	  _descriptors(_device.gpu.Get())
+ViewportRenderer::ViewportRenderer(SDL_Window* window, bool warp, bool debug, std::optional<Hdr10Output> hdr10,
+	SceneRenderScale sceneScale, std::optional<SceneExtent> fixedSceneExtent, bool nativeSceneFallback)
+	: _window(window), _hwnd(nativeWindow(window)), _hdr10(validateHdr10(hdr10, warp)),
+	  _sceneScale(validateScale(sceneScale)), _fixedSceneExtent(validateFixedScene(fixedSceneExtent, _sceneScale)),
+	  _nativeSceneFallback(nativeSceneFallback), _device(Device::create(warp, debug)),
+	  _uploads(_device.gpu.Get()), _descriptors(_device.gpu.Get())
 {
+	if (_nativeSceneFallback && (_fixedSceneExtent || _sceneScale.numerator == _sceneScale.denominator)) {
+		throw std::invalid_argument("DX12 native scene fallback requires a separate strictly scaled world pool");
+	}
+	if (_hdr10) {
+		const auto shader = embeddedStockShader(StockShader::GammaHdr10);
+		if (!shader) {
+			throw std::runtime_error("D3D12 HDR10 composition requires the embedded stock PQ output shader");
+		}
+		_hdr10GammaPass = std::make_unique<FullscreenPass>(_device.gpu.Get(), DXGI_FORMAT_R10G10B10A2_UNORM,
+			4 * sizeof(float), shader.vertex, shader.pixel);
+	}
 }
 
 bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
@@ -47,25 +91,98 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 		}
 		return false;
 	}
-	if (!_swapChain) {
-		_swapChain = std::make_unique<SwapChain>(_device, _hwnd, static_cast<UINT>(width), static_cast<UINT>(height));
-	} else {
-		const auto changed = _swapChain->width() != static_cast<UINT>(width) ||
-		                     _swapChain->height() != static_cast<UINT>(height);
-		_swapChain->resize(static_cast<UINT>(width), static_cast<UINT>(height));
-		if (changed) {
-			// Resize has drained submissions that could reference the old scene.
-			_scene.reset();
-			_composition.reset();
-			_compositionReadback.reset();
-			_compositionInitialized = false;
-			_sceneInitialized = false;
+	const auto widthPx = static_cast<UINT>(width);
+	const auto heightPx = static_cast<UINT>(height);
+	if (_fixedSceneExtent && !compatibleFixedSceneAspect(*_fixedSceneExtent, {widthPx, heightPx})) {
+		// Ignore transient incompatible window sizes without touching our
+		// existing drawable or world resources. The next matching size
+		// resumes through the normal resize path.
+		if (!_incompatibleFixedAspectLogged) {
+			std::fputs("DX12 fixed world: waiting for a matching window aspect before presenting\n", stderr);
+			_incompatibleFixedAspectLogged = true;
 		}
+		return false;
+	}
+	_incompatibleFixedAspectLogged = false;
+	using Encoding = SwapChain::OutputEncoding;
+	auto encoding = hdr10Active() ? Encoding::Hdr10 : Encoding::Sdr;
+	bool rechecked = false;
+	if (_hdr10) {
+		const auto monitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONULL);
+		const bool moved = monitor != _outputMonitor;
+		const bool factoryStale = !_device.factory->IsCurrent();
+		if (moved) {
+			_hdrOutputRetry.refreshEnvironment();
+		}
+		const bool retry = _hdrOutputRetry.pending() && _hdrOutputRetry.consumeIfDue(GetTickCount64());
+		if (!_swapChain || moved || factoryStale || retry) {
+			rechecked = true;
+			_outputMonitor = monitor;
+			bool current = !factoryStale;
+			if (factoryStale) {
+				Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+				if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf())))) {
+					_device.factory = std::move(factory);
+					_hdrOutputRetry.refreshEnvironment();
+					current = true;
+				}
+			}
+			encoding = current && SwapChain::monitorSupportsHdr10(*_device.factory.Get(), monitor)
+				? Encoding::Hdr10 : Encoding::Sdr;
+		}
+	}
+
+	const bool resized = _swapChain && (_swapChain->width() != widthPx || _swapChain->height() != heightPx);
+	bool changed = resized || (_swapChain && _swapChain->outputEncoding() != encoding);
+	if (_swapChain && _swapChain->outputEncoding() != encoding) {
+		_swapChain->finish();
+		_swapChain.reset(); // DXGI allows only one flip-model swap chain per HWND.
+	}
+	try {
+		if (!_swapChain) {
+			_swapChain = std::make_unique<SwapChain>(_device, _hwnd, widthPx, heightPx, encoding);
+		} else {
+			_swapChain->resize(widthPx, heightPx);
+			if (rechecked && !resized && hdr10Active()) {
+				_swapChain->refreshOutputEncoding();
+			}
+		}
+	} catch (const HResultError& error) {
+		if (encoding != Encoding::Hdr10 || error.code() != DXGI_ERROR_UNSUPPORTED) {
+			throw;
+		}
+		// The output can change between enumeration and negotiation. An
+		// unsupported display is a request fallback, not a device failure.
+		if (_swapChain) {
+			_swapChain->finish();
+			_swapChain.reset();
+			changed = true;
+		}
+		_swapChain = std::make_unique<SwapChain>(_device, _hwnd, widthPx, heightPx);
+		// Enumeration can report HDR before presentation accepts the
+		// color space. Retry once even if the monitor/factory stay put.
+		_hdrOutputRetry.unavailable(GetTickCount64());
+	}
+	if (hdr10Active()) {
+		_hdrOutputRetry.negotiated();
+	}
+	if (changed) {
+		// Resize or format switch drained submissions using our old targets.
+		if (!_fixedSceneExtent) {
+			_scene.reset();
+			_alternateScene.reset();
+			_sceneInitialized = _alternateSceneInitialized = false;
+		}
+		_composition.reset();
+		_compositionReadback.reset();
+		_compositionInitialized = false;
 	}
 	if (!_swapChain->beginFrame(recording)) {
 		return false;
 	}
 	_active = recording;
+	selectScenePool(false);
+	_sceneSelectionLocked = false;
 	try {
 		_uploads.begin(recording.slot);
 		_descriptors.begin(recording.slot);
@@ -85,7 +202,7 @@ SwapChain::Checkpoint ViewportRenderer::synchronizationPoint()
 }
 
 bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback, std::array<UINT, 2> pixelAt,
-	SwapChain::Screenshot* screenshot)
+	SwapChain::Screenshot* screenshot, SwapChain::Hdr10Pixel* hdr10Validation)
 {
 	if (!_active) {
 		throw std::logic_error("Cannot present before acquiring the D3D12 drawable");
@@ -95,19 +212,51 @@ bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback
 	if (_sceneOpen || _compositionOpen) {
 		throw std::logic_error("Close active D3D12 passes before presentation");
 	}
+	if (hdr10Validation && !hdr10Active()) {
+		throw std::logic_error("Packed PQ validation needs an active HDR10 viewport");
+	}
 	try {
+		if (hdr10Active()) {
+			if (!_hdr10Pending) {
+				throw std::logic_error("D3D12 HDR10 presentation requires a completed composition");
+			}
+			if ((readback || hdr10Validation) && (pixelAt[0] >= _active->width || pixelAt[1] >= _active->height)) {
+				throw std::out_of_range("D3D12 HDR capture pixel is outside the drawable");
+			}
+			if (screenshot || readback) {
+				const D3D12_BOX region = screenshot
+					? D3D12_BOX{0, 0, 0, _active->width, _active->height, 1}
+					: D3D12_BOX{pixelAt[0], pixelAt[1], 0, pixelAt[0] + 1, pixelAt[1] + 1, 1};
+				// Match stock HDR PNG semantics: clip the app-owned pre-gamma
+				// extended-sRGB composition to SDR; never copy packed PQ.
+				auto capture = readbackSdrComposition(*_hdr10Pending, 1.0f, region);
+				if (readback) {
+					const auto offset = screenshot ? 4 * (static_cast<std::size_t>(pixelAt[1]) * capture.width + pixelAt[0]) : 0;
+					std::copy_n(capture.rgba.data() + offset, readback->size(), readback->data());
+					readback = nullptr;
+				}
+				if (screenshot) {
+					*screenshot = std::move(capture);
+					screenshot = nullptr;
+				}
+			}
+			encodeDisplay(*_hdr10Pending, {_active->color, _active->rtv, _active->width, _active->height},
+				_hdr10PendingGamma, true);
+			_compositionEncoded = true;
+		}
 		return _swapChain->submitFrame(vsync ? 1 : 0, readback, [](void* context) noexcept {
 			auto& viewport = *static_cast<ViewportRenderer*>(context);
 			// Only transfer recording ownership after ExecuteCommandLists.
 			// Invalid readback coordinates or staging allocation can fail
 			// before then; the caller can retry or abandon that same list.
 			viewport._active.reset();
+			viewport._hdr10Pending.reset();
 			viewport._descriptors.seal();
 			viewport._uploads.finish(true);
 			viewport._sceneInitialized |= viewport._sceneTouched;
 			viewport._sceneTouched = false;
 			viewport._compositionInitialized |= viewport._compositionEncoded;
-		}, this, pixelAt, screenshot);
+		}, this, pixelAt, screenshot, hdr10Validation);
 	} catch (...) {
 		if (!_swapChain->canRecord()) {
 			const auto failure = std::current_exception();
@@ -121,6 +270,7 @@ bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback
 void ViewportRenderer::discardFrame()
 {
 	_active.reset();
+	_hdr10Pending.reset();
 	_sceneTouched = false;
 	std::exception_ptr closeFailure;
 	if (_swapChain) {
@@ -155,7 +305,7 @@ void ViewportRenderer::drain()
 SwapChain::Screenshot ViewportRenderer::flushStableReadback(ID3D12Resource* source, UINT subresource,
 	D3D12_RESOURCE_STATES sourceState, const D3D12_BOX& region, bool compositionCommitted)
 {
-	if (!_active || _sceneOpen || _compositionOpen || _compositionEncoded) {
+	if (!_active || _sceneOpen || _compositionOpen || (_compositionEncoded && !_hdr10Pending)) {
 		throw std::logic_error("D3D12 readback requires all persistent attachments to be closed");
 	}
 	struct Prefix {
@@ -223,22 +373,36 @@ SwapChain::Screenshot ViewportRenderer::readbackComposition(float gamma, const D
 		region.bottom > _active->height || region.front != 0 || region.back != 1) {
 		throw std::out_of_range("D3D12 display readback region is outside current composition");
 	}
+	const auto source = _composition->end(_active->commands);
+	_compositionOpen = false;
+	try {
+		auto result = readbackSdrComposition(source, hdr10Active() ? 1.0f : gamma, region);
+		restoreCompositionAfterReadback();
+		return result;
+	} catch (...) {
+		// The staging pass may have recorded barriers or committed a
+		// prefix. Abandon only the remaining suffix rather than leave a
+		// partially closed composition reusable by a caller.
+		try { discardFrame(); } catch (...) {}
+		throw;
+	}
+}
+
+SwapChain::Screenshot ViewportRenderer::readbackSdrComposition(const FullscreenPass::Source& source, float gamma,
+	const D3D12_BOX& region)
+{
 	if (!_compositionReadback) {
 		_compositionReadback = std::make_unique<TextureUpload>(_device.gpu.Get(),
 			_active->width, _active->height, 1, 1, SwapChain::Format, true);
 	}
-	const auto source = _composition->end(_active->commands);
-	_compositionOpen = false;
 	try {
 		const auto rtv = _compositionReadback->beginRendering(_active->commands, _uploads);
 		auto* image = _compositionReadback->resource();
-		encodeDisplay(source, {image, rtv, _active->width, _active->height}, gamma);
+		encodeDisplay(source, {image, rtv, _active->width, _active->height}, gamma, false);
 		_compositionReadback->endRendering(_active->commands);
 		constexpr auto sample = static_cast<D3D12_RESOURCE_STATES>(
 			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-		auto result = flushStableReadback(image, 0, sample, region, true);
-		restoreCompositionAfterReadback();
-		return result;
+		return flushStableReadback(image, 0, sample, region, true);
 	} catch (...) {
 		// Any partially written staging target belongs to the abandoned list.
 		_compositionReadback->abandonRendering();
@@ -252,6 +416,9 @@ void ViewportRenderer::drawSolid(const SolidDraw::Vertex* vertices, UINT count, 
 		throw std::logic_error("Cannot draw to the swap chain outside the D3D12 presentation pass");
 	}
 	const auto composition = activeComposition();
+	if (hdr10Active() && !composition) {
+		throw std::logic_error("D3D12 HDR10 draws require the FP16 composition target");
+	}
 	auto& renderer = _solid[composition ? 1 : 0];
 	if (!renderer) {
 		renderer = std::make_unique<SolidDraw>(_device.gpu.Get(), composition ? CompositionTarget::Format : SwapChain::Format);
@@ -266,6 +433,9 @@ void ViewportRenderer::drawBitmap(const TextureUpload& texture, UINT layer, cons
 		throw std::logic_error("Cannot draw a bitmap outside the D3D12 presentation pass");
 	}
 	const auto composition = activeComposition();
+	if (hdr10Active() && !composition) {
+		throw std::logic_error("D3D12 HDR10 draws require the FP16 composition target");
+	}
 	auto& renderer = _bitmap[composition ? 1 : 0];
 	if (!renderer) {
 		renderer = std::make_unique<BitmapDraw>(_device.gpu.Get(), composition ? CompositionTarget::Format : SwapChain::Format);
@@ -273,16 +443,70 @@ void ViewportRenderer::drawBitmap(const TextureUpload& texture, UINT layer, cons
 	renderer->triangles(composition.value_or(*_active), _uploads, _descriptors, texture, layer, vertices, count, clip);
 }
 
-SceneTargets& ViewportRenderer::beginScene(bool clear)
+void ViewportRenderer::selectScenePool(bool native) noexcept
 {
-	if (!_active || _sceneOpen || _compositionOpen || _compositionEncoded) {
-		throw std::logic_error("D3D12 scene geometry requires an acquired frame and no open pass");
+	if (native != _nativeSceneSelected) {
+		_scene.swap(_alternateScene);
+		std::swap(_sceneInitialized, _alternateSceneInitialized);
+		_nativeSceneSelected = native;
 	}
+}
+
+void ViewportRenderer::selectNativeScene()
+{
+	if (!_nativeSceneFallback || !_active || _nativeSceneSelected || _sceneSelectionLocked ||
+		_sceneOpen || _sceneTouched || _compositionOpen || _compositionEncoded) {
+		throw std::logic_error("DX12 native world fallback must be selected once before scene recording");
+	}
+	selectScenePool(true);
+}
+
+std::optional<SceneExtent> ViewportRenderer::drawableExtent() const noexcept
+{
+	if (_active) {
+		return SceneExtent{_active->width, _active->height};
+	}
+	int width = 0, height = 0;
+	if ((SDL_GetWindowFlags(_window) & SDL_WINDOW_MINIMIZED) ||
+		!SDL_GetWindowSizeInPixels(_window, &width, &height) || width <= 0 || height <= 0) {
+		return std::nullopt;
+	}
+	return SceneExtent{static_cast<UINT>(width), static_cast<UINT>(height)};
+}
+
+SceneExtent ViewportRenderer::sceneExtent() const
+{
+	if (!_active) {
+		throw std::logic_error("D3D12 scene extent requires an active drawable");
+	}
+	if (_nativeSceneSelected) {
+		return {_active->width, _active->height};
+	}
+	if (_fixedSceneExtent) {
+		return *_fixedSceneExtent;
+	}
+	const auto extent = chooseSceneExtent({_active->width, _active->height}, _sceneScale);
+	if (!extent) {
+		throw std::invalid_argument("D3D12 experimental scene scale cannot preserve the drawable aspect at this size");
+	}
+	return *extent;
+}
+
+SceneTargets& ViewportRenderer::beginScene(bool clear, bool geometryMotion)
+{
+	if (!_active || _sceneOpen || _compositionOpen || _compositionEncoded || (_nativeSceneSelected && geometryMotion)) {
+		throw std::logic_error("D3D12 scene requires an acquired frame, no open pass, and no motion in the native fallback pool");
+	}
+	_sceneSelectionLocked = true;
+	const auto extent = sceneExtent();
 	if (!_scene) {
-		_scene = std::make_unique<SceneTargets>(_device.gpu.Get(), _active->width, _active->height);
+		_scene = std::make_unique<SceneTargets>(_device.gpu.Get(), extent.width, extent.height, geometryMotion);
 		clear = true;
 	}
-	_scene->beginGeometry(_active->commands, clear || (!_sceneInitialized && !_sceneTouched));
+	if (_scene->hasGeometryMotion() != geometryMotion || _scene->width() != extent.width || _scene->height() != extent.height) {
+		throw std::logic_error("Native scene attachment layout cannot change during viewport ownership");
+	}
+	_scene->beginGeometry(_active->commands, clear || (!_sceneInitialized && !_sceneTouched), geometryMotion ? &_uploads : nullptr);
 	_sceneOpen = true;
 	_sceneTouched = true;
 	return *_scene;
@@ -322,6 +546,14 @@ SceneTargets::SampledColor ViewportRenderer::beginParticleDepth(bool allowPositi
 	return _scene->beginParticleDepth(_active->commands, allowPosition);
 }
 
+SceneTargets::ParticleMaskHandles ViewportRenderer::beginTemporalParticles()
+{
+	if (!_active || !_sceneOpen) {
+		throw std::logic_error("Native temporal particles require an active scene");
+	}
+	return _scene->beginTemporalParticles(_active->commands, _uploads);
+}
+
 void ViewportRenderer::endParticleDepth()
 {
 	_scene->endParticleDepth(_active->commands);
@@ -333,6 +565,22 @@ void ViewportRenderer::beginDeferredGeometry(bool clearNonColor)
 		throw std::logic_error("D3D12 deferred geometry requires an active scene");
 	}
 	_scene->beginDeferredGeometry(_active->commands, clearNonColor);
+}
+
+void ViewportRenderer::beginMsaaDeferredGeometry(const StockMsaaResolve& resolve)
+{
+	if (!_active || !_sceneOpen || !_scene) {
+		throw std::logic_error("DX12 MSAA deferred geometry requires an active world scene");
+	}
+	_scene->beginMsaaDeferredGeometry(_active->commands, _descriptors, _uploads, resolve);
+}
+
+void ViewportRenderer::resolveMsaaDeferredGeometry(const StockMsaaResolve& resolve, float horizontalFov)
+{
+	if (!_active || !_sceneOpen || !_scene) {
+		throw std::logic_error("DX12 MSAA resolve requires the active world scene");
+	}
+	_scene->resolveMsaaDeferredGeometry(_active->commands, _descriptors, _uploads, resolve, horizontalFov);
 }
 
 SceneTargets::DeferredGeometryViews ViewportRenderer::deferredGeometryViews()
@@ -413,6 +661,21 @@ void ViewportRenderer::compositeScene(const FullscreenPass& pass, const void* co
 		{sampled.image, sampled.view}, constants);
 }
 
+void ViewportRenderer::applyLightshafts(const EngineLightshafts& pass, const generic_data::lightshaft_data& constants,
+	int sampleCount)
+{
+	if (!_active || _sceneOpen || !_sceneTouched || !_scene || !_compositionOpen) {
+		throw std::logic_error("D3D12 lightshafts need a finished scene and writable desktop composition");
+	}
+	const auto depth = _scene->lightshaftDepth();
+	std::optional<FullscreenPass::Source> cockpit;
+	if (depth.cockpit) {
+		cockpit.emplace(FullscreenPass::Source{depth.cockpit->image, depth.cockpit->view});
+	}
+	pass.draw(_active->commands, _descriptors, _uploads, _composition->writable(_active->commands),
+		{depth.world.image, depth.world.view}, cockpit ? &*cockpit : nullptr, constants, sampleCount);
+}
+
 void ViewportRenderer::endScene()
 {
 	if (!_active || !_sceneOpen) {
@@ -420,6 +683,14 @@ void ViewportRenderer::endScene()
 	}
 	_scene->endGeometry(_active->commands);
 	_sceneOpen = false;
+}
+
+SceneTargets::MotionResolveInputs ViewportRenderer::finishedMotionInputs()
+{
+	if (!_active || _sceneOpen || !_sceneTouched || !_scene || _compositionOpen || _compositionEncoded) {
+		throw std::logic_error("Native motion requires finished geometry before composition");
+	}
+	return _scene->motionResolveInputs(_active->commands, _uploads);
 }
 
 void ViewportRenderer::beginCockpitDepth()
@@ -532,7 +803,7 @@ void ViewportRenderer::applyBloom(const FullscreenPass& bright, const Fullscreen
 void ViewportRenderer::applyFxaa(const FullscreenPass& luma, const FullscreenPass& edges)
 {
 	if (!_active || !_compositionOpen || _sceneOpen) {
-		throw std::logic_error("D3D12 FXAA requires a composed SDR scene before overlays");
+		throw std::logic_error("D3D12 FXAA requires a tone-mapped scene before overlays");
 	}
 	auto* list = _active->commands;
 	const auto target = _composition->writable(list);
@@ -566,6 +837,27 @@ void ViewportRenderer::applyFxaa(const FullscreenPass& luma, const FullscreenPas
 	scratch.Texture2D.MipLevels = 1;
 	const std::array<float, 4> dimensions{static_cast<float>(target.width), static_cast<float>(target.height), 0, 0};
 	edges.draw(list, _descriptors, _uploads, target, {_fxaaLuma->resource(), scratch}, dimensions.data());
+}
+
+void ViewportRenderer::applySmaa(StockSmaa& smaa)
+{
+	if (!_active || !_compositionOpen || _sceneOpen || !_sceneTouched || !_scene) {
+		throw std::logic_error("D3D12 SMAA requires a composed scene before overlays");
+	}
+	auto* list = _active->commands;
+	const auto target = _composition->writable(list);
+	if (!smaa.matchesExtent(target.width, target.height)) {
+		throw std::invalid_argument("D3D12 SMAA adapter does not match the current drawable extent");
+	}
+	const auto source = _composition->end(list);
+	try {
+		smaa.filterComposition(list, _descriptors, _uploads, source, hdr10Active());
+	} catch (...) {
+		_composition->begin(list, false);
+		throw;
+	}
+	_composition->begin(list, false);
+	smaa.resolve(list, _descriptors, _uploads, target);
 }
 
 void ViewportRenderer::applyTablePostEffects(const FullscreenPass& effect, const FullscreenPass& copy,
@@ -605,11 +897,14 @@ void ViewportRenderer::applyTablePostEffects(const FullscreenPass& effect, const
 	copy.draw(list, _descriptors, _uploads, target, {_tableEffectsScratch->resource(), scratch});
 }
 
-void ViewportRenderer::encodeDisplay(const FullscreenPass::Source& source, const FullscreenPass::Target& target, float gamma)
+void ViewportRenderer::encodeDisplay(const FullscreenPass::Source& source, const FullscreenPass::Target& target, float gamma,
+	bool hdr10)
 {
-	// Match generic_data::gamma_encode_data for the stock SDR gamma variant.
-	const std::array<float, 4> data{gamma, 0, 0, 0};
-	if (!_gammaPass) {
+	// Match generic_data::gamma_encode_data. In HDR, the stock shader
+	// decodes extended sRGB and maps paper white and clipped peak to PQ.
+	const std::array<float, 4> data{gamma, hdr10 ? _hdr10->paperWhiteNits : 0.0f,
+		hdr10 ? _hdr10->peakNits : 0.0f, 0.0f};
+	if (!hdr10 && !_gammaPass) {
 		const auto shader = embeddedStockShader(StockShader::Gamma);
 		if (!shader) {
 			throw std::runtime_error("D3D12 composition requires the embedded stock SDR gamma shader");
@@ -617,7 +912,8 @@ void ViewportRenderer::encodeDisplay(const FullscreenPass::Source& source, const
 		_gammaPass = std::make_unique<FullscreenPass>(_device.gpu.Get(), SwapChain::Format,
 			static_cast<UINT>(sizeof(data)), shader.vertex, shader.pixel);
 	}
-	_gammaPass->draw(_active->commands, _descriptors, _uploads, target, source, data.data());
+	const auto& pass = hdr10 ? _hdr10GammaPass : _gammaPass;
+	pass->draw(_active->commands, _descriptors, _uploads, target, source, data.data());
 }
 
 void ViewportRenderer::endComposition(float gamma)
@@ -626,7 +922,16 @@ void ViewportRenderer::endComposition(float gamma)
 		throw std::logic_error("D3D12 final encode requires an active composition and finite gamma");
 	}
 	const auto source = _composition->end(_active->commands);
-	encodeDisplay(source, {_active->color, _active->rtv, _active->width, _active->height}, gamma);
+	if (hdr10Active()) {
+		// Defer the PQ encode so optional PNG capture can safely submit a
+		// prefix with an SDR conversion before touching the HDR back buffer.
+		_hdr10Pending = source;
+		_hdr10PendingGamma = gamma;
+		_compositionOpen = false;
+		_compositionEncoded = true; // Closed to further scene/UI draws.
+		return;
+	}
+	encodeDisplay(source, {_active->color, _active->rtv, _active->width, _active->height}, gamma, false);
 	_compositionOpen = false;
 	_compositionEncoded = true;
 }

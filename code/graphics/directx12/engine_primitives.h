@@ -23,6 +23,16 @@ public:
 	EnginePrimitives(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel, ActiveFrame activeFrame);
 	void install(screen& dispatch);
 	void resetOutputState() noexcept;
+	struct HudCapture {
+		ID3D12GraphicsCommandList* list;
+		FrameUpload* upload;
+		std::shared_ptr<const FrameUpload::Ticket> ticket;
+		D3D12_CPU_DESCRIPTOR_HANDLE desktop, coverage;
+		bool used = false;
+		bool valid = true;
+	};
+	bool beginHudCapture(HudCapture capture) noexcept;
+	bool endHudCapture() noexcept;
 	bool colorWritesEnabled() const noexcept { return _colorWritesEnabled; }
 	int stencilMode() const noexcept { return _stencilMode; }
 	BufferStore& buffers() noexcept { return _buffers; }
@@ -35,6 +45,7 @@ private:
 	EngineUniforms _uniforms;
 	EngineBitmaps _bitmaps;
 	DefaultMaterialPass _defaultPass;
+	std::optional<HudCapture> _hudCapture;
 	bool _colorWritesEnabled = true;
 	int _stencilMode = GR_STENCIL_NONE;
 };

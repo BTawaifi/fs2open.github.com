@@ -6,10 +6,11 @@ import json
 from pathlib import Path
 import struct
 
-from compile_shader_probe import shader_groups, shader_source
+from compile_shader_probe import shader_groups, shader_source, shader_profile
 
 FAMILIES = {
     "DefaultMaterial": "stock-default_material",
+    "PrivateXrHudMrt": "private-xr-hud-mrt",
     "ForwardDynamic": "model-forward-dynamic",
     "ForwardDynamicBatched": "model-forward-dynamic-batched",
     "ForwardDynamicHull": "model-forward-dynamic-hull",
@@ -40,13 +41,16 @@ FAMILIES = {
     "DecalDerivatives": "scene-decal-derivatives",
     "DecalSceneNormal": "scene-decal-normal",
     "FxaaLuma": "scene-fxaa-luma",
+    "FxaaLumaHdr": "scene-fxaa-luma-hdr",
     "FxaaLow": "scene-fxaa-low",
     "FxaaMedium": "scene-fxaa-medium",
     "FxaaHigh": "scene-fxaa-high",
     "TablePostEffects": "scene-table-post-effects",
+    "StockLightshafts": "scene-lightshafts",
     "SceneCopy": "scene-copy",
     "Irradiance": "environment-irradiance",
     "Gamma": "scene-gamma",
+    "GammaHdr10": "scene-gamma-hdr10",
     "BatchedSprites": "batched-sprites-color",
     "AlcubierreDirect": "alcubierre-direct",
     "RocketUI": "stock-rocket_ui",
@@ -57,15 +61,20 @@ FAMILIES = {
     "DeferredDiffuseHdr": "model-deferred-diffuse-hdr",
     "DeferredAmbient": "deferred-ambient",
     "DeferredAmbientEnvironment": "deferred-ambient-environment",
+    "DeferredAmbientRayAo": "deferred-ambient-ray-ao",
+    "DeferredAmbientEnvironmentRayAo": "deferred-ambient-environment-ray-ao",
     "DeferredPoint": "deferred-point",
+    "DeferredPointRayVisibility": "deferred-point-ray-visibility",
     "DeferredDirectional": "deferred-directional",
     "AlcubierreLensMap": "alcubierre-lens-map",
     "DeferredDiffuseHdrNormalSpec": "model-deferred-diffuse-hdr-normal-spec",
     "DeferredDiffuseHdrNormalSpecAmbient": "model-deferred-diffuse-hdr-normal-spec-ambient",
     "DeferredCone": "deferred-cone",
+    "DeferredConeRayVisibility": "deferred-cone-ray-visibility",
     "AlcubierreLensResolve": "alcubierre-lens-resolve",
     "AlcubierreEntryMap": "alcubierre-entry-map",
     "DeferredTube": "deferred-tube",
+    "DeferredTubeRayVisibility": "deferred-tube-ray-visibility",
     "DeferredDiffuseHdrNormalSpecAmbientGlow": "model-deferred-diffuse-hdr-normal-spec-ambient-glow",
     "DeferredDiffuseHdrUnlit": "model-deferred-diffuse-hdr-unlit",
     "BatchedSpritesLayer": "batched-sprites-layer",
@@ -73,7 +82,10 @@ FAMILIES = {
     "ShadowCaster": "stock-shadow-caster",
     "ForwardDynamicCsm": "model-forward-dynamic-csm",
     "ForwardDynamicCsmBatched": "model-forward-dynamic-csm-batched",
+    "ForwardDynamicRay": "model-forward-dynamic-ray",
+    "ForwardDynamicRayBatched": "model-forward-dynamic-ray-batched",
     "DeferredDirectionalCsm": "deferred-directional-csm",
+    "DeferredDirectionalRayVisibility": "deferred-directional-ray-visibility",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"
@@ -91,7 +103,9 @@ def check_dxil(data, profile):
     if size != len(data) or count > (size - 32) // 4:
         return False
     # shader-kind high word: ps=0, vs=1; major/minor encoded as 0x60.
-    kind = 1 if profile == "vs_6_0" else 0
+    _, major, minor = profile.split("_")
+    kind = 1 if profile.startswith("vs_") else 0
+    model = int(major) * 16 + int(minor)
     programs = []
     for i in range(count):
         offset, = struct.unpack_from("<I", data, 32 + 4 * i)
@@ -105,7 +119,7 @@ def check_dxil(data, profile):
                 return False
             version, = struct.unpack_from("<I", data, offset + 8)
             programs.append(version)
-    return programs == [(kind << 16) | 0x60]
+    return programs == [(kind << 16) | model]
 
 def payload(directory, manifest, key, profile, source):
     data = (directory / f"{key}.dxil").read_bytes()
@@ -134,7 +148,8 @@ def generate(directory):
         if pairs.get(prefix) != []:
             raise ValueError(f"Missing or failed shader interface check: {prefix}")
         vertex, pixel, flags = groups[prefix]
-        for stage, suffix, profile, filename in (("v", "VS", "vs_6_0", vertex), ("f", "PS", "ps_6_0", pixel)):
+        for stage, suffix, filename in (("v", "VS", vertex), ("f", "PS", pixel)):
+            profile = shader_profile(stage, flags)
             blob = payload(directory, manifest, f"{prefix}-{stage}", profile, shader_source(src, filename, flags))
             name = kind + suffix
             lines.append(f"constexpr std::uint8_t {name}[] = {{")

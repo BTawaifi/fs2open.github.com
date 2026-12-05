@@ -230,8 +230,20 @@ class model_material : public material
 	bool Use_alpha_mult = false;
 	float Alpha_mult = 1.0f;
 
+	// CPU-only identity for the private DX12 rendered-pose journal. These
+	// fields do not travel in ModelData or affect ordinary material selection.
+	int temporalObjectSignature = 0;
+	int temporalModelNum = -1;
+
 public:
 	model_material();
+	void set_temporal_identity(int signature, int modelNum) noexcept
+	{
+		temporalObjectSignature = signature;
+		temporalModelNum = modelNum;
+	}
+	int get_temporal_object_signature() const noexcept { return temporalObjectSignature; }
+	int get_temporal_model_num() const noexcept { return temporalModelNum; }
 
 	void set_desaturation(bool enabled);
 	bool is_desaturated() const;

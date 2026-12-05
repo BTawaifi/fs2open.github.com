@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Compile and embed the repo-owned DX12 validation compute shaders."""
+
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+
+
+SHADERS = {
+    "temporal_motion_resolve": (
+        "cs_6_0",
+        176, (0, 64, 80, 96, 112),
+        {
+            "MotionConstants": ("cbuffer", "NA", "NA", "cb0"),
+            "worldDepth": ("texture", "f32", "2d", "t0"),
+            "geometryMotion": ("texture", "f32", "2d", "t1"),
+            "motionOutput": ("UAV", "f32", "2d", "u0"),
+            "depthOutput": ("UAV", "f32", "2d", "u1"),
+        },
+    ),
+    "raytracing_visibility": (
+        "cs_6_5",
+        112, (0, 48, 64, 80, 96),
+        {
+            "VisibilityConstants": ("cbuffer", "NA", "NA", "cb0"),
+            "positions": ("texture", "f32", "2d", "t0"),
+            "normals": ("texture", "f32", "2d", "t1"),
+            "shadowScene": ("texture", "i32", "ras", "t2"),
+            "visibility": ("UAV", "f32", "2d", "u0"),
+        },
+    ),
+    "raytracing_point_visibility": (
+        "cs_6_5",
+        128, (0, 48, 64, 80, 96, 112),
+        {
+            "PointVisibilityConstants": ("cbuffer", "NA", "NA", "cb0"),
+            "positions": ("texture", "f32", "2d", "t0"),
+            "normals": ("texture", "f32", "2d", "t1"),
+            "shadowScene": ("texture", "i32", "ras", "t2"),
+            "visibility": ("UAV", "f32", "2d", "u0"),
+        },
+    ),
+    "raytracing_ambient_occlusion": (
+        "cs_6_5",
+        112, (0, 48, 64, 80, 96),
+        {
+            "AmbientOcclusionConstants": ("cbuffer", "NA", "NA", "cb0"),
+            "positions": ("texture", "f32", "2d", "t0"),
+            "normals": ("texture", "f32", "2d", "t1"),
+            "shadowScene": ("texture", "i32", "ras", "t2"),
+            "visibility": ("UAV", "f32", "2d", "u0"),
+        },
+    ),
+}
+
+
+def verify_container(data, profile):
+    if len(data) < 32 or data[:4] != b"DXBC":
+        raise ValueError("Missing DXIL container")
+    size, count = struct.unpack_from("<2I", data, 24)
+    if size != len(data) or count > (size - 32) // 4:
+        raise ValueError("Invalid DXIL container length")
+    program = []
+    for i in range(count):
+        offset, = struct.unpack_from("<I", data, 32 + 4 * i)
+        if offset < 32 + 4 * count or offset + 8 > size:
+            raise ValueError("Invalid DXIL part offset")
+        length, = struct.unpack_from("<I", data, offset + 4)
+        if length > size - offset - 8:
+            raise ValueError("Invalid DXIL part length")
+        if data[offset:offset + 4] == b"DXIL":
+            if length < 24 or data[offset + 16:offset + 20] != b"DXIL":
+                raise ValueError("Invalid DXIL program header")
+            program.append(struct.unpack_from("<I", data, offset + 8)[0])
+    minor = int(profile[-1])
+    if program != [(5 << 16) | (6 << 4) | minor]:
+        raise ValueError(f"Unexpected compute shader model: {program}")
+
+
+def verify_reflection(dump, profile, buffer_size, offsets, expected):
+    if not re.search(r"NumThreads\s*=\s*\(8,\s*8,\s*1\)", dump):
+        raise ValueError("Unexpected compute thread group")
+    if not re.search(rf"Offset:\s*0\s+Size:\s*{buffer_size}\b", dump):
+        raise ValueError("Unexpected compute constant buffer size")
+    fields = tuple(map(int, re.findall(r"(?m)^;\s+(?:row_major |column_major )?\w+\s+\w+;\s*; Offset:\s*(\d+)\s*$", dump)))
+    if fields != offsets:
+        raise ValueError(f"Unexpected compute constant offsets: {fields}")
+    section = dump.split("; Resource Bindings:", 1)[-1].split("\n\n", 1)[0] if "; Resource Bindings:" in dump else ""
+    rows = re.findall(r"(?m)^;\s*(\w+)\s+(\w+)\s+(\w+)\s+(\w+)\s+(?:CB|[STU])\d+\s+([a-z0-9]+(?:,space\d+)?)\s+(\d+)\s*$", section)
+    bindings = {}
+    for name, kind, width, dimension, register, count in rows:
+        if name in bindings or count != "1":
+            raise ValueError("Unexpected array or duplicate compute binding")
+        bindings[name] = (kind, width, dimension, register)
+    if bindings != expected:
+        raise ValueError(f"Unexpected compute binding table: {bindings}")
+    if profile == "cs_6_5" and not re.search(r"\bcall void @dx\.op\.rayQuery_TraceRayInline", dump):
+        raise ValueError("DXR compute shader does not issue an inline ray query")
+
+
+def verify_ambient_closest_hit(dump):
+    query_flags = re.findall(r"call i32 @dx\.op\.allocateRayQuery\(i32 178, i32 (\d+)\)", dump)
+    # FORCE_OPAQUE | SKIP_PROCEDURAL; the nearest hit must remain available.
+    if query_flags != ["513"] or not re.search(
+            r"@dx\.op\.rayQuery_StateScalar\.f32\(i32 200, i32 %\d+\)", dump):
+        raise ValueError("Ambient occlusion needs a closest-hit ray query and CommittedRayT")
+
+
+def prepare(dxc, output):
+    source_dir = Path(__file__).resolve().parents[2] / "code/graphics/directx12"
+    lines = ["// Generated by compile_private_compute.py.", "namespace private_compute_data {"]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix="fso-native-compute-") as tmp:
+        for name, (profile, buffer_size, offsets, resources) in SHADERS.items():
+            source = source_dir / f"{name}.hlsl"
+            binary = Path(tmp) / f"{name}.dxil"
+            subprocess.run([dxc, "-T", profile, "-E", "main", "-Ges", "-WX",
+                            "-Fo", str(binary), str(source)], check=True)
+            blob = binary.read_bytes()
+            verify_container(blob, profile)
+            dump = subprocess.run([dxc, "-dumpbin", str(binary)], check=True,
+                                  text=True, capture_output=True).stdout
+            verify_reflection(dump, profile, buffer_size, offsets, resources)
+            if name == "raytracing_ambient_occlusion":
+                verify_ambient_closest_hit(dump)
+            lines += [f"// {profile} source SHA-256: {hashlib.sha256(source.read_bytes()).hexdigest()}",
+                      f"alignas(16) constexpr unsigned char {name}[] = {{"]
+            lines.extend("    " + ", ".join(f"0x{value:02x}" for value in blob[i:i + 20]) + ","
+                         for i in range(0, len(blob), 20))
+            lines.append("};")
+        lines.append("}")
+        staged = Path(tmp) / "embedded.h"
+        staged.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        staged.replace(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dxc", default="dxc")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        prepare(args.dxc, args.output)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Private DX12 compute audit failed: {error}\n")

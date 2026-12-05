@@ -3,7 +3,9 @@
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
 #include "globalincs/systemvars.h"
+#include "cmdline/cmdline.h"
 #include "graphics/directx12/engine_startup.h"
+#include "graphics/directx12/engine_post_effects.h"
 #include "graphics/directx12/deferred_ambient_pass.h"
 #include "graphics/directx12/engine_volumetrics.h"
 #include "graphics/directx12/engine_adaptive_lens_map.h"
@@ -11,7 +13,11 @@
 #include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
 #include "graphics/directx12/shader_pack.h"
+#include "graphics/directx12/private_compute_pack.h"
+#include "graphics/directx12/stock_smaa.h"
+#include "graphics/directx12/private_msaa_pack.h"
 #include "graphics/grinternal.h"
+#include "graphics/light.h"
 #include "graphics/material.h"
 #include "graphics/matrix.h"
 #include "graphics/paths/PathRenderer.h"
@@ -41,6 +47,9 @@
 #include <cstddef>
 #include <cstdio>
 #include <functional>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -49,6 +58,7 @@
 #include <string_view>
 
 namespace dx = graphics::directx12;
+extern float flRealframetime;
 namespace {
 
 struct ToneMapping {
@@ -283,7 +293,8 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE, bool fog = false,
 	const std::function<void(model_material&)>& configure = {}, bool batched = false,
 	const AlcubierreHullOptics* optics = nullptr, int normal = -1, int spec = -1, int ambient = -1,
-	const std::function<void(graphics::model_uniform_data&)>& configureUniform = {})
+	const std::function<void(graphics::model_uniform_data&)>& configureUniform = {},
+	indexed_vertex_source* immutableGeometry = nullptr, bool fixtureSecondBatchId = false)
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
@@ -292,8 +303,12 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	const auto vertex = [z](float x, float y) -> Vertex {
 		return {{x, y, z, 1}, {0.5f, 0.5f, 0, 1}, {0, 0, 1}, {1, 0, 0, 1}};
 	};
-	const Vertex vertices[] = {vertex(-1, 1), vertex(0, 1), vertex(-1, 0)};
-	const std::uint16_t indices[] = {0, 1, 2};
+	Vertex vertices[] = {vertex(-1, 1), vertex(0, 1), vertex(-1, 0), vertex(-1, 1), vertex(0, 1), vertex(-1, 0)};
+	const std::uint16_t indices[] = {0, 1, 2, 3, 4, 5};
+	const auto vertexCount = fixtureSecondBatchId ? 6u : 3u;
+	for (std::size_t i = 3; i < vertexCount; ++i) {
+		vertices[i].modelId = 1.0f;
+	}
 	vertex_buffer mesh;
 	mesh.stride = sizeof(Vertex);
 	mesh.layout.add_vertex_component(vertex_format_data::POSITION4, mesh.stride, offsetof(Vertex, position));
@@ -304,13 +319,19 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 		mesh.layout.add_vertex_component(vertex_format_data::MODEL_ID, mesh.stride, offsetof(Vertex, modelId));
 	}
 	mesh.tex_buf.emplace_back();
-	mesh.tex_buf.front().n_verts = std::size(indices);
-	indexed_vertex_source source;
-	source.Vbuffer_handle = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
-	source.Ibuffer_handle = dispatch.gf_create_buffer(BufferType::Index, BufferUsageHint::Streaming, false);
+	mesh.tex_buf.front().n_verts = vertexCount;
+	indexed_vertex_source source = immutableGeometry ? *immutableGeometry : indexed_vertex_source{};
 	const auto uniform = dispatch.gf_create_buffer(BufferType::Uniform, BufferUsageHint::Streaming, false);
-	dispatch.gf_update_buffer_data(source.Vbuffer_handle, sizeof(vertices), vertices);
-	dispatch.gf_update_buffer_data(source.Ibuffer_handle, sizeof(indices), indices);
+	if (!source.Vbuffer_handle.isValid()) {
+		const auto usage = immutableGeometry ? BufferUsageHint::Static : BufferUsageHint::Streaming;
+		source.Vbuffer_handle = dispatch.gf_create_buffer(BufferType::Vertex, usage, false);
+		source.Ibuffer_handle = dispatch.gf_create_buffer(BufferType::Index, usage, false);
+		dispatch.gf_update_buffer_data(source.Vbuffer_handle, vertexCount * sizeof(vertices[0]), vertices);
+		dispatch.gf_update_buffer_data(source.Ibuffer_handle, vertexCount * sizeof(indices[0]), indices);
+		if (immutableGeometry) {
+			*immutableGeometry = source;
+		}
+	}
 	graphics::model_uniform_data data{};
 	for (auto* matrix : {&data.modelViewMatrix, &data.modelMatrix, &data.viewMatrix, &data.projMatrix,
 			&data.textureMatrix, &data.prevModelMatrix}) {
@@ -380,8 +401,10 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 		dispatch.gf_delete_buffer(warpBuffer);
 	}
 	dispatch.gf_delete_buffer(uniform);
-	dispatch.gf_delete_buffer(source.Ibuffer_handle);
-	dispatch.gf_delete_buffer(source.Vbuffer_handle);
+	if (!immutableGeometry) {
+		dispatch.gf_delete_buffer(source.Ibuffer_handle);
+		dispatch.gf_delete_buffer(source.Vbuffer_handle);
+	}
 }
 
 void drawStockSceneModel(dx::ViewportRenderer& viewport, screen& dispatch, const dx::FullscreenPass& copy,
@@ -2079,8 +2102,8 @@ void runStockDesktopProfile(bool debug, ValidationQueue& diagnostics)
 	FixtureImGuiContext imgui;
 	struct RestoreDesktopInputs {
 		SCP_vector<float> distances, smoothness;
-		int cockpitCount, worldCount;
-		bool postOverride;
+		int cockpitCount, worldCount, noDeferred;
+		bool postOverride, postEnabled, useInGameOptions;
 		~RestoreDesktopInputs()
 		{
 			Shadow_distances = std::move(distances);
@@ -2088,12 +2111,18 @@ void runStockDesktopProfile(bool debug, ValidationQueue& diagnostics)
 			Num_cockpit_shadow_cascades = cockpitCount;
 			Num_shadow_cascades = worldCount;
 			PostProcessing_override = postOverride;
+			Gr_post_processing_enabled = postEnabled;
+			Using_in_game_options = useInGameOptions;
+			Cmdline_no_deferred_lighting = noDeferred;
 		}
 	} restore{std::move(Shadow_distances), std::move(Shadow_smoothness_factor),
-		Num_cockpit_shadow_cascades, Num_shadow_cascades, PostProcessing_override};
-	Shadow_distances = {200.0f};
-	Shadow_smoothness_factor = {1.0f / 300.0f};
-	Num_cockpit_shadow_cascades = 0;
+		Num_cockpit_shadow_cascades, Num_shadow_cascades, Cmdline_no_deferred_lighting,
+		PostProcessing_override, Gr_post_processing_enabled, Using_in_game_options};
+	Using_in_game_options = false;
+	Cmdline_no_deferred_lighting = 0;
+	Shadow_distances = {10.0f, 200.0f};
+	Shadow_smoothness_factor = {1.0f / 300.0f, 1.0f / 300.0f};
+	Num_cockpit_shadow_cascades = 1;
 	Num_shadow_cascades = 1;
 	// Display enumeration requires SDL video, independently of prior suites.
 	auto platform = std::make_unique<SDLGraphicsOperations>();
@@ -2107,7 +2136,11 @@ void runStockDesktopProfile(bool debug, ValidationQueue& diagnostics)
 	options.stockShadowCaster = options.stockForwardCsm = options.stockDeferredDirectionalCsm = true;
 	options.deferredAmbient = vmd_zero_vector;
 	options.gamma = [] { return 1.0f; };
-	options.toneMapping = [] { return std::optional{dx::EngineFrameBridge::ToneMapping{}}; };
+	int toneCalls = 0;
+	options.toneMapping = [&] {
+		++toneCalls;
+		return std::optional{dx::EngineFrameBridge::ToneMapping{}};
+	};
 	auto startup = dx::EngineStartup::bootstrapGameWindow(std::move(platform), props, options,
 		static_cast<int>(props.width), static_cast<int>(props.height));
 	auto& bridge = startup->frameBridge();
@@ -2131,6 +2164,7 @@ void runStockDesktopProfile(bool debug, ValidationQueue& diagnostics)
 	vm_matrix4_set_identity(&gr_projection_matrix);
 	vm_matrix4_set_identity(&gr_model_view_matrix);
 	light_reset();
+	Gr_post_processing_enabled = true;
 	// A live stock override (used by the Lab) takes the forward path. Its
 	// models must keep their local fog; the independent caster still exists.
 	PostProcessing_override = true;
@@ -2151,10 +2185,44 @@ void runStockDesktopProfile(bool debug, ValidationQueue& diagnostics)
 	require(gr_screen.gf_is_capable(gr_capability::CAPABILITY_DEFERRED_LIGHTING),
 		"Scene-local override outlived the forward frame");
 
+	// Unlike a per-scene Lab override, disabling post-processing globally
+	// leaves the stock G-buffer and deferred lights on in SDR, as in OpenGL.
 	PostProcessing_override = false;
+	Gr_post_processing_enabled = false;
+	Pixel halfGreen{0, 128, 0, 255};
+	const int sdrBitmap = bm_create(32, 1, 1, halfGreen.data(), BMP_TEX_XPARENT);
+	require(sdrBitmap >= 0, "Could not create the SDR deferred model bitmap");
+	vec3d ambient{};
+	gr_get_ambient_light(&ambient);
+	const auto expectedLit = static_cast<std::uint8_t>(std::lround(128.0f * std::clamp(ambient.xyz.y, 0.0f, 1.0f)));
+	require(expectedLit > 0 && expectedLit < 128, "SDR stock ambient control must be a distinct midtone");
+	for (const bool lit : {false, true}) {
+		gr_screen.gf_scene_texture_begin();
+		require(!High_dynamic_range && !toneCalls &&
+			gr_screen.gf_is_capable(gr_capability::CAPABILITY_DEFERRED_LIGHTING) &&
+			gr_screen.gf_is_capable(gr_capability::CAPABILITY_SHADOWS) &&
+			gr_screen.gf_projected_decals_capable(),
+			"Global no-post scene did not retain stock SDR lighting capabilities");
+		gr_screen.gf_deferred_lighting_begin(true);
+		require(Deferred_lighting, "Global no-post scene did not open the stock G-buffer");
+		drawStockModel(gr_screen, sdrBitmap, lit, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+			[](model_material& material) { material.set_deferred_lighting(true); });
+		gr_screen.gf_start_decal_pass();
+		gr_screen.gf_stop_decal_pass();
+		gr_screen.gf_deferred_lighting_msaa();
+		gr_screen.gf_deferred_lighting_end();
+		gr_screen.gf_deferred_lighting_finish();
+		gr_screen.gf_scene_texture_end();
+		require(bridge.flip(&pixel) && !toneCalls, "Stock SDR deferred resolve did not copy without tone mapping");
+		checkPixel(pixel, {0, static_cast<std::uint8_t>(lit ? expectedLit : 128), 0, 255});
+	}
+	bm_release(sdrBitmap);
+
+	Gr_post_processing_enabled = true;
 	gr_screen.gf_scene_texture_begin();
 	gr_screen.gf_deferred_lighting_begin(true);
-	require(Deferred_lighting, "Stock desktop profile did not enter the shared G-buffer pass");
+	require(Deferred_lighting && High_dynamic_range && toneCalls == 1,
+		"Stock desktop profile did not restore the shared HDR G-buffer pass");
 	drawStockModel(gr_screen, bitmap, false, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
 		[](model_material& material) {
 			material.set_high_dynamic_range(true);
@@ -2167,6 +2235,44 @@ void runStockDesktopProfile(bool debug, ValidationQueue& diagnostics)
 	gr_screen.gf_scene_texture_end();
 	require(bridge.flip(&pixel), "Stock desktop G-buffer and light-list path did not present");
 	checkPixel(pixel, {0, 255, 0, 255});
+
+	// Explicit -no_deferred leaves the shared forward light and raster
+	// paths available, regardless of whether presentation tone-maps.
+	Cmdline_no_deferred_lighting = 1;
+	for (const bool postEnabled : {false, true}) {
+		Gr_post_processing_enabled = postEnabled;
+		const int previousToneCalls = toneCalls;
+		require(!gr_screen.gf_is_capable(gr_capability::CAPABILITY_DEFERRED_LIGHTING) &&
+			!gr_screen.gf_projected_decals_capable(), "Forward desktop settings falsely advertised deferred effects");
+		gr_screen.gf_scene_texture_begin();
+		matrix4 world{}, cockpit{};
+		auto worldEye = vmd_zero_vector;
+		auto cockpitEye = vmd_zero_vector;
+		cockpitEye.xyz.x = 4.0f;
+		gr_screen.gf_shadow_map_start(&world, &vmd_identity_matrix, &worldEye, true);
+		gr_screen.gf_shadow_map_start(&cockpit, &vmd_identity_matrix, &cockpitEye, false);
+		gr_screen.gf_shadow_map_end();
+		const auto cascades = bridge.stockShadowDepth();
+		require(gr_screen.gf_is_capable(gr_capability::CAPABILITY_SHADOWS) && cascades &&
+			cascades->view.Texture2DArray.ArraySize == 2 && std::memcmp(world.a1d, cockpit.a1d, sizeof(world.a1d)) != 0,
+			"Forward desktop scene lost world/cockpit raster cascades");
+		gr_screen.gf_deferred_lighting_begin(true);
+		require(!Deferred_lighting && High_dynamic_range == postEnabled && !gr_screen.gf_projected_decals_capable(),
+			"Global forward setting incorrectly opened a G-buffer or changed post encoding");
+		drawStockModel(gr_screen, bitmap, true, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+			[postEnabled](model_material& material) { material.set_high_dynamic_range(postEnabled); });
+		gr_screen.gf_deferred_lighting_msaa();
+		gr_screen.gf_deferred_lighting_end();
+		gr_screen.gf_deferred_lighting_finish();
+		gr_screen.gf_scene_texture_end();
+		require(bridge.flip(&pixel) && toneCalls == previousToneCalls + (postEnabled ? 1 : 0),
+			"Forward desktop scene did not present with the selected post setting");
+		// The fixture light leaves linear green at 0.25; only native
+		// linear tone-map presentation encodes it to sRGB.
+		checkPixel(pixel, {0, static_cast<std::uint8_t>(postEnabled ? 137 : 64), 0, 255});
+	}
+	Cmdline_no_deferred_lighting = 0;
+	Gr_post_processing_enabled = true;
 	bm_release(bitmap);
 
 	// Two stock cockpit displays can share one glow target. Closing the
@@ -2181,6 +2287,49 @@ void runStockDesktopProfile(bool debug, ValidationQueue& diagnostics)
 	ship_close_cockpit_displays(nullptr);
 	require(Player_displays.empty() && !bm_is_valid(cockpitTarget),
 		"Cockpit teardown leaked an owned shared render target");
+}
+
+void verifyStockLightshafts(dx::ViewportRenderer& viewport, const dx::FullscreenPass& copy)
+{
+	const auto pair = dx::embeddedStockShader(dx::StockShader::StockLightshafts);
+	require(static_cast<bool>(pair), "Missing audited lightshaft shaders");
+	dx::EngineLightshafts shafts(viewport.device().gpu.Get(), dx::CompositionTarget::Format, pair.vertex, pair.pixel);
+	graphics::generic_data::lightshaft_data data{};
+	data.sun_pos.x = data.sun_pos.y = 0.5f;
+	data.density = data.falloff = 1.0f;
+	data.weight = 0.125f;
+	data.intensity = data.cp_intensity = 0.5f;
+	try {
+		for (int test = 0; test < 3; ++test) {
+			dx::SwapChain::Recording frame{};
+			require(viewport.beginFrame(frame), "Could not acquire the lightshaft fixture frame");
+			viewport.beginScene(true);
+			if (test > 0) {
+				// No clear-depth samples are visible in the world for these two
+				// frames, whether or not an earlier cockpit scope exists.
+				const auto world = viewport.activeSceneGeometry().value();
+				frame.commands->ClearDepthStencilView(world.depth, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
+			}
+			if (test == 1) {
+				viewport.beginCockpitDepth();
+				const auto cockpit = viewport.activeSceneGeometry().value();
+				frame.commands->ClearDepthStencilView(cockpit.depth, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+				viewport.endCockpitDepth();
+			}
+			viewport.endScene();
+			viewport.beginComposition();
+			viewport.compositeScene(copy, nullptr);
+			viewport.applyLightshafts(shafts, data, 4);
+			viewport.endComposition(1.0f);
+			// Four unobstructed world taps produce 0.25, a real cockpit
+			// obscurer produces its own 0.5, and next frame must not see it.
+			const std::uint8_t value = test == 0 ? 64 : test == 1 ? 128 : 0;
+			present(viewport, {value, value, value, 255});
+		}
+	} catch (...) {
+		try { viewport.discardFrame(); } catch (...) {}
+		throw;
+	}
 }
 
 void verifyStockEnvironment(dx::ViewportRenderer& viewport, dx::EngineBitmaps& bitmaps, const dx::FullscreenPass& copy)
@@ -2318,6 +2467,7 @@ void run(bool debug, ValidationQueue& diagnostics)
 	std::array<std::uint16_t, 4> color1555{0xfc00, 0xfc00, 0xfc00, 0xfc00};
 	BitmapSession bitmaps;
 	verifyStockEnvironment(viewport, primitives->bitmaps(), *copy);
+	verifyStockLightshafts(viewport, *copy);
 	const auto color = bm_create(32, 2, 2, colorPixels.data(), BMP_TEX_XPARENT);
 	const auto mask = bm_create(8, 2, 2, maskPixels.data(), BMP_AABITMAP);
 	const auto legacy = bm_create(16, 2, 2, color1555.data(), BMP_TEX_XPARENT);
@@ -2557,6 +2707,23 @@ void run(bool debug, ValidationQueue& diagnostics)
 	viewport.endComposition(1.0f);
 	present(viewport, {127, 128, 0, 255});
 
+	// A signed table-effect-style FP16 result must clip to the stock SDR
+	// domain before applying gamma, both for current readback and Present.
+	require(viewport.beginFrame(frame), "Could not acquire signed SDR gamma frame");
+	viewport.beginComposition();
+	const auto signedSdr = viewport.activeComposition().value();
+	constexpr float signedPatch[]{-0.25f, 0.25f, 4.0f, 1.0f};
+	signedSdr.commands->ClearRenderTargetView(signedSdr.rtv, signedPatch, 0, nullptr);
+	const Pixel expectedSdr{0, 128, 255, 255};
+	const auto gammaReadback = viewport.readbackComposition(2.0f, D3D12_BOX{0, 0, 0, 1, 1, 1});
+	require(gammaReadback.width == 1 && gammaReadback.height == 1 && gammaReadback.rgba.size() == expectedSdr.size(),
+		"Signed SDR gamma capture should produce one RGBA8 pixel");
+	Pixel gammaPixel{};
+	std::copy_n(gammaReadback.rgba.data(), gammaPixel.size(), gammaPixel.data());
+	checkPixel(gammaPixel, expectedSdr);
+	viewport.endComposition(2.0f);
+	present(viewport, expectedSdr);
+
 	// Drop a recording between passes, then verify both render targets remain reusable.
 	require(viewport.beginFrame(frame), "Could not acquire discard frame");
 	viewport.beginScene(true);
@@ -2583,16 +2750,1008 @@ void run(bool debug, ValidationQueue& diagnostics)
 	present(viewport, {154, 181, 0, 255});
 }
 
+void runPrivateStockMsaa(bool debug, ValidationQueue& diagnostics)
+{
+	const auto msaa = dx::embeddedPrivateMsaa(4);
+	require(msaa.has_value(), "Linked MSAA fixture needs the embedded audited private DX12 MSAA pack");
+	FixtureImGuiContext imgui;
+	struct RestoreStockMsaaInputs {
+		bool post = Gr_post_processing_enabled, overridden = PostProcessing_override, options = Using_in_game_options;
+		int forwardOnly = Cmdline_no_deferred_lighting;
+		fov_t fov = Proj_fov;
+		lighting_mode lighting = Lighting_mode;
+		~RestoreStockMsaaInputs()
+		{
+			Gr_post_processing_enabled = post;
+			PostProcessing_override = overridden;
+			Using_in_game_options = options;
+			Cmdline_no_deferred_lighting = forwardOnly;
+			Proj_fov = fov;
+			Lighting_mode = lighting;
+		}
+	} saved;
+	Using_in_game_options = false;
+	Cmdline_no_deferred_lighting = 0;
+	PostProcessing_override = false;
+	Gr_post_processing_enabled = true;
+	Proj_fov = 1.0f;
+	Lighting_mode = lighting_mode::NORMAL;
+	auto platform = std::make_unique<SDLGraphicsOperations>();
+	const auto props = developmentWindowProperties();
+	dx::EngineFrameBridge::Options options{};
+	options.warp = true;
+	options.debug = debug;
+	options.imgui = true;
+	options.stockDesktopProfile = true;
+	options.stockSceneDeferredLights = true;
+	options.deferredAmbient = vmd_zero_vector;
+	options.privateStockMsaa = *msaa;
+	options.gamma = [] { return 1.0f; };
+	options.toneMapping = [] { return std::optional{dx::EngineFrameBridge::ToneMapping{}}; };
+	auto startup = dx::EngineStartup::bootstrapGameWindow(std::move(platform), props, options,
+		static_cast<int>(props.width), static_cast<int>(props.height));
+	auto& bridge = startup->frameBridge();
+	attachValidationQueue(diagnostics, bridge.nativeDeviceForDiagnostics(), debug);
+	vm_matrix4_set_identity(&gr_projection_matrix);
+	vm_matrix4_set_identity(&gr_model_view_matrix);
+	light_reset();
+	Pixel green{0, 255, 0, 255}, blueBgra{255, 0, 0, 255};
+	const auto world = bm_create(32, 1, 1, green.data(), BMP_TEX_XPARENT);
+	const auto cockpit = bm_create(32, 1, 1, blueBgra.data(), BMP_TEX_XPARENT);
+	require(world >= 0 && cockpit >= 0, "Could not create actual linked MSAA stock model textures");
+	const auto draw = [&](int bitmap, bool hdr) {
+		drawStockModel(gr_screen, bitmap, false, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+			[hdr](model_material& material) { material.set_deferred_lighting(true); material.set_high_dynamic_range(hdr); });
+	};
+	const auto expectRejected = [](const auto& operation, const char* message) {
+		bool rejected = false;
+		try {
+			operation();
+		} catch (const std::logic_error&) {
+			rejected = true;
+		}
+		require(rejected, message);
+	};
+	const auto render = [&](bool post, bool addCockpit) {
+		Gr_post_processing_enabled = post;
+		gr_screen.gf_scene_texture_begin();
+		gr_screen.gf_deferred_lighting_begin(false);
+		require(bridge.deferredSamplesForValidation() == (post ? 4u : 1u) &&
+			gr_screen.gf_projected_decals_capable() != post,
+			"Private MSAA did not select the expected G-buffer or hide decals until resolve");
+		if (post) {
+			expectRejected([&] { gr_screen.gf_deferred_lighting_end(); }, "World MSAA let lighting consume unresolved MRTs");
+			expectRejected([&] { gr_screen.gf_stencil_clear(); }, "World MSAA accepted unresolved stencil changes");
+			expectRejected([&] { gr_screen.gf_zbuffer_clear(true); }, "World MSAA accepted unresolved direct depth clear");
+			expectRejected([&] { gr_screen.gf_start_decal_pass(); }, "World MSAA accepted projected decals");
+		}
+		draw(world, post);
+		gr_screen.gf_deferred_lighting_msaa();
+		require(bridge.deferredSamplesForValidation() == 1 && gr_screen.gf_projected_decals_capable(),
+			"World MSAA resolve did not restore single-sample lighting and decal inputs");
+		gr_screen.gf_deferred_lighting_end();
+		gr_screen.gf_deferred_lighting_finish();
+		if (addCockpit) {
+			Lighting_mode = lighting_mode::COCKPIT;
+			gr_screen.gf_post_process_save_zbuffer();
+			gr_screen.gf_deferred_lighting_begin(true);
+			require(bridge.deferredSamplesForValidation() == 1, "Private world MSAA incorrectly changed the cockpit samples");
+			draw(cockpit, post);
+			gr_screen.gf_deferred_lighting_msaa();
+			gr_screen.gf_deferred_lighting_end();
+			gr_screen.gf_deferred_lighting_finish();
+			gr_screen.gf_post_process_restore_zbuffer();
+			Lighting_mode = lighting_mode::NORMAL;
+		}
+		gr_screen.gf_scene_texture_end();
+		Pixel pixel{};
+		require(bridge.flip(&pixel), "Private stock MSAA world/cockpit frame did not present");
+		checkPixel(pixel, addCockpit ? Pixel{0, 0, 255, 255} : green);
+	};
+	render(true, false);
+	render(true, true);
+	render(false, false);
+
+	// Real stock projected glow changes only the visible resolved surface.
+	// Reuse the projected-box geometry of the existing single-sample fixture.
+	Gr_post_processing_enabled = true;
+	const float boxFace[][3]{{-.5f,-.5f,-.5f},{-.5f,.5f,-.5f},{.5f,-.5f,-.5f},{.5f,.5f,-.5f}};
+	const std::uint32_t idx[]{0,1,2,2,1,3};
+	vertex_layout boxLayout;
+	boxLayout.add_vertex_component(vertex_format_data::POSITION3, sizeof(vec3d), 0);
+	boxLayout.add_vertex_component(vertex_format_data::MATRIX4, sizeof(matrix4), 0, 1, 1);
+	indexed_vertex_source box;
+	box.Vbuffer_handle = gr_screen.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Static, false);
+	box.Ibuffer_handle = gr_screen.gf_create_buffer(BufferType::Index, BufferUsageHint::Static, false);
+	gr_screen.gf_update_buffer_data(box.Vbuffer_handle, sizeof(boxFace), boxFace);
+	gr_screen.gf_update_buffer_data(box.Ibuffer_handle, sizeof(idx), idx);
+	const auto instances = gr_screen.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+	const auto globals = gr_screen.gf_create_buffer(BufferType::Uniform, BufferUsageHint::Streaming, false);
+	const auto infoBuffer = gr_screen.gf_create_buffer(BufferType::Uniform, BufferUsageHint::Streaming, false);
+	graphics::decal_globals data{};
+	for (auto* m : {&data.viewMatrix, &data.invViewMatrix, &data.projMatrix, &data.invProjMatrix}) {
+		vm_matrix4_set_identity(m);
+	}
+	gr_screen.gf_update_buffer_data(globals, sizeof(data), &data);
+	decal_material material;
+	material_set_decal(&material, -1, world, -1);
+	graphics::decal_info info{};
+	info.diffuse_index = info.normal_index = -1;
+	info.glow_index = bm_get_array_index(world);
+	info.diffuse_blend_mode = material.get_blend_mode(0) == ALPHA_BLEND_ADDITIVE;
+	info.glow_blend_mode = material.get_blend_mode(2) == ALPHA_BLEND_ADDITIVE;
+	gr_screen.gf_update_buffer_data(infoBuffer, sizeof(info), &info);
+	for (const bool visible : {false, true}) {
+		gr_screen.gf_scene_texture_begin();
+		gr_screen.gf_deferred_lighting_begin(false);
+		require(bridge.deferredSamplesForValidation() == 4, "Projected decal fixture did not start with world MSAA");
+		drawStockModel(gr_screen, cockpit, true, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+			[](model_material& model) { model.set_deferred_lighting(true); model.set_high_dynamic_range(true); });
+		gr_screen.gf_deferred_lighting_msaa();
+		require(bridge.deferredSamplesForValidation() == 1 && gr_screen.gf_projected_decals_capable(),
+			"Projected decals could not access the resolved world G-buffer");
+		matrix4 transform;
+		vm_matrix4_set_identity(&transform);
+		transform.a1d[3] = transform.a1d[11] = 1.0f;
+		transform.a1d[7] = 0.5f;
+		transform.a1d[12] = visible ? -1.0f : 2.0f;
+		transform.a1d[13] = 1.0f;
+		transform.a1d[14] = -0.5f;
+		gr_screen.gf_update_buffer_data(instances, sizeof(transform), &transform);
+		gr_screen.gf_bind_uniform_buffer(uniform_block_type::DecalGlobals, 0, sizeof(data), globals);
+		gr_screen.gf_bind_uniform_buffer(uniform_block_type::DecalInfo, 0, sizeof(info), infoBuffer);
+		gr_screen.gf_start_decal_pass();
+		gr_screen.gf_render_decals(&material, PRIM_TYPE_TRIS, &boxLayout, static_cast<int>(std::size(idx)), box, instances, 1);
+		gr_screen.gf_stop_decal_pass();
+		gr_screen.gf_deferred_lighting_end();
+		gr_screen.gf_deferred_lighting_finish();
+		gr_screen.gf_scene_texture_end();
+		Pixel pixel{};
+		require(bridge.flip(&pixel), "Resolved world MSAA decal frame did not present");
+		require((visible ? pixel[1] > 32 : pixel[1] == 0) && pixel[0] == 0,
+			"Projected glow must affect only the resolved depth/normal inside the decal box");
+	}
+	for (const auto handle : {box.Vbuffer_handle, box.Ibuffer_handle, instances, globals, infoBuffer}) {
+		gr_screen.gf_delete_buffer(handle);
+	}
+	bm_release(cockpit);
+	bm_release(world);
+	bridge.drain();
+}
+
+void runPrivateSmaa(bool debug, ValidationQueue& diagnostics, dx::StockSmaaPreset preset)
+{
+	struct RestorePostOptions {
+		bool enabled = Gr_post_processing_enabled;
+		bool overridden = PostProcessing_override;
+		~RestorePostOptions()
+		{
+			Gr_post_processing_enabled = enabled;
+			PostProcessing_override = overridden;
+		}
+	} saved;
+	auto platform = std::make_unique<SDLGraphicsOperations>();
+	const auto props = developmentWindowProperties();
+	dx::EngineFrameBridge::Options options{};
+	options.warp = true;
+	options.debug = debug;
+	options.gamma = [] { return 1.0f; };
+	options.privateSmaa = preset;
+	auto startup = dx::EngineStartup::bootstrapGameWindow(std::move(platform), props, options,
+		static_cast<int>(props.width), static_cast<int>(props.height));
+	auto& bridge = startup->frameBridge();
+	attachValidationQueue(diagnostics, bridge.nativeDeviceForDiagnostics(), debug);
+	constexpr int side = 32;
+	using Image = std::array<Pixel, side * side>;
+	const auto run = [&](bool post, bool overridePost) {
+		Gr_post_processing_enabled = post;
+		PostProcessing_override = overridePost;
+		gr_screen.gf_scene_texture_begin();
+		gr_screen.gf_set_clip(0, 0, side, side, GR_RESIZE_NONE);
+		gr_screen.gf_set_clear_color(0, 0, 0);
+		gr_screen.gf_clear();
+		gr_screen.gf_set_clear_color(255, 255, 255);
+		for (int y = 0; y < side - 1; ++y) {
+			gr_screen.gf_set_clip(y + 1, y, side - 1 - y, 1, GR_RESIZE_NONE);
+			gr_screen.gf_clear();
+		}
+		gr_screen.gf_reset_clip();
+		gr_screen.gf_scene_texture_end();
+		Image pixels{};
+		gr_screen.gf_get_region(0, side, side, pixels.front().data());
+		require(bridge.flip(), "Private SMAA bridge frame failed to present");
+		return pixels;
+	};
+	const auto without = run(false, false);
+	const auto overridden = run(true, true);
+	const auto filtered = run(true, false);
+	require(without == overridden, "Private SMAA ignored the stock per-scene no-post override");
+	unsigned smoothed = 0;
+	for (int y = 4; y < side - 4; ++y) {
+		for (int x = 4; x < side - 4; ++x) {
+			const auto index = (side - 1 - y) * side + x; // Legacy region readback is bottom-up.
+			const auto expected = static_cast<std::uint8_t>(x > y ? 255 : 0);
+			checkPixel(without[index], {expected, expected, expected, 255});
+			const auto& pixel = filtered[index];
+			if (std::abs(x - y) > 3) {
+				checkPixel(pixel, {expected, expected, expected, 255});
+			} else {
+				smoothed += pixel[0] > 1 && pixel[0] < 254;
+			}
+		}
+	}
+	require(smoothed >= 8, "Private SMAA did not filter the diagonal through the linked bridge");
+	bridge.drain();
+}
+
+void runFixedWorld(bool debug, ValidationQueue& diagnostics)
+{
+	SDLGraphicsOperations platform;
+	auto owner = createDevelopmentWindow(platform);
+	auto* window = owner->toSDLWindow();
+	auto resize = [&](int width, int height) {
+		require(SDL_SetWindowSize(window, width, height) && SDL_SyncWindow(window),
+			"Fixed-world fixture could not resize its drawable");
+		SDL_PumpEvents();
+	};
+	resize(320, 200);
+	constexpr dx::SceneExtent world{160, 100};
+	dx::ViewportRenderer viewport(window, true, debug, std::nullopt, {}, world);
+	attachValidationQueue(diagnostics, viewport.device().gpu.Get(), debug);
+	const auto copyCode = dx::embeddedStockShader(dx::StockShader::SceneCopy);
+	const auto lsCode = dx::embeddedStockShader(dx::StockShader::StockLightshafts);
+	require(copyCode && lsCode, "Fixed-world fixture requires stock copy and lightshaft shaders");
+	dx::FullscreenPass copy(viewport.device().gpu.Get(), dx::CompositionTarget::Format, 0, copyCode.vertex, copyCode.pixel);
+	dx::EngineLightshafts shafts(viewport.device().gpu.Get(), dx::CompositionTarget::Format, lsCode.vertex, lsCode.pixel);
+	graphics::generic_data::lightshaft_data data{};
+	data.sun_pos.x = data.sun_pos.y = 0.5f;
+	data.density = data.falloff = 1.0f;
+	data.weight = 0.125f;
+	data.intensity = data.cp_intensity = 0.5f;
+	Microsoft::WRL::ComPtr<ID3D12Resource> firstLens;
+	const auto draw = [&](UINT width, UINT height) {
+		dx::SwapChain::Recording frame{};
+		require(viewport.beginFrame(frame) && frame.width == width && frame.height == height, "Fixed-world drawable extent disagrees");
+		viewport.beginScene(true);
+		const auto scene = viewport.activeSceneGeometry().value();
+		require(scene.width == world.width && scene.height == world.height, "Fixed-world geometry resized with output");
+		viewport.captureEffectSnapshot(true, false);
+		const auto lens = viewport.sampledLensSnapshot();
+		require(lens && lens->image->GetDesc().Width == world.width && lens->image->GetDesc().Height == world.height,
+			"Fixed-world lens source resized with output");
+		if (!firstLens) {
+			firstLens = lens->image;
+		}
+		require(firstLens.Get() == lens->image, "Fixed-world lens allocation was recreated by drawable resize");
+		frame.commands->ClearDepthStencilView(scene.depth, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
+		viewport.beginCockpitDepth();
+		const auto cockpit = viewport.activeSceneGeometry().value();
+		const D3D12_RECT left{0, 0, 80, 100};
+		frame.commands->ClearDepthStencilView(cockpit.depth, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 1, &left);
+		viewport.endCockpitDepth();
+		viewport.endScene();
+		viewport.beginComposition();
+		const auto target = viewport.activeComposition().value();
+		require(target.width == width && target.height == height, "Fixed-world composition is not native-size");
+		viewport.compositeScene(copy, nullptr);
+		viewport.applyLightshafts(shafts, data, 4);
+		const D3D12_RECT overlay{1, 1, 2, 2};
+		const float blue[]{0, 0, 1, 1};
+		frame.commands->ClearRenderTargetView(target.rtv, blue, 1, &overlay);
+		viewport.endComposition(1.0f);
+		dx::SwapChain::Screenshot image;
+		require(viewport.present(true, nullptr, {}, &image) && image.width == width && image.height == height,
+			"Fixed-world capture is not native-size");
+		const auto pixel = [&](UINT x, UINT y) {
+			Pixel p{};
+			std::copy_n(image.rgba.data() + (static_cast<std::size_t>(y) * width + x) * 4, 4, p.data());
+			return p;
+		};
+		checkPixel(pixel(width / 4, height / 2), {128, 128, 128, 255});
+		checkPixel(pixel(width * 3 / 4, height / 2), {0, 0, 0, 255});
+		checkPixel(pixel(1, 1), {0, 0, 255, 255});
+		checkPixel(pixel(2, 1), {128, 128, 128, 255});
+	};
+	draw(320, 200);
+	resize(480, 303);
+	dx::SwapChain::Recording rejected{};
+	require(!viewport.beginFrame(rejected) && !viewport.activeFrame(), "Fixed-world viewport accepted incompatible aspect");
+	resize(480, 300);
+	draw(480, 300);
+	viewport.drain();
+}
+
+// Private WARP test: lower-resolution world resources, full drawable output.
+// Not a stock FrameBridge, effect-motion, or FSR capability test.
+void runScaledScene(bool debug, ValidationQueue& diagnostics)
+{
+	SDLGraphicsOperations platform;
+	auto window = createDevelopmentWindow(platform);
+	dx::ViewportRenderer viewport(window->toSDLWindow(), true, debug, std::nullopt, dx::SceneRenderScale{1, 2},
+		std::nullopt, true);
+	attachValidationQueue(diagnostics, viewport.device().gpu.Get(), debug);
+	dx::SwapChain::Recording frame{};
+	require(viewport.beginFrame(frame), "Scaled DX12 fixture could not acquire its drawable");
+	const auto extent = viewport.sceneExtent();
+	require(extent.width * 2 == frame.width && extent.height * 2 == frame.height,
+		"Scaled DX12 fixture requires the requested half-resolution scene");
+	viewport.beginScene(true, true);
+	const auto scene = viewport.activeSceneGeometry().value();
+	require(scene.width == extent.width && scene.height == extent.height && scene.depth.ptr && scene.motion.ptr,
+		"Scaled DX12 world geometry extent and depth/motion attachment disagree");
+	const float pixel[4]{0.0f, 1.0f, 0.0f, -0.5f};
+	const auto logicalWidth = static_cast<std::int32_t>(frame.width);
+	const auto logicalHeight = static_cast<std::int32_t>(frame.height);
+	const auto leftClip = dx::mapSceneClip({0, 0, logicalWidth / 2, logicalHeight, logicalWidth, logicalHeight}, extent);
+	const D3D12_RECT left{static_cast<LONG>(leftClip.left), static_cast<LONG>(leftClip.top),
+		static_cast<LONG>(leftClip.right), static_cast<LONG>(leftClip.bottom)};
+	frame.commands->ClearRenderTargetView(scene.color, pixel, 1, &left);
+	viewport.captureEffectSnapshot(true, false);
+	auto ordinary = viewport.sampledEffectSnapshot();
+	auto lens = viewport.sampledLensSnapshot();
+	const auto checkSurface = [&](ID3D12Resource* image, DXGI_FORMAT format) {
+		const auto desc = image->GetDesc();
+		require(desc.Width == extent.width && desc.Height == extent.height && desc.Format == format,
+			"Scaled DX12 effect/motion/depth surface did not preserve world extent and format");
+	};
+	require(ordinary.has_value() && lens.has_value(), "Scaled scene lost its effect/lens snapshot");
+	checkSurface(ordinary->image, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	checkSurface(lens->image, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	viewport.endScene();
+	const auto matched = viewport.finishedMotionInputs();
+	checkSurface(matched.postLensColor.image, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	checkSurface(matched.geometryMotion.image, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	checkSurface(matched.worldDepth.image, DXGI_FORMAT_R24G8_TYPELESS);
+
+	const auto pair = dx::embeddedStockShader(dx::StockShader::SceneCopy);
+	require(static_cast<bool>(pair), "Scaled scene fixture requires the stock scene copy pack");
+	dx::FullscreenPass copy(viewport.device().gpu.Get(), dx::CompositionTarget::Format, 0, pair.vertex, pair.pixel);
+	viewport.beginComposition();
+	const auto composition = viewport.activeComposition().value();
+	require(composition.width == frame.width && composition.height == frame.height,
+		"Scaled DX12 scene must not change composition or HUD extent");
+	viewport.compositeScene(copy, nullptr);
+	viewport.endComposition(1.0f);
+	dx::SwapChain::Screenshot image;
+	require(viewport.present(true, nullptr, {}, &image), "Scaled DX12 fixture failed to present");
+	require(image.width == frame.width && image.height == frame.height, "Scaled scene resized the screenshot");
+	const auto readPixel = [&](UINT x, UINT y) {
+		Pixel color{};
+		std::copy_n(image.rgba.data() + (static_cast<std::size_t>(y) * image.width + x) * 4, 4, color.data());
+		return color;
+	};
+	// The left half blown up from the render-space scissor stays on the
+	// left, and the unmodified right half stays black at drawable size.
+	const auto green = readPixel(frame.width / 4, frame.height / 2);
+	const auto black = readPixel(frame.width * 3 / 4, frame.height / 2);
+	require(green[0] < 2 && green[1] >= 253 && green[2] < 2 &&
+		black[0] < 2 && black[1] < 2 && black[2] < 2, "Scaled scene scissor/normalized composition pixels disagree");
+	// Native fallback selects a distinct motion-less pool before raster.
+	// Submit without a readback/wait, then acquire scaled while that work
+	// can still hold the native attachments; the two pools must coexist.
+	ID3D12Resource* nativeLensSource = nullptr;
+	const auto native = [&](bool submit) {
+		dx::SwapChain::Recording nativeFrame{};
+		require(viewport.beginFrame(nativeFrame), "Native fallback fixture could not acquire its drawable");
+		viewport.selectNativeScene();
+		const auto size = viewport.sceneExtent();
+		require(size.width == nativeFrame.width && size.height == nativeFrame.height, "Native pool inherited FSR scaling");
+		bool rejectedMotion = false;
+		try {
+			viewport.beginScene(true, true);
+		} catch (const std::logic_error&) {
+			rejectedMotion = true;
+		}
+		require(rejectedMotion, "Native fallback pool accepted a motion attachment");
+		viewport.beginScene(true);
+		const auto world = viewport.activeSceneGeometry().value();
+		require(world.width == nativeFrame.width && world.height == nativeFrame.height && world.depth.ptr && !world.motion.ptr,
+			"Native fallback geometry must be full-size and motion-less");
+		viewport.captureEffectSnapshot(true, false);
+		const auto nativeLens = viewport.sampledLensSnapshot();
+		require(nativeLens && nativeLens->image != lens->image &&
+			nativeLens->image->GetDesc().Width == size.width && nativeLens->image->GetDesc().Height == size.height,
+			"Native fallback lens aliased scaled history or did not match the drawable");
+		if (!nativeLensSource) {
+			nativeLensSource = nativeLens->image;
+		}
+		require(nativeLens->image == nativeLensSource, "Native fallback unexpectedly replaced its in-flight pool");
+		viewport.beginCockpitDepth();
+		const auto cockpit = viewport.activeSceneGeometry().value();
+		require(cockpit.depth.ptr && cockpit.depth.ptr != world.depth.ptr && !cockpit.motion.ptr &&
+			cockpit.width == size.width && cockpit.height == size.height, "Native cockpit depth did not stay at native size");
+		viewport.endCockpitDepth();
+		require(viewport.activeSceneGeometry()->depth.ptr == world.depth.ptr, "Native cockpit did not restore the world depth");
+		viewport.endScene();
+		if (!submit) {
+			viewport.discardFrame();
+			return;
+		}
+		viewport.beginComposition();
+		viewport.compositeScene(copy, nullptr);
+		viewport.endComposition(1.0f);
+		require(viewport.present(true), "Native fallback could not submit without readback");
+	};
+	native(true);
+	dx::SwapChain::Recording reentry{};
+	require(viewport.beginFrame(reentry), "Scaled reentry fixture could not acquire its drawable");
+	viewport.beginScene(true, true);
+	bool lateSelectionRejected = false;
+	try {
+		viewport.selectNativeScene();
+	} catch (const std::logic_error&) {
+		lateSelectionRejected = true;
+	}
+	require(lateSelectionRejected, "Viewport changed source pools after temporal raster began");
+	const auto reentryViews = viewport.activeSceneGeometry().value();
+	require(reentryViews.width == extent.width && reentryViews.height == extent.height && reentryViews.motion.ptr,
+		"Scaled reentry inherited the previous native route");
+	viewport.endScene();
+	const auto reentryInputs = viewport.finishedMotionInputs();
+	require(reentryInputs.geometryMotion.image == matched.geometryMotion.image &&
+		reentryInputs.worldDepth.image == matched.worldDepth.image, "Scoped pool switch recreated the scaled resources");
+	viewport.discardFrame();
+	native(false);
+	viewport.drain();
+}
+
+// Private real EngineFrameBridge FSR fixture. The caller generates the
+// opt-in audited model pairs locally; the gather comes from the embedded pack.
+void runPrivateFsrBridge(bool debug, ValidationQueue& diagnostics, const std::filesystem::path& runtime,
+	const std::filesystem::path& shaders, const std::optional<std::filesystem::path>& particleShaders = {})
+{
+	const auto compute = dx::embeddedPrivateCompute(dx::PrivateComputeShader::MotionDepthResolve);
+	require(compute.pShaderBytecode && compute.BytecodeLength,
+		"Private linked FSR fixture needs the configured audited embedded motion gather");
+	require(runtime.is_absolute(), "FSR fixture expects an absolute independently verified AMD runtime directory");
+	std::array<std::vector<char>, 10> storage;
+	std::size_t next = 0;
+	const auto stage = [&](const std::filesystem::path& file) {
+		std::ifstream stream(file, std::ios::binary);
+		auto& binary = storage.at(next++);
+		binary.assign(std::istreambuf_iterator<char>(stream), {});
+		if (binary.size() < 4 || std::memcmp(binary.data(), "DXBC", 4)) {
+			throw std::runtime_error("Missing audited opt-in DXIL: " + file.string());
+		}
+		return D3D12_SHADER_BYTECODE{binary.data(), binary.size()};
+	};
+	const auto pair = [&](const char* name) {
+		const std::string prefix(name);
+		return dx::StockShaderPair{stage(shaders / (prefix + "-v.dxil")), stage(shaders / (prefix + "-f.dxil"))};
+	};
+
+	FixtureImGuiContext imgui;
+	struct RestoreFixtureGlobals {
+		bool post = Gr_post_processing_enabled, overridePost = PostProcessing_override;
+		float delta = flRealframetime;
+		fov_t fov = Proj_fov;
+		int frame = Framecount;
+		~RestoreFixtureGlobals()
+		{
+			Gr_post_processing_enabled = post;
+			PostProcessing_override = overridePost;
+			flRealframetime = delta;
+			Proj_fov = fov;
+			Framecount = frame;
+		}
+	} restore;
+	auto platform = std::make_unique<SDLGraphicsOperations>();
+	auto props = developmentWindowProperties();
+	props.width = 640;
+	props.height = 480;
+	dx::EngineFrameBridge::Options options{};
+	options.debug = debug;
+	options.directLens = true;
+	options.softParticles = particleShaders.has_value();
+	options.toneMapping = [] {
+		dx::EngineFrameBridge::ToneMapping mapping{};
+		mapping.exposure = 1;
+		return std::optional{mapping};
+	};
+	options.gamma = [] { return 1.0f; };
+	auto& motion = options.modelMotion.emplace();
+	motion.sceneScale = {1, 2};
+	motion.forward.ordinary = pair("model-forward-dynamic-motion");
+	motion.forward.batched = pair("model-forward-dynamic-batched-motion");
+	motion.forward.hull = pair("model-forward-dynamic-hull-motion");
+	motion.forward.batchedHull = pair("model-forward-dynamic-batched-hull-motion");
+	std::vector<bool> historyValid;
+	bool observedNonzeroJitter = false;
+	bool expectParticles = false;
+	float sampledOpaqueX = 0;
+	std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 11> particleSamples;
+	motion.record = [&](const auto& frame, auto& uploads, auto&, const auto& inputs, const auto& constants, bool hdr) {
+		const auto desc = inputs.postLensColor.image->GetDesc();
+		require(hdr && desc.Width * 2 == frame.width && desc.Height * 2 == frame.height &&
+			std::isfinite(constants.jitter[0]) && std::isfinite(constants.jitter[1]),
+			"Linked FSR fixture did not use scaled linear HDR/physical jitter");
+		historyValid.push_back(constants.depth[3] != 0);
+		observedNonzeroJitter |= constants.jitter[0] != 0.0f || constants.jitter[1] != 0.0f;
+		require(inputs.particles.has_value() == expectParticles, "Temporal particle coverage leaked or was omitted");
+		if (inputs.particles) {
+			const auto& coverage = *inputs.particles;
+			require(coverage.opaqueOnly.image != inputs.postLensColor.image, "Opaque-only snapshot aliased final particle color");
+			Microsoft::WRL::ComPtr<ID3D12Device> gpu;
+			dx::check(frame.commands->GetDevice(IID_PPV_ARGS(gpu.GetAddressOf())), "Get private particle readback device");
+			const auto visibleX = static_cast<UINT>(0.675f * desc.Width), visibleY = static_cast<UINT>(0.65f * desc.Height);
+			const auto additiveY = static_cast<UINT>(0.35f * desc.Height);
+			const auto occludedX = static_cast<UINT>(sampledOpaqueX * desc.Width);
+			const auto occludedY = static_cast<UINT>((0.5f - 0.72f * (1 / std::tan(0.5f)) / 4) * desc.Height);
+			const auto copySample = [&](std::size_t index, const dx::SceneTargets::SampledColor& sample, UINT x, UINT y) {
+				constexpr auto sampled = static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+					D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				D3D12_HEAP_PROPERTIES heap{};
+				heap.Type = D3D12_HEAP_TYPE_READBACK;
+				heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+				D3D12_RESOURCE_DESC staging{};
+				staging.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				staging.Width = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+				staging.Height = staging.DepthOrArraySize = staging.MipLevels = 1;
+				staging.SampleDesc.Count = 1;
+				staging.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				dx::check(gpu->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &staging,
+					D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(particleSamples[index].ReleaseAndGetAddressOf())),
+					"Allocate private temporal particle pixel readback");
+				uploads.retain(particleSamples[index].Get());
+				D3D12_RESOURCE_BARRIER transition{};
+				transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				transition.Transition = {sample.image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, sampled,
+					D3D12_RESOURCE_STATE_COPY_SOURCE};
+				frame.commands->ResourceBarrier(1, &transition);
+				D3D12_TEXTURE_COPY_LOCATION src{};
+				src.pResource = sample.image;
+				src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+				D3D12_TEXTURE_COPY_LOCATION dst{};
+				dst.pResource = particleSamples[index].Get();
+				dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+				dst.PlacedFootprint.Footprint = {sample.view.Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+				const D3D12_BOX region{x, y, 0, x + 1, y + 1, 1};
+				frame.commands->CopyTextureRegion(&dst, 0, 0, 0, &src, &region);
+				std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+				frame.commands->ResourceBarrier(1, &transition);
+			};
+			copySample(0, coverage.reactive, visibleX, visibleY);
+			copySample(1, coverage.composition, visibleX, visibleY);
+			copySample(2, coverage.reactive, occludedX, occludedY);
+			copySample(3, coverage.composition, occludedX, occludedY);
+			copySample(4, coverage.reactive, visibleX, additiveY);
+			copySample(5, coverage.composition, visibleX, additiveY);
+			copySample(6, coverage.opaqueOnly, visibleX, visibleY);
+			copySample(7, coverage.opaqueOnly, visibleX, additiveY);
+			copySample(8, inputs.postLensColor, visibleX, visibleY);
+			copySample(9, inputs.postLensColor, visibleX, additiveY);
+			copySample(10, inputs.postLensColor, occludedX, occludedY);
+		}
+	};
+	bool expectLens = false;
+	constexpr float staleStockX = 17.0f;
+	std::optional<float> expectedAcceptedPose;
+	std::array<std::optional<float>, 2> expectedBatchPose{};
+	bool secondBatchVisible = false;
+	unsigned batchRowChecks = 0;
+	unsigned stagedPoseChecks = 0;
+	auto& privateFsr = options.privateFsr.emplace(
+		dx::EngineFrameBridge::Options::PrivateFsr{runtime, compute, [&] { return expectLens; }});
+	if (particleShaders) {
+		privateFsr.temporalParticles = {stage(*particleShaders / "stock-particle-soft-temporal-v.dxil"),
+			stage(*particleShaders / "stock-particle-soft-temporal-f.dxil")};
+	}
+	privateFsr.observeModelPose = [&](const dx::EngineForwardModels::TemporalPoseDiagnostic& pose) {
+		require(pose.sourcePrior[12] == staleStockX &&
+			pose.usedAcceptedPose == expectedAcceptedPose.has_value() &&
+			pose.stagedPrior[12] == expectedAcceptedPose.value_or(staleStockX),
+			"Private FSR draw did not bind the actual last-submitted object pose");
+		++stagedPoseChecks;
+	};
+	privateFsr.observeBatchRow = [&](const dx::TemporalBatchRowDiagnostic& row) {
+		require(row.submodelId < 2 && row.visible == (row.submodelId == 0 || secondBatchVisible),
+			"Private batched draw did not preserve exact visibility markers");
+		const auto& expected = expectedBatchPose[row.submodelId];
+		require(row.sourcePrior[12] == staleStockX && row.usedAccepted == expected.has_value() &&
+			row.stagedPrior[12] == expected.value_or(staleStockX),
+			"Private batched draw did not bind the actual accepted previous submodel row");
+		++batchRowChecks;
+	};
+	auto startup = dx::EngineStartup::bootstrapGameWindow(std::move(platform), props, std::move(options),
+		static_cast<int>(props.width), static_cast<int>(props.height));
+	auto& bridge = startup->frameBridge();
+	attachValidationQueue(diagnostics, bridge.nativeDeviceForDiagnostics(), debug);
+	Gr_post_processing_enabled = true;
+	PostProcessing_override = false;
+	flRealframetime = 1.0f / 60.0f;
+	Proj_fov = 1.0f;
+	light_reset();
+	Pixel bgra{0, 255, 0, 255};
+	const int bitmap = bm_create(32, 1, 1, bgra.data(), BMP_TEX_XPARENT);
+	require(bitmap >= 0, "Private linked FSR fixture could not create its opaque green model texture");
+	Pixel particleBgra{0, 0, 255, 255};
+	const int particleBitmap = particleShaders ? bm_create(32, 1, 1, particleBgra.data(), BMP_TEX_XPARENT) : -1;
+	require(!particleShaders || particleBitmap >= 0, "Private particle fixture could not create its red mask texture");
+	const float f = 1 / std::tan(std::get<float>(Proj_fov) / 2.0f);
+	const auto aspect = float(gr_screen.max_w) / gr_screen.max_h;
+	const auto setCamera = [&] {
+		std::fill(std::begin(gr_projection_matrix.a1d), std::end(gr_projection_matrix.a1d), 0.0f);
+		gr_projection_matrix.a1d[0] = f / aspect;
+		gr_projection_matrix.a1d[5] = f;
+		gr_projection_matrix.a1d[10] = -(Max_draw_distance + Min_draw_distance) / (Max_draw_distance - Min_draw_distance);
+		gr_projection_matrix.a1d[11] = -1;
+		gr_projection_matrix.a1d[14] = -2 * Max_draw_distance * Min_draw_distance / (Max_draw_distance - Min_draw_distance);
+		vm_matrix4_set_identity(&gr_view_matrix);
+		vm_matrix4_set_identity(&gr_model_view_matrix);
+	};
+	const auto drawParticles = [&](float modelX) {
+		struct Vertex { float xyz[3]; std::uint8_t rgba[4]; float uv[4]; float radius; };
+		const float layer = static_cast<float>(bm_get_array_index(particleBitmap));
+		const auto vertices = [&](float x, float y, std::uint8_t alpha) {
+			const auto v = [&](float sx, float sy) -> Vertex {
+				return {{x + sx * 0.19f, y + sy * 0.19f, -4}, {255,255,255,alpha}, {0.5f,0.5f,layer,1}, 0.05f};
+			};
+			return std::array<Vertex, 6>{v(-1,-1), v(1,-1), v(1,1), v(-1,-1), v(1,1), v(-1,1)};
+		};
+		std::array<Vertex, 24> triangles{};
+		const auto store = [&](std::size_t first, const std::array<Vertex, 6>& quad) {
+			std::copy(quad.begin(), quad.end(), triangles.begin() + first);
+		};
+		const float visibleX = 0.35f * 4 * aspect / f, visibleY = 0.30f * 4 / f;
+		const float hiddenX = (modelX - 0.72f) * 2, hiddenY = 0.72f * 2;
+		store(0, vertices(visibleX, -visibleY, 128));
+		store(6, vertices(hiddenX, hiddenY, 128));
+		store(12, vertices(visibleX, visibleY, 0));
+		store(18, vertices(hiddenX, hiddenY, 0));
+		vertex_layout layout;
+		layout.add_vertex_component(vertex_format_data::POSITION3, sizeof(Vertex), offsetof(Vertex, xyz));
+		layout.add_vertex_component(vertex_format_data::COLOR4, sizeof(Vertex), offsetof(Vertex, rgba));
+		layout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(Vertex), offsetof(Vertex, uv));
+		layout.add_vertex_component(vertex_format_data::RADIUS, sizeof(Vertex), offsetof(Vertex, radius));
+		const auto buffer = gr_screen.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+		gr_screen.gf_update_buffer_data(buffer, sizeof(triangles), triangles.data());
+		particle_material particle;
+		material_set_unlit_volume(&particle, particleBitmap, false);
+		for (const auto blend : {ALPHA_BLEND_ALPHA_BLEND_ALPHA, ALPHA_BLEND_ADDITIVE}) {
+			particle.set_blend_mode(blend);
+			const int first = blend == ALPHA_BLEND_ADDITIVE ? 12 : 0;
+			for (int i = 0; i < 2; ++i) {
+				gr_screen.gf_render_primitives_particle(&particle, PRIM_TYPE_TRIS, &layout, first, 12, buffer);
+			}
+		}
+		gr_screen.gf_delete_buffer(buffer);
+	};
+	indexed_vertex_source immutableGeometry, immutableBatchGeometry;
+	const auto frame = [&](float x, std::optional<float> expectedPrior, bool submit, bool cut, int signature = 101,
+		bool batched = false, bool revealSecond = false, std::optional<float> expectedSecond = {},
+		bool drawParticleCoverage = false) {
+		expectedAcceptedPose = expectedPrior;
+		expectedBatchPose = {expectedPrior, expectedSecond};
+		secondBatchVisible = revealSecond;
+		expectParticles = drawParticleCoverage;
+		sampledOpaqueX = 0.5f + (x - 0.72f) * f / (4 * aspect);
+		if (cut) {
+			gr_reset_temporal_history();
+		}
+		gr_screen.gf_scene_texture_begin();
+		setCamera();
+		gr_capture_scene_camera();
+		if (batched) {
+			const dx::TemporalMatrix hidden{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+			std::array<dx::TemporalMatrix, 6> table{hidden, hidden, hidden, hidden, hidden, hidden};
+			table[2][12] = x;
+			table[4][12] = staleStockX;
+			table[2][15] = table[4][15] = 0;
+			table[5][12] = staleStockX;
+			if (revealSecond) {
+				table[3][12] = x + 3.0f; // Distinct pose, stays outside the pixel check.
+				table[3][15] = 0;
+			}
+			// Base 2, stride 2, two referenced IDs including an initially hidden row:
+			// native shader must see a rebased private span, not table head.
+			gr_screen.gf_update_transform_buffer(table.data(), sizeof(table));
+		}
+		drawStockModel(gr_screen, bitmap, false, -2.0f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+			[signature](auto& material) {
+				material.set_high_dynamic_range(true);
+				material.set_velocity_output(true);
+				material.set_texture_lod_bias(true);
+				material.set_temporal_identity(signature, 1);
+			}, batched, nullptr, -1, -1, -1, [&](auto& model) {
+				model.projMatrix = gr_projection_matrix;
+				if (batched) {
+					model.buffer_matrix_offset = 2;
+					model.prev_transform_stride = 2;
+				} else {
+					model.modelViewMatrix.a1d[12] = model.modelMatrix.a1d[12] = x;
+					model.prevModelMatrix.a1d[12] = staleStockX;
+				}
+				gr_get_velocity_uniforms(&model.velocity);
+			}, batched ? &immutableBatchGeometry : &immutableGeometry, batched);
+		if (drawParticleCoverage) {
+			drawParticles(x);
+		}
+		gr_screen.gf_scene_texture_end();
+		if (!submit) {
+			bridge.discardFrame();
+			return;
+		}
+		int nativeW = 0, nativeH = 0;
+		require(SDL_GetWindowSizeInPixels(startup->viewport().toSDLWindow(), &nativeW, &nativeH) && nativeW > 0 && nativeH > 0,
+			"Private FSR fixture could not query the output drawable");
+		const auto pixelX = static_cast<UINT>((0.5f + (x - 0.72f) * f / (4 * aspect)) * nativeW);
+		const auto pixelY = static_cast<UINT>((0.5f - 0.72f * f / 4) * nativeH);
+		Pixel pixel{};
+		require(bridge.flip(&pixel, {pixelX, pixelY}), "Private linked FSR scene failed to present");
+		require(pixel[1] > 20 && pixel[1] > 2 * pixel[0] && pixel[1] > 2 * pixel[2],
+			"Linked FSR/tone output missed the current stock model");
+	};
+	frame(-0.2f, std::nullopt, true, true);
+	frame(0.75f, -0.2f, true, false);
+	// A centered stationary bubble must sample a frozen red source over
+	// a blue destination. No motion gather or FSR history is used here.
+	expectLens = true;
+	++Framecount;
+	gr_screen.gf_scene_texture_begin();
+	require(!Gr_motion_vectors_active, "Declared optical frame armed the temporal model producer");
+	setCamera();
+	gr_screen.gf_set_viewport(0, 0, gr_screen.max_w, gr_screen.max_h);
+	gr_screen.gf_set_clear_color(255, 0, 0);
+	gr_screen.gf_clear();
+	AlcubierreBubbleView bubble{};
+	bubble.anchor.xyz.z = 8.0f;
+	bubble.radius = 2.0f;
+	bubble.heading = bubble.view_z = vmd_z_vector;
+	bubble.right = bubble.view_x = vmd_x_vector;
+	bubble.up = bubble.view_y = vmd_y_vector;
+	bubble.depth_plane = 2.0f;
+	batching_add_warp_bubble(bitmap, 13, bubble);
+	require(batching_warp_bubbles_queued(), "Declared direct lens did not queue an optical draw");
+	batching_render_all(false);
+	gr_screen.gf_copy_effect_texture(EffectSnapshotMode::Scene);
+	gr_screen.gf_set_clear_color(0, 0, 255);
+	gr_screen.gf_clear();
+	batching_render_all(true);
+	gr_screen.gf_scene_texture_end();
+	int nativeW = 0, nativeH = 0;
+	require(SDL_GetWindowSizeInPixels(startup->viewport().toSDLWindow(), &nativeW, &nativeH) && nativeW > 0 && nativeH > 0,
+		"Private direct-lens FSR fallback could not query its drawable");
+	Pixel lensPixel{};
+	require(bridge.flip(&lensPixel, {static_cast<UINT>(nativeW / 2), static_cast<UINT>(nativeH / 2)}) &&
+		lensPixel[0] > 20 && lensPixel[0] > 2 * lensPixel[1] && lensPixel[0] > 2 * lensPixel[2],
+		"Private temporal lens fallback failed to present the actual spatial lens contribution");
+	expectLens = false;
+	frame(-0.15f, std::nullopt, true, false); // No manual camera cut: lens bypass must invalidate history itself.
+	frame(0.9f, -0.15f, false, false);
+	frame(-0.15f, std::nullopt, true, false); // Discard must invalidate without a camera cut.
+	frame(0.65f, std::nullopt, true, false, 102); // Same mesh, distinct object signature.
+	frame(-0.15f, std::nullopt, true, false); // Reappearing original object has no accepted prior.
+	require(historyValid == std::vector<bool>{false, true, false, true, false, false, false},
+		"Linked FSR reused temporal history across an optical/discard/reset or an object identity change");
+	require(stagedPoseChecks == historyValid.size(), "Linked FSR missed checking actual model pose bytes");
+	frame(0.15f, std::nullopt, true, false, 103, true);
+	frame(0.70f, 0.15f, true, false, 103, true, true); // Revealed ID 1 invalidates history.
+	frame(0.90f, 0.70f, false, false, 103, true, true, 0.70f + 3.0f);
+	frame(-0.15f, std::nullopt, true, false, 103, true);
+	require(historyValid == std::vector<bool>{false, true, false, true, false, false, false, false, false, true, false} &&
+		batchRowChecks == 8,
+		"Linked FSR did not accept/reuse and invalidate previous stock batch rows at the correct frame boundaries");
+	if (particleShaders) {
+		frame(0.05f, -0.15f, true, false, 103, true, false, {}, true);
+		for (std::size_t i = 0; i < particleSamples.size(); ++i) {
+			// These interior pixels verify coverage/depth gating and source
+			// separation, not the exact subpixel shift of a particle edge.
+			require(static_cast<bool>(particleSamples[i]), "Missing native terminal particle sample");
+			const D3D12_RANGE read{0, i < 6 ? std::size_t{1} : std::size_t{8}}, noWrite{0, 0};
+			void* data = nullptr;
+			dx::check(particleSamples[i]->Map(0, &read, &data), "Map accepted temporal particle sample");
+			std::uint16_t sample = 0;
+			std::memcpy(&sample, data, i < 6 ? 1 : sizeof(sample));
+			particleSamples[i]->Unmap(0, &noWrite);
+			if (i < 2) {
+				require(sample >= 189 && sample <= 194, "Two half-alpha particles must union to three-quarter coverage");
+			} else if (i == 4 || i == 5) {
+				require(sample == 255, "Visible additive RGB with zero source alpha must fully reject history");
+			} else if (i == 8) {
+				require(sample > 0 && sample < 0x7c00, "Post-particle linear HDR color missed the visible straight-alpha particle");
+			} else if (i == 9) {
+				require(sample == 0x4200, "Two zero-alpha additive draws must contribute 3.0 linear HDR red");
+			} else {
+				require(sample == 0, "Occluded coverage, opaque-only reference or occluded final RGB was contaminated");
+			}
+		}
+		bm_release(particleBitmap);
+	}
+	require(observedNonzeroJitter, "Private linked FSR fixture observed only zero SDK jitter");
+	gr_screen.gf_scene_texture_begin();
+	distortion_material undeclared;
+	undeclared.set_warp_bubble(&bubble);
+	vertex_layout unused;
+	bool rejected = false;
+	try {
+		gr_screen.gf_render_primitives_distortion(&undeclared, PRIM_TYPE_TRIS, &unused, 0, 6, {});
+	} catch (const std::logic_error& error) {
+		rejected = std::string_view(error.what()).find("undeclared direct lens") != std::string_view::npos;
+	}
+	require(rejected, "Linked FSR accepted an undeclared lens after applying SDK jitter");
+	gr_screen.gf_scene_texture_begin();
+	setCamera();
+	gr_capture_scene_camera();
+	gr_capture_scene_camera();
+	rejected = false;
+	try {
+		gr_screen.gf_scene_texture_end();
+	} catch (const std::logic_error& error) {
+		rejected = std::string_view(error.what()).find("exactly one fresh world camera") != std::string_view::npos;
+	}
+	require(rejected, "Linked FSR accepted an ambiguous second world-camera capture in one scene");
+	gr_screen.gf_delete_buffer(immutableGeometry.Ibuffer_handle);
+	gr_screen.gf_delete_buffer(immutableGeometry.Vbuffer_handle);
+	gr_screen.gf_delete_buffer(immutableBatchGeometry.Ibuffer_handle);
+	gr_screen.gf_delete_buffer(immutableBatchGeometry.Vbuffer_handle);
+	bm_release(bitmap);
+	bridge.drain();
+}
+
+// Physical display only; the default linked fixture remains WARP.
+void runHdr10Output(bool debug, ValidationQueue& diagnostics)
+{
+	SDLGraphicsOperations platform;
+	auto window = createDevelopmentWindow(platform);
+	dx::ViewportRenderer viewport(window->toSDLWindow(), false, debug, dx::ViewportRenderer::Hdr10Output{200.0f, 1000.0f});
+	attachValidationQueue(diagnostics, viewport.device().gpu.Get(), debug);
+	dx::SwapChain::Recording frame{};
+	require(viewport.beginFrame(frame), "Native HDR10 fixture could not acquire its drawable");
+	require(viewport.hdr10Active() && frame.color->GetDesc().Format == DXGI_FORMAT_R10G10B10A2_UNORM,
+		"Native HDR10 fixture requires Windows HDR enabled on the window's current monitor");
+
+	viewport.beginComposition();
+	const auto target = viewport.activeComposition().value();
+	const std::array<float, 4> encoded{1.5f, 0.5f, 0.0f, 1.0f}; // FP16 extended-sRGB, not PQ.
+	const float homogeneous[4]{0.25f, 0.25f, 0.25f, 1.0f};
+	target.commands->ClearRenderTargetView(target.rtv, homogeneous, 0, nullptr);
+	const auto width = static_cast<LONG>(frame.width), height = static_cast<LONG>(frame.height);
+	const D3D12_RECT patch{width - 1, height - 1, width, height};
+	target.commands->ClearRenderTargetView(target.rtv, encoded.data(), 1, &patch);
+	const auto current = viewport.readbackComposition(2.0f, D3D12_BOX{0, 0, 0, 1, 1, 1});
+	const Pixel origin{64, 64, 64, 255}, cornerSdr{255, 128, 0, 255};
+	require(current.width == 1 && current.height == 1 && current.rgba.size() == origin.size(),
+		"Native HDR10 cropped SDR capture dimensions disagree");
+	Pixel pixel{};
+	std::copy_n(current.rgba.data(), pixel.size(), pixel.data());
+	checkPixel(pixel, origin);
+
+	viewport.endComposition(2.0f);
+	dx::SwapChain::Screenshot screenshot;
+	dx::SwapChain::Hdr10Pixel pq{};
+	bool rejected = false;
+	try {
+		viewport.present(true, nullptr, {frame.width, 0}, nullptr, &pq);
+	} catch (const std::out_of_range&) {
+		rejected = true;
+	}
+	require(rejected && viewport.activeFrame(), "Out-of-bounds HDR10 validation read did not preserve the frame");
+	const std::array<UINT, 2> corner{frame.width - 1, frame.height - 1};
+	require(viewport.present(true, &pixel, corner, &screenshot, &pq), "Native HDR10 test failed to present");
+	const auto verifyPq = [](dx::SwapChain::Hdr10Pixel packed, std::array<int, 3> known) {
+		const std::array actual{static_cast<int>(packed.red()), static_cast<int>(packed.green()), static_cast<int>(packed.blue())};
+		require(packed.alpha() == 3, "Packed HDR10 alpha is not opaque");
+		for (unsigned i = 0; i < actual.size(); ++i) {
+			require(std::abs(actual[i] - known[i]) <= 2, "Packed HDR10 signal disagrees with known BT.2020/PQ code");
+		}
+	};
+	// Independently derived: gamma 2.0, 200 nit white, BT.709→BT.2020,
+	// then ST.2084, rounded to the nearest 10-bit display-buffer code.
+	verifyPq(pq, {606, 527, 330});
+	checkPixel(pixel, cornerSdr);
+	require(screenshot.width == frame.width && screenshot.height == frame.height &&
+		screenshot.rgba.size() == static_cast<std::size_t>(frame.width) * frame.height * origin.size(),
+		"Native HDR10 final SDR capture dimensions disagree");
+	std::copy_n(screenshot.rgba.data(), pixel.size(), pixel.data());
+	checkPixel(pixel, origin);
+	std::copy_n(screenshot.rgba.end() - static_cast<std::ptrdiff_t>(pixel.size()), pixel.size(), pixel.data());
+	checkPixel(pixel, cornerSdr);
+
+	// Above nominal headroom: 4.0 extended sRGB must clip to the
+	// requested 1000 nit peak, not to SDR white, before PQ encoding.
+	require(viewport.beginFrame(frame), "Native HDR10 peak test could not acquire its drawable");
+	viewport.beginComposition();
+	const auto peak = viewport.activeComposition().value();
+	const float bright[4]{4.0f, 4.0f, 4.0f, 1.0f};
+	peak.commands->ClearRenderTargetView(peak.rtv, bright, 0, nullptr);
+	viewport.endComposition(1.0f);
+	require(viewport.present(true, nullptr, {frame.width / 2, frame.height / 2}, nullptr, &pq),
+		"Native HDR10 peak test failed to present");
+	verifyPq(pq, {769, 769, 769});
+	viewport.drain();
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
 	try {
-		const bool debug = argc == 2 && std::string_view(argv[1]) == "--debug";
-		if (argc != 1 && !debug) {
-			throw std::invalid_argument("Usage: fso_dx12_viewport_probe [--debug]");
+		bool debug = false, hdr10 = false, smaa = false, smaaAll = false, scaledScene = false, stockMsaa = false, fixedWorld = false;
+		std::optional<std::filesystem::path> fsrRuntime, motionShaders, particleShaders;
+		std::optional<dx::StockSmaaPreset> smaaPreset;
+		for (int i = 1; i < argc; ++i) {
+			const std::string_view option = argv[i];
+			if (option == "--debug" && !debug) {
+				debug = true;
+			} else if (option == "--hdr10" && !hdr10) {
+				hdr10 = true;
+			} else if (option == "--smaa" && !smaa) {
+				smaa = true;
+			} else if (option == "--smaa-all" && !smaaAll) {
+				smaaAll = true;
+			} else if (option == "--smaa-preset" && !smaaPreset && i + 1 < argc) {
+				smaaPreset = dx::parseStockSmaaPreset(argv[++i]);
+				if (!smaaPreset) {
+					throw std::invalid_argument("SMAA preset must be low, medium, high or ultra");
+				}
+			} else if (option == "--stock-msaa" && !stockMsaa) {
+				stockMsaa = true;
+			} else if (option == "--fixed-world" && !fixedWorld) {
+				fixedWorld = true;
+			} else if (option == "--scaled-scene" && !scaledScene) {
+				scaledScene = true;
+			} else if (option == "--fsr-bridge" && !fsrRuntime && i + 2 < argc) {
+				fsrRuntime = std::filesystem::path(argv[++i]);
+				motionShaders = std::filesystem::path(argv[++i]);
+			} else if (option == "--fsr-particle-shaders" && !particleShaders && i + 1 < argc) {
+				particleShaders = std::filesystem::path(argv[++i]);
+			} else {
+				throw std::invalid_argument("Usage: fso_dx12_viewport_probe [--debug] [--hdr10 | --smaa [--smaa-preset name] | --smaa-all | --stock-msaa | --fixed-world | --scaled-scene | --fsr-bridge <runtime-dir> <motion-shader-dir> [--fsr-particle-shaders <dir>]]");
+			}
+		}
+		if (particleShaders && !fsrRuntime) {
+			throw std::invalid_argument("--fsr-particle-shaders requires --fsr-bridge");
+		}
+		if (smaaPreset && !smaa) {
+			throw std::invalid_argument("--smaa-preset requires --smaa");
+		}
+		if (static_cast<int>(hdr10) + static_cast<int>(smaa) + static_cast<int>(smaaAll) + static_cast<int>(scaledScene) + static_cast<int>(fsrRuntime.has_value()) + static_cast<int>(stockMsaa) + static_cast<int>(fixedWorld) > 1) {
+			throw std::invalid_argument("Select one linked validation fixture at a time");
 		}
 		ValidationQueue diagnostics;
+		if (stockMsaa) {
+			runPrivateStockMsaa(debug, diagnostics);
+			checkValidationQueue(diagnostics, "Private linked stock MSAA");
+			std::puts("PASS: linked stock world MSAA resolve, resolved projected decal, single-sample cockpit and no-post bypass");
+			return 0;
+		}
+		if (fsrRuntime) {
+			runPrivateFsrBridge(debug, diagnostics, *fsrRuntime, *motionShaders, particleShaders);
+			checkValidationQueue(diagnostics, "Private linked FSR scene");
+			std::puts("PASS: linked DX12 stock-model jitter, hardware FSR, native tone/present and discard/reset");
+			return 0;
+		}
+		if (fixedWorld) {
+			runFixedWorld(debug, diagnostics);
+			checkValidationQueue(diagnostics, "Private fixed DX12 world scene");
+			std::puts("PASS: fixed DX12 world, normalized depth, native overlay, compatible resize and aspect rejection");
+			return 0;
+		}
+		if (scaledScene) {
+			runScaledScene(debug, diagnostics);
+			checkValidationQueue(diagnostics, "Private scaled DX12 world scene");
+			std::puts("PASS: scaled DX12 world color/depth/motion and lens snapshots, native composition pixels");
+			return 0;
+		}
+		if (smaa || smaaAll) {
+			for (const auto preset : dx::StockSmaaPresets) {
+				if (smaaAll || preset == smaaPreset.value_or(dx::StockSmaaPreset::High)) {
+					runPrivateSmaa(debug, diagnostics, preset);
+					checkValidationQueue(diagnostics, "Private linked SMAA viewport");
+					diagnostics.Reset();
+					const auto name = dx::stockSmaaPresetName(preset);
+					std::printf("PASS: private linked DX12 SMAA %.*s selection, pixels and post-processing overrides\n",
+						static_cast<int>(name.size()), name.data());
+				}
+			}
+			return 0;
+		}
+		if (hdr10) {
+			runHdr10Output(debug, diagnostics);
+			checkValidationQueue(diagnostics, "Hardware HDR10 viewport");
+			std::puts("PASS: hardware HDR10 PQ presentation and clipped SDR capture of FP16 composition");
+			return 0;
+		}
 		runFrameBridge(debug, diagnostics);
 		checkValidationQueue(diagnostics, "Engine bridge");
 		diagnostics.Reset();

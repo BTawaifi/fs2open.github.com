@@ -2,6 +2,7 @@
 #include "deferred_directional_pass.h"
 #include "engine_model_raster_state.h"
 #include "engine_model_maps.h"
+#include "engine_model_motion.h"
 #include "engine_model_transforms.h"
 #include <algorithm>
 
@@ -11,6 +12,7 @@
 #include "graphics/2d.h"
 #include "graphics/material.h"
 #include "graphics/shader_types.h"
+#include "graphics/shadows.h"
 #include "graphics/tmapper.h"
 #include "graphics/util/uniform_structs.h"
 #include "graphics/uniforms.h"
@@ -234,14 +236,15 @@ D3D12_SAMPLER_DESC samplerFor(const model_material& material, D3D12_FILTER filte
 
 EngineForwardModels::EngineForwardModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
 	EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ShaderPair lit, ShaderPair litHdr, ActiveFrame activeFrame,
-	EngineModelTransforms* transforms, SceneSource sceneSource)
+	EngineModelTransforms* transforms, SceneSource sceneSource, const MotionShaders* motionShaders)
 	: _device(device), _buffers(buffers), _uniforms(uniforms), _bitmaps(bitmaps),
 	  _textureFilter(gr_texture_filter_setting() ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT),
 	  _diffuse{shaderBytes(diffuse.vertex), shaderBytes(diffuse.pixel)},
 	  _diffuseHdr{shaderBytes(diffuseHdr.vertex), shaderBytes(diffuseHdr.pixel)},
 	  _lit{shaderBytes(lit.vertex), shaderBytes(lit.pixel)},
 	  _litHdr{shaderBytes(litHdr.vertex), shaderBytes(litHdr.pixel)},
-	  _activeFrame(std::move(activeFrame)), _transforms(transforms), _sceneSource(std::move(sceneSource))
+	  _activeFrame(std::move(activeFrame)), _transforms(transforms), _sceneSource(std::move(sceneSource)),
+	  _motionShaders(motionShaders ? *motionShaders : MotionShaders{})
 {
 	if (!_device || !_activeFrame) {
 		throw std::invalid_argument("Native model draws require a device and scene target provider");
@@ -259,7 +262,8 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 			f.colorWriteMask == format.colorWriteMask && f.coverageAlpha == format.coverageAlpha &&
 			f.stencil == format.stencil && f.hullOptics == format.hullOptics &&
 			f.dynamicMaterial == format.dynamicMaterial && f.batchedTransforms == format.batchedTransforms &&
-			f.rasterShadows == format.rasterShadows &&
+			f.rasterShadows == format.rasterShadows && f.rayShadows == format.rayShadows &&
+			f.geometryMotion == format.geometryMotion &&
 			f.frontCounterClockwise == format.frontCounterClockwise && f.fill == format.fill &&
 			f.depthBias == format.depthBias && f.slopeDepthBias == format.slopeDepthBias &&
 			entry.stride == mesh.stride &&
@@ -276,8 +280,17 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 	}
 	const auto& shaders = lit ? (hdr ? _litHdr : _lit) : (hdr ? _diffuseHdr : _diffuse);
 	StockShaderPair selected{{shaders.vertex.data(), shaders.vertex.size()}, {shaders.pixel.data(), shaders.pixel.size()}};
-	if (format.dynamicMaterial) {
-		const auto shader = format.rasterShadows
+	if (format.geometryMotion) {
+		selected = format.rasterShadows ? (format.batchedTransforms ? _motionShaders.batchedCsm : _motionShaders.csm) :
+			format.hullOptics ? (format.batchedTransforms ? _motionShaders.batchedHull : _motionShaders.hull) :
+			(format.batchedTransforms ? _motionShaders.batched : _motionShaders.ordinary);
+		if (!selected) {
+			throw std::runtime_error("Audited opt-in DX12 forward model motion shader unavailable");
+		}
+	} else if (format.dynamicMaterial) {
+		const auto shader = format.rayShadows
+			? (format.batchedTransforms ? StockShader::ForwardDynamicRayBatched : StockShader::ForwardDynamicRay)
+			: format.rasterShadows
 			? (format.batchedTransforms ? StockShader::ForwardDynamicCsmBatched : StockShader::ForwardDynamicCsm)
 			: format.hullOptics
 				? (format.batchedTransforms ? StockShader::ForwardDynamicBatchedHull : StockShader::ForwardDynamicHull)
@@ -333,21 +346,67 @@ void EngineForwardModels::install(screen& dispatch)
 		if (!frame) {
 			return; // No drawable, e.g. minimized.
 		}
-		const bool dynamic = requiresDynamicModel(*material);
+		const bool materialDynamic = requiresDynamicModel(*material);
+		const bool motion = frame->target.motion.ptr && material->get_velocity_output() &&
+			frame->colorWritesEnabled && material->get_color_mask().x;
+		if (motion && frame->flipClipY) {
+			throw std::logic_error("Native model velocity does not support a flip-Y scene target");
+		}
+		const bool dynamic = materialDynamic || motion;
 		const auto glowMap = material->get_texture_map(TM_GLOW_TYPE);
-		const auto sampler = samplerFor(*material, _textureFilter);
+		auto sampler = samplerFor(*material, _textureFilter);
 		const auto stencil = stencilFor(*material, frame->globalStencilMode);
 		auto format = formatFor(*material, *frame, !dynamic && glowMap >= 0);
 		format.dynamicMaterial = dynamic;
+		format.geometryMotion = motion;
 		format.batchedTransforms = material->is_batched();
 		format.stencil = stencil.state;
 		const bool fog = material->is_fogged();
 		format.hullOptics = material->get_hull_optics() != nullptr;
+		if (frame->temporalRaster) {
+			const auto mask = material->get_color_mask();
+			const auto flags = material->get_shader_runtime_flags() | material->get_shader_runtime_early_flags();
+			if (!motion || !material->is_hdr() || fog || format.hullOptics ||
+				material->get_animated_effect() >= 0 || format.blend != ForwardModel::Blend::Opaque ||
+				(flags & MODEL_SDR_FLAG_THRUSTER) || !std::isfinite(material->get_thrust_scale()) ||
+				material->get_thrust_scale() > 0 ||
+				!format.depthWrite || !format.depthCompare || format.stencil.enabled ||
+				!mask.x || !mask.y || !mask.z || !mask.w || !frame->temporalRaster->wroteModel) {
+				throw std::logic_error("Private DX12 temporal raster supports only opaque HDR models with authored velocity");
+			}
+			if (material->get_texture_lod_bias()) {
+				sampler.MipLODBias = frame->temporalRaster->mipLodBias;
+			}
+		}
 		if (format.hullOptics && !frame->hullOptics) {
 			throw std::invalid_argument("D3D12 hull optics requires an opt-in signed-alpha forward scene");
 		}
 		std::optional<ForwardModel::RasterShadow> shadow;
-		if (material->is_lit() && material->is_shadow_receiving() && (!frame->allowMissingShadowDepth || frame->shadowDepth)) {
+		std::optional<ForwardModel::RayShadow> ray;
+		const bool ordinaryRayReceiver = frame->forwardRayShadow && !motion && !frame->temporalRaster &&
+			!format.hullOptics && !format.stencil.enabled && format.depthCompare && format.depthWrite &&
+			format.blend == ForwardModel::Blend::Opaque && material->get_animated_effect() < 0 &&
+			!frame->flipClipY && !frame->allowMissingShadowDepth;
+		if (material->is_lit() && material->is_shadow_receiving() && ordinaryRayReceiver) {
+			const auto& input = *frame->forwardRayShadow;
+			const auto& pos = input.viewOrigin;
+			// This stock ABI remains shared with CSM; only the ray fields
+			// have meaning in the inline-ray PS. Identity projection fields
+			// keep the unused stock VS shadow varyings finite.
+			DeferredDirectionalShadow::CascadeConstants packed{};
+			vm_matrix4_set_identity(&packed.common.shadow_mv_matrix);
+			for (auto& projection : packed.projections) {
+				vm_matrix4_set_identity(&projection);
+			}
+			packed.common.rtShadowBiasMin = Rt_shadow_bias_min;
+			packed.common.rtShadowBiasMax = Rt_shadow_bias_max;
+			packed.common.rtShadowSampleCount = shadows_rt_sample_count();
+			packed.common.shadow_ray_cull_mask = SHADOW_RAY_CULL_MASK_EXCLUDE_VIEWER_HULL;
+			packed.common.shadow_ray_view_origin.xyz = {pos[0], pos[1], pos[2]};
+			ray = ForwardModel::RayShadow{frame->upload.uploadConstants(&packed, sizeof(packed)), input.query};
+			format.dynamicMaterial = true;
+			format.rayShadows = true;
+		} else if (material->is_lit() && material->is_shadow_receiving() && (!frame->allowMissingShadowDepth || frame->shadowDepth)) {
 			// Stock never receives ordinary world shadows on an apparent Alcubierre hull.
 			if (format.hullOptics || !frame->shadowDepth) {
 				throw std::logic_error("Native forward shadow receiver requires its current cascade lease and ordinary geometry");
@@ -365,6 +424,15 @@ void EngineForwardModels::install(screen& dispatch)
 		}
 		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit(), fog);
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
+		std::optional<TemporalObjectHistory::Key> batchKey;
+		if (motion) {
+			requireStockModelMotion(constants, format.batchedTransforms);
+		}
+		if (frame->temporalRaster) {
+			batchKey = stageAcceptedTemporalModel(constants, *frame->temporalRaster, _buffers, *material, *source,
+				*mesh, group, format.batchedTransforms, bool((material->get_shader_runtime_flags() |
+					material->get_shader_runtime_early_flags()) & MODEL_SDR_FLAG_DIFFUSE));
+		}
 		std::optional<FrameUpload::Slice> warp;
 		int packedWarp = 0;
 		std::memcpy(&packedWarp, constants.cpu + offsetof(ModelData, warp_active), sizeof(packedWarp));
@@ -416,7 +484,7 @@ void EngineForwardModels::install(screen& dispatch)
 				(format.rasterShadows ? MODEL_SDR_FLAG_SHADOWS : 0) | ((fog && glDepth) ? NativeFogOpenGLDepth : 0);
 			std::memcpy(constants.cpu + offsetof(ModelData, flags), &flags, sizeof(flags));
 		}
-		if ((glDepth && !fog) || frame->flipClipY) {
+		if ((glDepth && !fog) || frame->flipClipY || frame->temporalRaster) {
 			// Stage only this draw's projection. Other backends' camera
 			// matrices and the shared uniform buffer remain unchanged.
 			matrix4 projection;
@@ -429,10 +497,17 @@ void EngineForwardModels::install(screen& dispatch)
 				if (frame->flipClipY) {
 					values[1] = -values[1];
 				}
+				if (frame->temporalRaster) {
+					// Positive SDK Y jitter is down in image space. Apply it
+					// only to raster placement; motion uses the original clips.
+					values[0] += 2 * frame->temporalRaster->jitterU * values[3];
+					values[1] -= 2 * frame->temporalRaster->jitterV * values[3];
+				}
 			}
 			std::memcpy(constants.cpu + offsetof(ModelData, projMatrix), &projection, sizeof(projection));
 		}
 		std::optional<FrameUpload::Slice> transforms;
+		bool visibleTemporalModel = !format.batchedTransforms;
 		if (format.batchedTransforms) {
 			if (!_transforms) {
 				throw std::logic_error("D3D12 batched forward model needs shared transform storage");
@@ -440,12 +515,28 @@ void EngineForwardModels::install(screen& dispatch)
 			int offset, stride;
 			std::memcpy(&offset, constants.cpu + offsetof(ModelData, buffer_matrix_offset), sizeof(offset));
 			std::memcpy(&stride, constants.cpu + offsetof(ModelData, prev_transform_stride), sizeof(stride));
-			transforms = _transforms->bind(frame->upload, _buffers, *source, *mesh, group, offset, stride);
+			if (batchKey) {
+				EngineModelTransforms::TemporalBatch temporal{*frame->temporalRaster->objectHistory, *batchKey,
+					false, frame->temporalRaster->batchRowObserver};
+				transforms = _transforms->bind(frame->upload, _buffers, *source, *mesh, group, offset, stride, &temporal);
+				const int privateBase = 0;
+				std::memcpy(constants.cpu + offsetof(ModelData, buffer_matrix_offset), &privateBase, sizeof(privateBase));
+				visibleTemporalModel = temporal.anyVisible;
+			} else {
+				transforms = _transforms->bind(frame->upload, _buffers, *source, *mesh, group, offset, stride);
+			}
 		}
-		selectedPipeline.bindMaps(frame->recording.commands, frame->descriptors, frame->upload, frame->target,
+		auto output = frame->target;
+		if (!motion) {
+			output.motion = {};
+		}
+		selectedPipeline.bindMaps(frame->recording.commands, frame->descriptors, frame->upload, output,
 			constants, maps, sampler, stencil.reference, warp ? &*warp : nullptr, transforms ? &*transforms : nullptr,
-			shadow ? &*shadow : nullptr, scene ? &*scene : nullptr);
+			shadow ? &*shadow : nullptr, scene ? &*scene : nullptr, ray ? &*ray : nullptr);
 		recordModelPart(frame->recording.commands, _buffers, frame->upload, *source, *mesh, group);
+		if (frame->temporalRaster && visibleTemporalModel) {
+			*frame->temporalRaster->wroteModel = true;
+		}
 	};
 }
 

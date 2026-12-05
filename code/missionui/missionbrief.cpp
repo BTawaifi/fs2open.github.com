@@ -54,6 +54,10 @@
 #include "sound/audiostr.h"
 #include "sound/fsspeech.h"
 
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+#include "graphics/directx12/native_openxr_game_preview.h"
+#endif
+
 
 static int Brief_goals_coords[GR_NUM_RESOLUTIONS][4] = {
 	{
@@ -1117,6 +1121,14 @@ void brief_render_closeup(int ship_class, float frametime)
 	gr_set_proj_matrix(Proj_fov, gr_screen.clip_aspect, Min_draw_distance, Max_draw_distance);
 	gr_set_view_matrix(&Eye_position, &Eye_matrix);
 
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	if (auto* preview = gr_private_dx12_openxr_preview()) {
+		// The stock closeup uses no game object or skybox flag; its frame
+		// selector uses this mission clock. Do not resample it after gr_flip.
+		preview->noteBriefingTextureClock(Closeup_icon->modelnum, Closeup_icon->model_instance_num,
+			timestamp_get_mission_time_in_milliseconds());
+	}
+#endif
 	model_render_immediate( &render_info, Closeup_icon->modelnum, Closeup_icon->model_instance_num, &Closeup_orient, &Closeup_pos );
 
     The_mission.flags.set(Mission::Mission_Flags::Fullneb, neb_restore);
@@ -1133,6 +1145,27 @@ void brief_render_closeup(int ship_class, float frametime)
 	gr_get_string_size(&w, NULL, Closeup_icon->closeup_label);
 
 	gr_string((gr_screen.clip_width_unscaled - w) / 2,2,Closeup_icon->closeup_label,GR_RESIZE_MENU);
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	if (auto* preview = gr_private_dx12_openxr_preview()) {
+		const std::string_view label(Closeup_icon->closeup_label);
+		unsigned band = 0;
+		const auto* currentFont = font::FontManager::isReady() ? font::FontManager::getCurrentFont() : nullptr;
+		// Bound the exact known stock bitmap-font path. Other font metrics,
+		// multiline/overlong labels, and unverifiable spacing omit the strip.
+		if (currentFont && currentFont->getType() == font::VFNT_FONT &&
+			!label.empty() && label.find_first_of("\r\n\t") == std::string_view::npos &&
+			w > 0 && w + 4 <= gr_screen.clip_width_unscaled) {
+			int height = 0;
+			gr_get_string_size(nullptr, &height, Closeup_icon->closeup_label);
+			float scaledHeight = static_cast<float>(height) + 6.0f;
+			gr_resize_screen_posf(nullptr, nullptr, nullptr, &scaledHeight, GR_RESIZE_MENU);
+			if (height > 0 && scaledHeight >= 1.0f && scaledHeight <= 128.0f) {
+				band = static_cast<unsigned>(scaledHeight + 0.999f);
+			}
+		}
+		preview->captureBriefingTitle(Closeup_icon->modelnum, Closeup_icon->model_instance_num, label, currentFont, band);
+	}
+#endif
 //	brief_render_closeup_text();
 
 	Closeup_close_button.enable();
@@ -1873,6 +1906,33 @@ void brief_do_frame(float frametime, bool api_access)
 
 		gr_flip();
 
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+		// This separate private OpenXR model-only preview never changes the
+		// ordinary briefing renderer or stock HUD. Consume the loaded hull
+		// synchronously after desktop Present, not across an OnFrame hook.
+		auto* preview = gr_private_dx12_openxr_preview();
+		if (preview && !Commit_pressed && gameseq_get_state() == GS_STATE_BRIEFING) {
+			const polymodel* selected = nullptr;
+			const polymodel_instance* selectedInstance = nullptr;
+			bool hasReplacementTextures = false;
+			std::string_view titleText;
+			if (Closeup_icon && Closeup_icon->type != ICON_JUMP_NODE && Closeup_bitmap >= 0 &&
+				Closeup_icon->modelnum >= 0 && Closeup_icon->model_instance_num >= 0 &&
+				Closeup_icon->model_instance_num < num_model_instances()) {
+				const auto* instance = model_get_instance(Closeup_icon->model_instance_num);
+				if (instance && instance->model_num == Closeup_icon->modelnum) {
+					selected = model_get(Closeup_icon->modelnum);
+					selectedInstance = instance;
+					titleText = Closeup_icon->closeup_label;
+					const auto shipClass = Closeup_icon->ship_class;
+					hasReplacementTextures = shipClass >= 0 && shipClass < ship_info_size() &&
+						!Ship_info[shipClass].replacement_textures.empty();
+				}
+			}
+			preview->renderBriefingHull(selected, selectedInstance, Closeup_orient, hasReplacementTextures, titleText);
+		}
+#endif
+
 		// If the commit button was pressed, do the commit button actions.  Done at the end of the
 		// loop so there isn't a skip in the animation (since ship_create() can take a long time if
 		// the ship model is not in memory
@@ -1927,6 +1987,11 @@ void brief_close(bool api_access)
 	}
 
 	if (!api_access) {
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+		if (auto* preview = gr_private_dx12_openxr_preview()) {
+			preview->endBriefing();
+		}
+#endif
 		nprintf(("Alan", "Entering brief_close()\n"));
 
 		ML_objectives_close();

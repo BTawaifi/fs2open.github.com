@@ -1187,6 +1187,9 @@ extern const char *Resolution_prefixes[GR_NUM_RESOLUTIONS];
 extern bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI d_mode = GraphicsAPI::Default,
 					int d_width = GR_DEFAULT, int d_height = GR_DEFAULT, int d_depth = GR_DEFAULT);
 
+// Error detail for the most recent gr_init() call, when provided by its backend.
+extern const char* gr_init_failure_detail() noexcept;
+
 // The render API selected via the "Graphics.RenderAPI" in-game option (or a mod's
 // default settings table). The -vulkan/-opengl command line flags still win over this; see Cmdline_graphics_api.
 extern GraphicsAPI gr_get_configured_render_api();
@@ -1293,6 +1296,18 @@ bool gr_is_screenshot_requested();
 
 //#define gr_flip				GR_CALL(gr_screen.gf_flip)
 void gr_flip(bool execute_scripting = true);
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+bool gr_begin_private_xr_mission_frame(const vec3d& eye, const matrix& orientation, float zNear, float zFar) noexcept;
+void gr_seal_private_xr_mission_capture() noexcept;
+void gr_submit_private_xr_mission_frame() noexcept;
+void gr_close_private_xr_mission() noexcept;
+bool gr_private_fsr_mission_enabled() noexcept;
+bool gr_private_fsr_draw_skipped() noexcept;
+bool gr_private_fsr_drawable_needs_native() noexcept;
+void gr_authorize_private_fsr_mission_frame(bool eligible, bool nativeSpatial);
+void gr_discard_private_fsr_mission_frame() noexcept;
+#endif
 
 /**
  * @brief Collects whichever graphics-API debug stats are available for the active backend

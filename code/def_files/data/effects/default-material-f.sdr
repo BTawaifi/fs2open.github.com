@@ -28,6 +28,9 @@ uniform genericData {
 };
 
 layout(location = 0) out vec4 fragOut0;
+#ifdef FSO_D3D12_PRIVATE_XR_HUD_MRT
+layout(location = 1) out vec4 fragHud;
+#endif
 
 #ifdef VULKAN
 
@@ -66,4 +69,7 @@ void main()
 	baseColor.rgb = (srgb == 1) ? srgb_to_linear(baseColor.rgb) : baseColor.rgb;
 	vec4 blendColor = (srgb == 1) ? vec4(srgb_to_linear(fragColor.rgb), fragColor.a) : fragColor;
 	fragOut0 = mix(mix(baseColor * blendColor, vec4(blendColor.rgb, baseColor.r * blendColor.a), float(alphaTexture)), blendColor, float(noTexturing)) * intensity;
+#ifdef FSO_D3D12_PRIVATE_XR_HUD_MRT
+	fragHud = fragOut0;
+#endif
 }

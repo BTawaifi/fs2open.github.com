@@ -16,6 +16,9 @@
 #include "gamesnd/eventmusic.h"
 #include "gamesnd/gamesnd.h"
 #include "graphics/openxr.h"
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+#include "graphics/directx12/native_openxr_game_preview.h"
+#endif
 #include "globalincs/alphacolors.h"
 #include "globalincs/linklist.h"
 #include "hud/hud.h"
@@ -2066,7 +2069,18 @@ void HudGaugeMissionTime::render(float /*frametime*/, bool config)
 	}
 
 	// print out mission time in MM:SS format
-	renderPrintf(x + fl2i(time_text_offsets[0] * scale), y + fl2i(time_text_offsets[1] * scale), scale, config, NOX("%02d:%02d"), minutes, seconds);
+	{
+#if defined(FS_OPENXR) && defined(FSO_WITH_D3D12_DEVELOPMENT) && defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+		auto* preview = !config && gr_screen.rendering_to_texture == -1 ? gr_private_dx12_xr_mission_preview() : nullptr;
+		const auto* currentFont = preview && font::FontManager::isReady() ? font::FontManager::getCurrentFont() : nullptr;
+		struct ClosePrivateCapture {
+			graphics::directx12::NativeOpenXRGamePreview* owner;
+			~ClosePrivateCapture() { if (owner) owner->endMissionTimeHud(); }
+		} privateCapture{currentFont && currentFont->getType() == font::VFNT_FONT &&
+			preview->beginMissionTimeHud() ? preview : nullptr};
+#endif
+		renderPrintf(x + fl2i(time_text_offsets[0] * scale), y + fl2i(time_text_offsets[1] * scale), scale, config, NOX("%02d:%02d"), minutes, seconds);
+	}
 
 	// display time compression as xN
 	float time_comp = f2fl(Game_time_compression);

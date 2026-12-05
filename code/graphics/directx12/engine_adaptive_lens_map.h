@@ -47,6 +47,8 @@ private:
 	std::unordered_map<UINT, Microsoft::WRL::ComPtr<ID3D12PipelineState>> _pipelines;
 	Microsoft::WRL::ComPtr<ID3D12Resource> _map;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _rtv;
+	struct UnavailableExtent { UINT width, height; HRESULT reason; };
+	std::optional<UnavailableExtent> _unavailable;
 	std::shared_ptr<const FrameUpload::Ticket> _ready;
 	ID3D12GraphicsCommandList* _readyList = nullptr;
 	const AlcubierreBubbleView* _readyBubble = nullptr;

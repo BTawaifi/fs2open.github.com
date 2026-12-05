@@ -1008,6 +1008,9 @@ static void game_flash_draw()
 
 void game_level_close()
 {
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	gr_close_private_xr_mission();
+#endif
 	if (scripting::hooks::OnMissionAboutToEndHook->isActive())
 	{
 		scripting::hooks::OnMissionAboutToEndHook->run();
@@ -1218,7 +1221,7 @@ void game_level_init()
 	Campaign_ending_via_supernova = 0;
 
 	load_gl_init = (time(nullptr) - load_gl_init);
-	mprintf(("Game_level_init took %ld seconds\n", load_gl_init));
+	mprintf(("Game_level_init took %lld seconds\n", static_cast<long long>(load_gl_init)));
 
 	//WMC - Init multi players for level
 	if (Game_mode & GM_MULTIPLAYER && Player != nullptr) {
@@ -2122,7 +2125,8 @@ void game_init()
 	}
 
 	if (!gr_init(std::move(sdlGraphicsOperations))) {
-		os::dialogs::Message(os::dialogs::MESSAGEBOX_ERROR, "Error initializing graphics!");
+		const auto detail = gr_init_failure_detail();
+		os::dialogs::Message(os::dialogs::MESSAGEBOX_ERROR, detail ? detail : "Error initializing graphics!");
 		exit(1);
 		return;
 	}
@@ -3668,7 +3672,7 @@ void clip_frame_view();
 // Does everything needed to render a frame
 extern SCP_vector<object*> effect_ships;
 extern SCP_vector<object*> transparent_objects;
-void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset, const fov_t* fov_override)
+static void game_render_frame_impl(camid cid, const vec3d* offset, const matrix* rot_offset, const fov_t* fov_override, [[maybe_unused]] bool primaryGameFrame)
 {
 	GR_DEBUG_SCOPE("Main Frame");
 	TRACE_SCOPE(tracing::RenderMainFrame);
@@ -3727,6 +3731,22 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 		shield_point_multi_setup();
 	}
 
+	bool privateTemporalMission = false;
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (gr_private_fsr_mission_enabled()) {
+		const bool cockpitDraw = Viewer_obj && Viewer_obj->type == OBJ_SHIP && Viewer_obj->instance >= 0;
+		// Decide before any world recording. Optics/cockpit and an
+		// unsupported temporal background still draw with stock native
+		// passes; a late untracked draw in temporal mode must fail closed.
+		const bool nativeSpatial = cockpitDraw || shipfx_alcubierre_has_transits() ||
+			!stars_private_temporal_background_supported() || gr_private_fsr_drawable_needs_native();
+		gr_authorize_private_fsr_mission_frame(primaryGameFrame && gameseq_get_state() == GS_STATE_GAME_PLAY &&
+			!(Game_mode & (GM_LAB | GM_MULTIPLAYER)) && !offset && !rot_offset && !fov_override && !Cmdline_env &&
+			!Game_subspace_effect && !The_mission.flags[Mission::Mission_Flags::Fullneb] && batching_private_temporal_queue_empty(), nativeSpatial);
+		privateTemporalMission = !nativeSpatial;
+	}
+#endif
+
 	// this needs to happen after g3_start_frame() and before the primary projection and view matrix is setup
 	if ( Cmdline_env ) {
 		stars_setup_environment_mapping(cid);
@@ -3748,7 +3768,20 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 	}
 
 	shadows_render_all(Proj_fov, &Eye_matrix, &Eye_position, offset, rot_offset, fov_override);
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	struct PrivateXrMissionCaptureScope {
+		bool armed;
+		~PrivateXrMissionCaptureScope() { if (armed) gr_seal_private_xr_mission_capture(); }
+	};
+	{
+		const PrivateXrMissionCaptureScope scope{primaryGameFrame && gameseq_get_state() == GS_STATE_GAME_PLAY &&
+			!(Game_mode & (GM_LAB | GM_MULTIPLAYER)) && !offset && !rot_offset && !fov_override &&
+			gr_begin_private_xr_mission_frame(Eye_position, Eye_matrix, Min_draw_distance, Max_draw_distance)};
+		obj_render_queue_all();
+	}
+#else
 	obj_render_queue_all();
+#endif
 
 	// render all ships with shader effects on them
 	auto obji = effect_ships.begin();
@@ -3775,19 +3808,21 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 	neb2_render_poofs();
 	alcubierre_perf::gpu_end(alcubierre_perf::GPU_POOFS, poofs_query);
 
-	const int batch_query = alcubierre_perf::gpu_begin();
-	batching_render_all(false);
-	alcubierre_perf::gpu_end(alcubierre_perf::GPU_BATCH, batch_query);
+	if (!privateTemporalMission) {
+		const int batch_query = alcubierre_perf::gpu_begin();
+		batching_render_all(false);
+		alcubierre_perf::gpu_end(alcubierre_perf::GPU_BATCH, batch_query);
 
-	const int effect_copy_query = alcubierre_perf::gpu_begin();
-	gr_copy_effect_texture();
-	alcubierre_perf::gpu_end(alcubierre_perf::GPU_COPY, effect_copy_query);
+		const int effect_copy_query = alcubierre_perf::gpu_begin();
+		gr_copy_effect_texture();
+		alcubierre_perf::gpu_end(alcubierre_perf::GPU_COPY, effect_copy_query);
 
 
-	// render distortions after the effect framebuffer is copied.
-	const int distort_query = alcubierre_perf::gpu_begin();
-	batching_render_all(true);
-	alcubierre_perf::gpu_end(alcubierre_perf::GPU_MID, distort_query);
+		// render distortions after the effect framebuffer is copied.
+		const int distort_query = alcubierre_perf::gpu_begin();
+		batching_render_all(true);
+		alcubierre_perf::gpu_end(alcubierre_perf::GPU_MID, distort_query);
+	}
 
 	Shadow_override = true;
 
@@ -3817,6 +3852,18 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 	// Do the sunspot
 	game_sunspot_process(flFrametime);
 	alcubierre_perf::gpu_end(alcubierre_perf::GPU_COCKPIT, cockpit_query);
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (privateTemporalMission) {
+		if (gr_private_fsr_draw_skipped()) {
+			// Simulation and the stock producers ran once. An unacquired
+			// window has no motion buffer or GPU target to consume them.
+			batching_discard_private_temporal_queue();
+		} else {
+			batching_render_private_temporal_particles();
+		}
+	}
+#endif
 
 	gr_end_proj_matrix();
 	gr_end_view_matrix();
@@ -3848,6 +3895,11 @@ void game_render_frame( camid cid, const vec3d* offset, const matrix* rot_offset
 	g3_end_frame();
 }
 
+void game_render_frame(camid cid, const vec3d* offset, const matrix* rot_offset, const fov_t* fov_override)
+{
+	game_render_frame_impl(cid, offset, rot_offset, fov_override, false);
+}
+
 //	Flip the page and time how long it took.
 void game_flip_page_and_time_it()
 {
@@ -3857,6 +3909,11 @@ void game_flip_page_and_time_it()
 	fix t1 = timer_get_fixed_seconds();
 	alcubierre_perf::frame_end();
 	gr_flip();
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (gameseq_get_state() == GS_STATE_GAME_PLAY && !(Game_mode & (GM_LAB | GM_MULTIPLAYER))) {
+		gr_submit_private_xr_mission_frame();
+	}
+#endif
 	fix t2 = timer_get_fixed_seconds();
 	fix d = t2 - t1;
 	int t = (gr_screen.max_w*gr_screen.max_h*gr_screen.bytes_per_pixel)/1024;
@@ -4332,7 +4389,7 @@ void game_do_full_frame(DEBUG_TIMER_SIG const vec3d* offset = nullptr, const mat
 		cid.getCamera()->get_info(&hud_camera_pos, &hud_camera_orient);
 	}
 
-	game_render_frame(cid, offset, rot_offset, fov_override);
+	game_render_frame_impl(cid, offset, rot_offset, fov_override, true);
 
 	//Cutscene bars
 	clip_frame_view();
@@ -4539,7 +4596,20 @@ void game_frame(bool paused)
 		if (! (Game_mode & GM_STANDALONE_SERVER)) {
 			DEBUG_GET_TIME( clear_time1 )
 			if (!openxr_enabled()) {
-				game_do_full_frame(DEBUG_TIMER_CALL_CLEAN);
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+				if (gr_private_fsr_mission_enabled()) {
+					try {
+						game_do_full_frame(DEBUG_TIMER_CALL_CLEAN);
+					} catch (...) {
+						gr_discard_private_fsr_mission_frame();
+						batching_discard_private_temporal_queue();
+						throw;
+					}
+				} else
+#endif
+				{
+					game_do_full_frame(DEBUG_TIMER_CALL_CLEAN);
+				}
 			}
 			else {
 				// This is a VR frame. Essentially like a normal frame, but we need some additional cleanup

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include "globalincs/pstypes.h"
@@ -54,11 +55,12 @@ namespace graphics
 
 			NVGcontext* m_context;
 			bool m_inFrame;
+			std::function<float()> m_pixelRatio;
 		public:
-			PathRenderer();
+			explicit PathRenderer(std::function<float()> pixelRatio = {});
 			~PathRenderer();
 
-			static bool init();
+			static bool init(std::function<float()> pixelRatio = {});
 
 			static inline PathRenderer* instance()
 			{

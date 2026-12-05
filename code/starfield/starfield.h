@@ -18,6 +18,9 @@
 #include "model/model.h"
 #include "starfield/starfield_flags.h"
 
+#include <cstdint>
+#include <optional>
+
 #define DEFAULT_NMODEL_FLAGS  (MR_NO_ZBUFFER | MR_NO_CULL | MR_ALL_XPARENT | MR_NO_LIGHTING)
 
 #define MAX_STARFIELD_BITMAP_LISTS	1
@@ -156,6 +159,11 @@ const char *stars_get_name_from_instance(int index, bool is_a_sun);
 
 extern int Num_stars;
 extern TIMESTAMP Skybox_timestamp;
+// Pure raster eligibility for the private forward FSR stock-mission slice
+// after g3 camera setup, before normal stars_draw(1,1,1,0).
+bool stars_private_temporal_background_supported();
+std::optional<std::uint64_t> stars_private_temporal_bitmap_revision() noexcept;
+bool stars_drawing_private_temporal_bitmap() noexcept;
 
 // call on game startup
 void stars_init();

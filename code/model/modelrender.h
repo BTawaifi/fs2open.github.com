@@ -228,6 +228,8 @@ struct insignia_draw_data
 	const AlcubierreHullOptics* hull_optics = nullptr;	// the insignia is drawn where the transiting hull's light comes from
 };
 
+namespace graphics { struct model_uniform_data; }
+
 struct queued_buffer_draw
 {
 	size_t transform_buffer_offset = 0;
@@ -282,8 +284,13 @@ class model_draw_list : public render_queue<model_draw_list, queued_buffer_draw>
 	graphics::util::UniformBuffer _warpBuffer;	// hull image lattices of the transiting hulls in the list
 
 	void build_uniform_buffer();
+	void add_buffer_draw_impl(const model_material* material, const indexed_vertex_source* source,
+		const vertex_buffer* mesh, size_t group, uint tmap_flags, bool apply_scene_policy);
 	void render_buffer(const queued_buffer_draw &render_elements);
 	bool sort_draw_pair(int a, int b) const;
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	bool _privatePreviewUnbatched = false;
+#endif
 
 public:
 	model_draw_list();
@@ -310,6 +317,38 @@ public:
 
 	void set_light_filter(const vec3d *pos, float rad);
 
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	// Private explicit material policy. Does not consult scene HDR/shadow state or batch.
+	void addExplicitPreviewDraw(const model_material& material, const indexed_vertex_source& source,
+		const vertex_buffer& mesh, size_t group);
+
+	// Observe the same sorted draws and CPU uniform data used by render_all.
+	// Call synchronously immediately after init_render while the current
+	// uniform allocation is live; visitor must only copy data, never render,
+	// re-enter the queue, allocate uniforms, or advance a frame.
+	using PreparedModelVisitor = std::function<bool(const queued_buffer_draw&, const graphics::model_uniform_data&)>;
+	bool visitPreparedModelDraws(const PreparedModelVisitor& visitor);
+	// Supply the original insertion index alongside sorted stock draws.
+	// It is not the ordinal indexing the compiled uniform allocation.
+	using IndexedPreparedModelVisitor = std::function<bool(std::size_t, const queued_buffer_draw&,
+		const graphics::model_uniform_data&)>;
+	bool visitIndexedPreparedModelDraws(const IndexedPreparedModelVisitor& visitor);
+	std::size_t privatePreparedDrawCount() const noexcept { return _elements.size(); }
+	const SCP_vector<matrix4>& privatePreparedBatchRows() const noexcept { return _batchBuffer.privatePreviewRows(); }
+	bool privatePreviewUnbatched() const noexcept { return _privatePreviewUnbatched; }
+	// Only the nominated stock object receives this geometry-only policy.
+	template <typename Queue>
+	void queuePrivatePreviewUnbatched(Queue&& queue)
+	{
+		struct Restore {
+			bool& target;
+			bool prior;
+			~Restore() { target = prior; }
+		} restore{_privatePreviewUnbatched, _privatePreviewUnbatched};
+		_privatePreviewUnbatched = true;
+		queue();
+	}
+#endif
 	void render_all(gr_zbuffer_type depth_mode = ZBUFFER_TYPE_DEFAULT);
 };
 

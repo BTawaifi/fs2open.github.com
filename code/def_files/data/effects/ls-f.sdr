@@ -10,9 +10,14 @@ layout(location = 0) out vec4 fragOut0;
 layout(location = 0) in vec2 fragTexCoord;
 
 
+#ifdef FSO_D3D12_STOCK_LIGHTSHAFTS
+layout(set = 1, binding = 1) uniform sampler2D scene;
+layout(set = 1, binding = 4) uniform sampler2D cockpit;
+#else
 layout(set = 1, binding = 1) uniform sampler2D textures[16];
 #define scene textures[0]
 #define cockpit textures[1]
+#endif
 #else
 in vec4 fragTexCoord;
 
@@ -32,21 +37,34 @@ uniform genericData {
 	float falloff;
 	float intensity;
 	float cp_intensity;
+#ifdef FSO_D3D12_STOCK_LIGHTSHAFTS
+	int sample_count;
+	uint has_cockpit;
+#endif
 };
 
 void main()
 {
+	#ifdef FSO_D3D12_STOCK_LIGHTSHAFTS
+#define LS_SAMPLE_COUNT sample_count
+#else
+#define LS_SAMPLE_COUNT SAMPLE_NUM
+#endif
 	vec2 step = vec2( fragTexCoord.st - sun_pos.xy );
 	vec2 pos = fragTexCoord.st;
-	step *= 1.0 / float(SAMPLE_NUM) * density;
+	step *= 1.0 / float(LS_SAMPLE_COUNT) * density;
 	float decay = 1.0;
 	vec4 sum = vec4(0.0);
+	#ifdef FSO_D3D12_STOCK_LIGHTSHAFTS
+	if (has_cockpit != 0u && texture(cockpit, fragTexCoord.st).r < 1.0) {
+#else
 	vec4 mask = texture(cockpit, fragTexCoord.st);
 	if (mask.r < 1.0) {
+#endif
 		fragOut0 = vec4(cp_intensity);
 		return;
 	}
-	for(int i=0; i < SAMPLE_NUM ; i++) {
+	for(int i=0; i < LS_SAMPLE_COUNT ; i++) {
 		pos.st -= step;
 		vec4 tex_sample = texture(scene, pos);
 		if (tex_sample.r == 1.0)

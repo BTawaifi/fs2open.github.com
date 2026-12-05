@@ -1,6 +1,7 @@
 #include "engine_primitives.h"
 
 #include "engine_buffer_hooks.h"
+#include "shader_pack.h"
 #include "bmpman/bmpman.h"
 #include "graphics/material.h"
 
@@ -8,7 +9,8 @@ namespace graphics::directx12 {
 
 EnginePrimitives::EnginePrimitives(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
 	ActiveFrame activeFrame)
-	: _activeFrame(std::move(activeFrame)), _buffers(device), _uniforms(_buffers), _bitmaps(device), _defaultPass(device, vertex, pixel)
+	: _activeFrame(std::move(activeFrame)), _buffers(device), _uniforms(_buffers), _bitmaps(device), _defaultPass(device, vertex, pixel,
+		DefaultMaterialPass::ShaderFamily::Default, embeddedStockShader(StockShader::PrivateXrHudMrt).pixel)
 {
 	if (!_activeFrame) {
 		throw std::invalid_argument("Native engine draw hooks require an active-frame source");
@@ -19,6 +21,23 @@ void EnginePrimitives::resetOutputState() noexcept
 {
 	_colorWritesEnabled = true;
 	_stencilMode = gr_stencil_mode = GR_STENCIL_NONE;
+}
+
+bool EnginePrimitives::beginHudCapture(HudCapture capture) noexcept
+{
+	if (_hudCapture || !capture.list || !capture.upload || !capture.ticket || !capture.desktop.ptr ||
+		!capture.coverage.ptr || !embeddedStockShader(StockShader::PrivateXrHudMrt)) {
+		return false;
+	}
+	_hudCapture.emplace(capture);
+	return true;
+}
+
+bool EnginePrimitives::endHudCapture() noexcept
+{
+	const bool keep = _hudCapture && _hudCapture->used && _hudCapture->valid;
+	_hudCapture.reset();
+	return keep;
 }
 
 void EnginePrimitives::install(screen& dispatch)
@@ -62,6 +81,7 @@ void EnginePrimitives::install(screen& dispatch)
 			params->is_stencil_enabled() || _stencilMode != GR_STENCIL_NONE;
 		const auto frame = _activeFrame(needsDepthStencil);
 		if (!frame) {
+			if (_hudCapture) _hudCapture->valid = false;
 			// No active drawable (e.g., the window is minimized).
 			return;
 		}
@@ -72,9 +92,22 @@ void EnginePrimitives::install(screen& dispatch)
 		const auto baseMap = params->get_texture_map(TM_BASE_TYPE);
 		const bool mask = params->get_texture_type() == TCACHE_TYPE_AABITMAP;
 		const auto& texture = _bitmaps.resolve(baseMap, mask, frame->recording, frame->upload);
-		_defaultPass.draw(frame->recording.commands, _buffers, frame->upload, frame->descriptors, frame->target,
-			{*params, *layout, type, buffer, offset, first, count, texture, 0, frame->alphaThreshold,
-				_colorWritesEnabled, _stencilMode});
+		const DefaultMaterialPass::Request request{*params, *layout, type, buffer, offset, first, count, texture, 0,
+			frame->alphaThreshold, _colorWritesEnabled, _stencilMode};
+		auto target = frame->target;
+		if (auto& capture = _hudCapture; capture && capture->valid) {
+			if (frame->recording.commands == capture->list && &frame->upload == capture->upload &&
+				frame->upload.owns(capture->ticket) && capture->ticket->state == FrameUpload::SubmissionState::Recording &&
+				target.color.ptr == capture->desktop.ptr) {
+				target.hudCoverage = capture->coverage;
+				capture->valid = _defaultPass.prepareHudCoverage(target, request);
+				capture->used |= capture->valid;
+			} else {
+				capture->valid = false;
+			}
+			if (!capture->valid) target.hudCoverage = {};
+		}
+		_defaultPass.draw(frame->recording.commands, _buffers, frame->upload, frame->descriptors, target, request);
 	};
 }
 

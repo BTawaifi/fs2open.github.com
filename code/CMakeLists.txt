@@ -15,6 +15,12 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 	endif()
 	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/directx12_shader_pack.cmake")
 	fso_add_d3d12_shader_pack(code "${CMAKE_CURRENT_SOURCE_DIR}/..")
+	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/directx12_smaa_probe.cmake")
+	fso_add_d3d12_private_smaa(code "${CMAKE_CURRENT_SOURCE_DIR}/..")
+	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/directx12_compute_probe.cmake")
+	fso_add_d3d12_private_compute(code "${CMAKE_CURRENT_SOURCE_DIR}/..")
+	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/directx12_msaa_probe.cmake")
+	fso_add_d3d12_private_msaa(code "${CMAKE_CURRENT_SOURCE_DIR}/..")
 	target_sources(code PRIVATE
 		graphics/directx12/device.cpp
 		graphics/directx12/device.h
@@ -36,6 +42,31 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/shadow_cascades.h
 		graphics/directx12/engine_shadow_caster.cpp
 		graphics/directx12/engine_shadow_caster.h
+		graphics/directx12/raytracing_geometry.cpp
+		graphics/directx12/raytracing_geometry.h
+		graphics/directx12/temporal_motion.cpp
+		graphics/directx12/temporal_motion.h
+		graphics/directx12/temporal_motion_resolve.cpp
+		graphics/directx12/temporal_motion_resolve.h
+		graphics/directx12/private_compute_pack.cpp
+		graphics/directx12/private_compute_pack.h
+		graphics/directx12/private_fsr_mission_pack.cpp
+		graphics/directx12/private_fsr_mission_pack.h
+		graphics/directx12/raytracing_build.cpp
+		graphics/directx12/raytracing_build.h
+		graphics/directx12/raytracing_scene.cpp
+		graphics/directx12/raytracing_scene.h
+		graphics/directx12/raytracing_visibility.cpp
+		graphics/directx12/raytracing_visibility.h
+		graphics/directx12/raytracing_point_visibility.cpp
+		graphics/directx12/raytracing_point_visibility.h
+		graphics/directx12/stock_msaa_resolve.cpp
+		graphics/directx12/stock_msaa_resolve.h
+		graphics/directx12/private_msaa_pack.cpp
+		graphics/directx12/private_msaa_pack.h
+		graphics/directx12/hdr_output_retry.h
+		graphics/directx12/engine_directional_ray_shadows.cpp
+		graphics/directx12/engine_directional_ray_shadows.h
 		graphics/directx12/buffer_store.cpp
 		graphics/directx12/buffer_store.h
 		graphics/directx12/engine_buffer_hooks.cpp
@@ -54,6 +85,9 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/forward_model.h
 		graphics/directx12/fullscreen_pass.cpp
 		graphics/directx12/fullscreen_pass.h
+		graphics/directx12/stock_smaa.cpp
+		graphics/directx12/stock_smaa.h
+		graphics/directx12/smaa_validation_options.h
 		graphics/directx12/engine_frame_bridge.cpp
 		graphics/directx12/engine_frame_bridge.h
 		graphics/directx12/engine_startup.cpp
@@ -62,6 +96,7 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/engine_uniforms.h
 		graphics/directx12/engine_forward_models.cpp
 		graphics/directx12/engine_forward_models.h
+		graphics/directx12/engine_model_motion.h
 		graphics/directx12/engine_direct_lens.cpp
 		graphics/directx12/engine_direct_lens.h
 		graphics/directx12/engine_batched_sprites.cpp
@@ -102,6 +137,55 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/engine_adaptive_lens_map.h
 	)
 	target_link_libraries(code PRIVATE d3d12 dxgi d3dcompiler user32)
+	set(FSO_D3D12_FSR_SDK_DIR "" CACHE PATH
+		"Optional matching AMD FSR SDK root for the experimental DX12 dispatch adapter (does not enable FSR)")
+	mark_as_advanced(FORCE FSO_D3D12_FSR_SDK_DIR)
+	if(FSO_D3D12_FSR_SDK_DIR)
+		foreach(_header FidelityFX/api/include/dx12/ffx_api_dx12.h FidelityFX/upscalers/include/ffx_upscale.h)
+			if(NOT EXISTS "${FSO_D3D12_FSR_SDK_DIR}/${_header}")
+				message(FATAL_ERROR "Missing ${_header} in FSO_D3D12_FSR_SDK_DIR")
+			endif()
+		endforeach()
+		target_sources(code PRIVATE
+			graphics/directx12/temporal_upscaler.cpp
+			graphics/directx12/temporal_upscaler.h)
+		target_include_directories(code SYSTEM PRIVATE "${FSO_D3D12_FSR_SDK_DIR}")
+		target_compile_definitions(code PRIVATE FSO_D3D12_FSR_ADAPTER)
+		set_source_files_properties(graphics/directx12/temporal_upscaler.cpp
+			PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
+	endif()
+	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/directx12_fsr_mission_pack.cmake")
+	fso_add_d3d12_private_fsr_mission(code "${CMAKE_CURRENT_SOURCE_DIR}/..")
+	if(FSO_BUILD_WITH_OPENXR)
+		target_sources(code PRIVATE
+			graphics/directx12/native_openxr_binding.cpp
+			graphics/directx12/native_openxr_binding.h
+			graphics/directx12/native_openxr_swapchain.cpp
+			graphics/directx12/native_openxr_swapchain.h
+			graphics/directx12/native_openxr_session.cpp
+			graphics/directx12/native_openxr_session.h
+			graphics/directx12/native_openxr_camera.cpp
+			graphics/directx12/native_openxr_camera.h
+			graphics/directx12/native_openxr_eye_renderer.cpp
+			graphics/directx12/native_openxr_eye_renderer.h
+			graphics/directx12/native_openxr_scene_actor.cpp
+			graphics/directx12/native_openxr_scene_actor.h
+			graphics/directx12/native_openxr_stock_draw.cpp
+			graphics/directx12/native_openxr_stock_draw.h
+			graphics/directx12/native_openxr_prepared_draw.cpp
+			graphics/directx12/native_openxr_prepared_draw.h
+			graphics/directx12/native_openxr_model_capture.cpp
+			graphics/directx12/native_openxr_model_capture.h
+			graphics/directx12/native_openxr_game_preview.cpp
+			graphics/directx12/native_openxr_game_preview.h)
+		target_link_libraries(code PRIVATE OpenXR::headers)
+		set_source_files_properties(graphics/directx12/native_openxr_binding.cpp graphics/directx12/native_openxr_swapchain.cpp
+			graphics/directx12/native_openxr_session.cpp graphics/directx12/native_openxr_camera.cpp
+			graphics/directx12/native_openxr_eye_renderer.cpp graphics/directx12/native_openxr_scene_actor.cpp
+			graphics/directx12/native_openxr_stock_draw.cpp graphics/directx12/native_openxr_prepared_draw.cpp graphics/directx12/native_openxr_model_capture.cpp
+			graphics/directx12/native_openxr_game_preview.cpp
+			PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
+	endif()
 	set_source_files_properties(graphics/directx12/device.cpp graphics/directx12/viewport.cpp graphics/directx12/frame_upload.cpp graphics/directx12/solid_draw.cpp graphics/directx12/texture_upload.cpp graphics/directx12/frame_descriptors.cpp graphics/directx12/scene_targets.cpp graphics/directx12/composition_target.cpp
 		graphics/directx12/buffer_store.cpp graphics/directx12/engine_buffer_hooks.cpp graphics/directx12/geometry.cpp graphics/directx12/shader_layout.cpp graphics/directx12/default_material_pass.cpp graphics/directx12/engine_bitmaps.cpp graphics/directx12/engine_primitives.cpp graphics/directx12/engine_uniforms.cpp graphics/directx12/forward_model.cpp graphics/directx12/engine_forward_models.cpp graphics/directx12/fullscreen_pass.cpp graphics/directx12/engine_frame_bridge.cpp graphics/directx12/engine_startup.cpp
 		graphics/directx12/engine_direct_lens.cpp graphics/directx12/engine_batched_sprites.cpp graphics/directx12/engine_rocket_ui.cpp graphics/directx12/engine_nanovg.cpp graphics/directx12/engine_movies.cpp
@@ -112,6 +196,7 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/engine_model_transforms.cpp
 		graphics/directx12/deferred_directional_pass.cpp graphics/directx12/engine_adaptive_lens_map.cpp
 		graphics/directx12/engine_deferred_lights.cpp graphics/directx12/shadow_cascades.cpp graphics/directx12/engine_shadow_caster.cpp
+		graphics/directx12/raytracing_geometry.cpp graphics/directx12/raytracing_build.cpp graphics/directx12/raytracing_scene.cpp graphics/directx12/raytracing_visibility.cpp graphics/directx12/raytracing_point_visibility.cpp graphics/directx12/stock_msaa_resolve.cpp graphics/directx12/private_msaa_pack.cpp graphics/directx12/engine_directional_ray_shadows.cpp graphics/directx12/temporal_motion_resolve.cpp graphics/directx12/stock_smaa.cpp graphics/directx12/private_compute_pack.cpp graphics/directx12/private_fsr_mission_pack.cpp
 		PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
 endif()
 
@@ -129,8 +214,40 @@ if(FSO_BUILD_D3D12_DEVELOPMENT AND FSO_D3D12_SHADER_PACK_DIR AND MSVC)
 	COPY_FILES_TO_TARGET(fso_dx12_viewport_probe)
 	add_custom_target(check_d3d12_viewport
 		COMMAND "$<TARGET_FILE:fso_dx12_viewport_probe>"
+		COMMAND "$<TARGET_FILE:fso_dx12_viewport_probe>" --fixed-world
+		COMMAND "$<TARGET_FILE:fso_dx12_viewport_probe>" --scaled-scene
 		DEPENDS fso_dx12_viewport_probe
 		VERBATIM)
+
+	# Physical DXR validation is opt-in and never part of the default WARP job.
+	add_executable(fso_dx12_ray_visibility_probe EXCLUDE_FROM_ALL
+		../tools/directx12/ray_visibility_probe.cpp
+		../test/src/test_stubs.cpp)
+	target_compile_definitions(fso_dx12_ray_visibility_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+	target_include_directories(fso_dx12_ray_visibility_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+	target_link_libraries(fso_dx12_ray_visibility_probe PRIVATE code)
+	COPY_FILES_TO_TARGET(fso_dx12_ray_visibility_probe)
+
+	if(FSO_BUILD_WITH_OPENXR)
+		add_executable(fso_dx12_openxr_probe EXCLUDE_FROM_ALL
+			../tools/directx12/openxr_probe.cpp
+			../test/src/test_stubs.cpp)
+		target_compile_definitions(fso_dx12_openxr_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+		target_include_directories(fso_dx12_openxr_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+		target_link_libraries(fso_dx12_openxr_probe PRIVATE code OpenXR::openxr_loader)
+		COPY_FILES_TO_TARGET(fso_dx12_openxr_probe)
+	endif()
+
+	if(FSO_D3D12_FSR_SDK_DIR AND FSO_D3D12_EMBED_PRIVATE_COMPUTE)
+		add_executable(fso_dx12_fsr_scene_probe EXCLUDE_FROM_ALL
+			../tools/directx12/fsr_scene_probe.cpp
+			../freespace2/SDLGraphicsOperations.cpp
+			../test/src/test_stubs.cpp)
+		target_compile_definitions(fso_dx12_fsr_scene_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+		target_include_directories(fso_dx12_fsr_scene_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+		target_link_libraries(fso_dx12_fsr_scene_probe PRIVATE code d3dcompiler)
+		COPY_FILES_TO_TARGET(fso_dx12_fsr_scene_probe)
+	endif()
 endif()
 
 if (MSVC)

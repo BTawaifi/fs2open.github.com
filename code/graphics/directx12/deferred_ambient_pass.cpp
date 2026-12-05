@@ -5,6 +5,7 @@
 #include "shader_pack.h"
 
 #include <cmath>
+#include <vector>
 
 namespace graphics::directx12 {
 namespace {
@@ -26,6 +27,8 @@ constexpr ShaderLayout::Register EnvironmentLayout[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 128, 1},
 };
 
+constexpr ShaderLayout::Register AmbientAoInput{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 64, 1};
+
 // Stock deferred order, not the MRT write order.
 constexpr SceneTargets::Color Inputs[] = {
 	SceneTargets::Color::Scene, SceneTargets::Color::Normal, SceneTargets::Color::Position, SceneTargets::Color::Specular,
@@ -44,19 +47,15 @@ void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPT
 	device->CreateConstantBufferView(&cbv, slot);
 }
 
-} // namespace
-
-DeferredAmbientPass::DeferredAmbientPass(ID3D12Device* device, bool environment)
-	: _device(device), _environment(environment), _layout(device, environment ? EnvironmentLayout : Layout,
-		environment ? std::size(EnvironmentLayout) : std::size(Layout))
+Microsoft::WRL::ComPtr<ID3D12PipelineState> makeAmbientPipeline(ID3D12Device& device, const ShaderLayout& layout,
+	StockShader kind)
 {
-	requireStockShaderSupport(device);
-	const auto shader = embeddedStockShader(_environment ? StockShader::DeferredAmbientEnvironment : StockShader::DeferredAmbient);
+	const auto shader = embeddedStockShader(kind);
 	if (!shader) {
 		throw std::runtime_error("D3D12 deferred ambient requires its audited stock shader");
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
-	pso.pRootSignature = _layout.signature();
+	pso.pRootSignature = layout.signature();
 	pso.VS = shader.vertex;
 	pso.PS = shader.pixel;
 	pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -78,13 +77,26 @@ DeferredAmbientPass::DeferredAmbientPass(ID3D12Device* device, bool environment)
 	pso.SampleDesc.Count = 1;
 	pso.NumRenderTargets = 1;
 	pso.RTVFormats[0] = SceneTargets::colorFormat(SceneTargets::Color::Composite);
-	check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(_pipeline.GetAddressOf())),
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> result;
+	check(device.CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(result.GetAddressOf())),
 		"Create stock D3D12 deferred ambient pipeline");
+	return result;
+}
+
+} // namespace
+
+DeferredAmbientPass::DeferredAmbientPass(ID3D12Device* device, bool environment)
+	: _device(device), _environment(environment), _layout(device, environment ? EnvironmentLayout : Layout,
+		environment ? std::size(EnvironmentLayout) : std::size(Layout))
+{
+	requireStockShaderSupport(device);
+	_pipeline = makeAmbientPipeline(*_device.Get(), _layout, _environment ?
+		StockShader::DeferredAmbientEnvironment : StockShader::DeferredAmbient);
 }
 
 void DeferredAmbientPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const SceneTargets::DeferredLightingViews& target, const vec3d& ambientRgb, float nearPlane,
-	const DeferredEnvironment* environment) const
+	const DeferredEnvironment* environment, const SceneTargets::SampledColor* rayAo) const
 {
 	if (!list || _environment != static_cast<bool>(environment) || !target.composite || !target.output.ptr || !target.width || !target.height ||
 		!std::isfinite(nearPlane) || nearPlane <= 0 ||
@@ -121,10 +133,46 @@ void DeferredAmbientPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors
 	global.invScreenWidth = 1.0f / target.width;
 	global.invScreenHeight = 1.0f / target.height;
 	global.nearPlane = nearPlane;
-	const auto tables = _layout.reserve(descriptors);
+	if (rayAo) {
+		const auto& view = rayAo->view;
+		if (!matchesTarget(rayAo->image, DXGI_FORMAT_R32_FLOAT) || rayAo->image == target.composite ||
+			view.Format != DXGI_FORMAT_R32_FLOAT || view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+			view.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
+			view.Texture2D.MostDetailedMip || view.Texture2D.MipLevels != 1 || view.Texture2D.PlaneSlice ||
+			view.Texture2D.ResourceMinLODClamp != 0) {
+			throw std::invalid_argument("DX12 ambient occlusion needs a matching single-layer R32_FLOAT image");
+		}
+		Microsoft::WRL::ComPtr<IUnknown> sourceDevice, drawDevice;
+		check(rayAo->image->GetDevice(IID_PPV_ARGS(&sourceDevice)), "Identify DX12 ray AO device");
+		check(_device->QueryInterface(IID_PPV_ARGS(&drawDevice)), "Identify DX12 ambient receiver device");
+		if (sourceDevice.Get() != drawDevice.Get()) {
+			throw std::invalid_argument("DX12 ray AO belongs to a different device");
+		}
+		if (!_aoPipeline) {
+			std::vector<ShaderLayout::Register> registers;
+			if (_environment) {
+				registers.assign(std::begin(EnvironmentLayout), std::end(EnvironmentLayout));
+			} else {
+				registers.assign(std::begin(Layout), std::end(Layout));
+			}
+			registers.push_back(AmbientAoInput);
+			auto layout = std::make_unique<ShaderLayout>(_device.Get(), registers.data(), registers.size());
+			_aoPipeline = makeAmbientPipeline(*_device.Get(), *layout, _environment ?
+				StockShader::DeferredAmbientEnvironmentRayAo : StockShader::DeferredAmbientRayAo);
+			_aoLayout = std::move(layout);
+		}
+	}
+	const auto& layout = rayAo ? *_aoLayout : _layout;
+	const auto tables = layout.reserve(descriptors);
 	const auto slot = [&](D3D12_DESCRIPTOR_RANGE_TYPE kind, UINT space, UINT reg) {
-		return _layout.cpuSlot(tables, kind, space, reg);
+		return layout.cpuSlot(tables, kind, space, reg);
 	};
+	if (rayAo) {
+		upload.retain(rayAo->image);
+		upload.retain(_aoPipeline.Get());
+		upload.retain(layout.signature());
+		_device->CreateShaderResourceView(rayAo->image, &rayAo->view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 64));
+	}
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 0), &light, sizeof(light));
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 1), &global, sizeof(global));
 	D3D12_SAMPLER_DESC sampler{};
@@ -157,11 +205,11 @@ void DeferredAmbientPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors
 	upload.retain(target.composite);
 	const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(target.width), static_cast<float>(target.height), 0, 1};
 	const D3D12_RECT rect{0, 0, static_cast<LONG>(target.width), static_cast<LONG>(target.height)};
-	_layout.apply(list, descriptors, tables);
+	layout.apply(list, descriptors, tables);
 	list->OMSetRenderTargets(1, &target.output, FALSE, nullptr);
 	list->RSSetViewports(1, &viewport);
 	list->RSSetScissorRects(1, &rect);
-	list->SetPipelineState(_pipeline.Get());
+	list->SetPipelineState(rayAo ? _aoPipeline.Get() : _pipeline.Get());
 	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	list->DrawInstanced(3, 1, 0, 0);
 }

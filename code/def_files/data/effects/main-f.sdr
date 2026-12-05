@@ -167,7 +167,15 @@ layout(location = 0) in VertexOutput {
 #endif
 } vertIn;
 
-#if !defined(FSO_D3D12_FORWARD) && !defined(FSO_D3D12_GBUFFER)
+#if defined(FSO_D3D12_MODEL_MOTION)
+	#if defined(FSO_D3D12_FORWARD)
+layout(location = 1) out vec4 fragOut6;
+	#elif defined(FSO_D3D12_GBUFFER)
+layout(location = 5) out vec4 fragOut6;
+	#else
+		#error Native model motion requires a native scene or G-buffer layout
+	#endif
+#elif !defined(FSO_D3D12_FORWARD) && !defined(FSO_D3D12_GBUFFER)
 layout(location = 6) out vec4 fragOut6;
 #endif
 #else
@@ -575,7 +583,7 @@ void main()
 	}
 #endif
 
-#if defined(VULKAN) && !defined(FSO_D3D12_FORWARD) && !defined(FSO_D3D12_GBUFFER)
+#if defined(VULKAN) && (defined(FSO_D3D12_MODEL_MOTION) || (!defined(FSO_D3D12_FORWARD) && !defined(FSO_D3D12_GBUFFER)))
 	// Alpha selects whether this replaces the motion already there: faint transparent surfaces keep what's behind them.
 	vec2 velocity = motion_uv(vertIn.velocityCurClip, vertIn.velocityPrevClip, velocityUvScale);
 	float velocityAlpha = baseColor.a >= 0.5 ? 1.0 : 0.0;

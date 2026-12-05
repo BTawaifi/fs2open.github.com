@@ -1,11 +1,15 @@
 #include "engine_startup.h"
 #include "deferred_directional_pass.h"
+#include "private_compute_pack.h"
+#include "private_msaa_pack.h"
 #include "shader_pack.h"
+#include "stock_smaa.h"
 
 #include "bmpman/bmpman.h"
 #include "graphics/grinternal.h"
 #include "graphics/render.h"
 #include "graphics/shadows.h"
+#include "lighting/lighting.h"
 #include "mod_table/mod_table.h"
 #include "graphics/paths/PathRenderer.h"
 #include "graphics/util/primitives.h"
@@ -62,9 +66,11 @@ constexpr AuditedVariant DeferredDynamicBatched{StockShader::DeferredDynamicBatc
 constexpr AuditedVariant SoftParticleLayer{StockShader::SoftParticleLayer, "entry-layer soft particle"};
 constexpr AuditedVariant ThrusterDistortion{StockShader::ThrusterDistortion, "stock thruster distortion"};
 constexpr AuditedVariant TablePostEffects{StockShader::TablePostEffects, "stock table post effects"};
+constexpr AuditedVariant StockLightshafts{StockShader::StockLightshafts, "stock lightshafts"};
 constexpr AuditedVariant ShieldImpact{StockShader::ShieldImpact, "stock shield impact"};
-constexpr std::array<AuditedVariant, 4> FxaaVariants{{
+constexpr std::array<AuditedVariant, 5> FxaaVariants{{
 	{StockShader::FxaaLuma, "stock FXAA luma"},
+	{StockShader::FxaaLumaHdr, "stock HDR FXAA detection"},
 	{StockShader::FxaaLow, "stock FXAA low"},
 	{StockShader::FxaaMedium, "stock FXAA medium"},
 	{StockShader::FxaaHigh, "stock FXAA high"},
@@ -173,6 +179,7 @@ void requireAuditedPack(const ShaderOptions& options)
 	}
 	if (options.tablePostEffects) {
 		require(TablePostEffects);
+		require(StockLightshafts);
 	}
 	if (options.shadowCaster) {
 		require(ShadowCaster);
@@ -567,6 +574,59 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	if (!props.width || !props.height || !props.display || props.enable_opengl || props.enable_vulkan) {
 		throw std::invalid_argument("D3D12 development startup requires a sized native viewport and a display");
 	}
+	if (options.privateSmaaDesktopRequest && (!options.stockDesktopProfile || !options.privateSmaa)) {
+		throw std::invalid_argument("Private DX12 SMAA desktop selection needs an explicit valid validation configuration");
+	}
+	if (options.privateSmaa) {
+		if ((options.stockDesktopProfile && !options.privateSmaaDesktopRequest) || options.antiAliasing) {
+			throw std::invalid_argument("Private DX12 SMAA is exclusive validation, not a normal desktop AA setting");
+		}
+		if (!privateSmaaShaders(*options.privateSmaa)) {
+			throw std::invalid_argument("Private DX12 SMAA requires FSO_D3D12_EMBED_PRIVATE_SMAA and audited stock shaders");
+		}
+		if (!stockSmaaLookupAssetsValid()) {
+			throw std::invalid_argument("Private DX12 SMAA refuses modified stock area/search lookup textures");
+		}
+	}
+	if (options.stockDesktopProfile && options.privateDirectionalRayVisibility) {
+		const auto audited = embeddedPrivateCompute(PrivateComputeShader::DirectionalRayVisibility);
+		const auto request = *options.privateDirectionalRayVisibility;
+		if (!audited.pShaderBytecode || !audited.BytecodeLength || request.pShaderBytecode != audited.pShaderBytecode ||
+			request.BytecodeLength != audited.BytecodeLength || options.warp || !options.stockSceneDeferredLights ||
+			!light_deferred_enabled() || !options.stockShadowCaster || !options.stockForwardCsm ||
+			options.stockDeferredDirectionalCsm || Shadow_quality == ShadowQuality::Disabled ||
+			Shadow_render_method != ShadowRenderMethod::ShadowMap) {
+			throw std::invalid_argument("Private DX12 directional ray shadows need the audited hardware stock deferred profile and only replace its deferred sun.");
+		}
+	}
+	if (options.stockDesktopProfile && options.privatePointRayVisibility) {
+		const auto audited = embeddedPrivateCompute(PrivateComputeShader::PointRayVisibility);
+		const auto request = *options.privatePointRayVisibility;
+		if (!options.privateDirectionalRayVisibility || !audited.pShaderBytecode || !audited.BytecodeLength ||
+			request.pShaderBytecode != audited.pShaderBytecode || request.BytecodeLength != audited.BytecodeLength ||
+			Max_rt_shadow_local_lights <= 0) {
+			throw std::invalid_argument("Private DX12 point ray shadows need the audited point shader, prepared sun path and positive local light budget.");
+		}
+	}
+	if (options.stockDesktopProfile && options.privateRayAmbient) {
+		const auto audited = embeddedPrivateCompute(PrivateComputeShader::AmbientRayOcclusion);
+		const auto& request = *options.privateRayAmbient;
+		if (!options.stockSceneDeferredLights || !light_deferred_enabled() || options.warp ||
+			!audited.pShaderBytecode || !audited.BytecodeLength || request.shader.pShaderBytecode != audited.pShaderBytecode || request.shader.BytecodeLength != audited.BytecodeLength ||
+			request.samples < 1 || request.samples > 16) {
+			throw std::invalid_argument("Private DX12 ambient occlusion needs the audited DXR profile and one to sixteen samples.");
+		}
+	}
+	if (options.stockDesktopProfile && options.privateStockMsaa) {
+		const auto request = *options.privateStockMsaa;
+		const auto audited = embeddedPrivateMsaa(request.samples);
+		if (!audited || request.vertex.pShaderBytecode != audited->vertex.pShaderBytecode ||
+			request.vertex.BytecodeLength != audited->vertex.BytecodeLength ||
+			request.pixel.pShaderBytecode != audited->pixel.pShaderBytecode ||
+			request.pixel.BytecodeLength != audited->pixel.BytecodeLength) {
+			throw std::invalid_argument("Private DX12 MSAA requires the exact embedded audited resolve pair.");
+		}
+	}
 	const bool nativeCaster = options.stockShadowCaster;
 	if (nativeCaster) {
 		const auto count = static_cast<std::int64_t>(Num_shadow_cascades) + Num_cockpit_shadow_cascades;
@@ -645,11 +705,12 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 			// Do not opt into incomplete gameplay features based on hardware support.
 			return (capability == gr_capability::CAPABILITY_TIMESTAMP_QUERY && _bridge->hasTimestamps()) ||
 				(capability == gr_capability::CAPABILITY_SOFT_PARTICLES && _bridge->hasSoftParticles()) ||
-				(capability == gr_capability::CAPABILITY_DEFERRED_LIGHTING && _bridge->hasDesktopDeferredLighting()) ||
+				(capability == gr_capability::CAPABILITY_DEFERRED_LIGHTING && light_deferred_enabled() &&
+					_bridge->hasDesktopDeferredLighting()) ||
 				(capability == gr_capability::CAPABILITY_DISTORTION && _bridge->hasDesktopDistortion()) ||
 				(capability == gr_capability::CAPABILITY_S3TC && _bridge->hasDesktopS3tc()) ||
 				(capability == gr_capability::CAPABILITY_BPTC && _bridge->hasDesktopBptc()) ||
-				(capability == gr_capability::CAPABILITY_SHADOWS && _bridge->hasDesktopRasterShadows());
+				(capability == gr_capability::CAPABILITY_SHADOWS && _bridge->hasDesktopShadows());
 		};
 		gr_screen.gf_maybe_create_shader = [shaders](shader_type type, unsigned flags) {
 			return maybeWarmStockShader(type, flags, shaders);
@@ -682,7 +743,13 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 			throw std::logic_error("Private DX12 startup cannot replace a live path renderer");
 		}
 		initializingPaths = true;
-		if (!paths::PathRenderer::init() || !paths::PathRenderer::instance() ||
+		std::function<float()> pathRatio;
+		if (_bridge->ownsNativeResolutionHud()) {
+			// Before a menu draw the swap chain can still be unacquired.
+			// Query the actual drawable when NanoVG begins its own frame.
+			pathRatio = [bridge = _bridge.get()] { return bridge->pathPixelRatio(); };
+		}
+		if (!paths::PathRenderer::init(std::move(pathRatio)) || !paths::PathRenderer::instance() ||
 			!paths::PathRenderer::instance()->ready()) {
 			throw std::runtime_error("Private DX12 startup could not start the stock path renderer");
 		}

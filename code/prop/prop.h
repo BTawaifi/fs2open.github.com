@@ -33,6 +33,8 @@ typedef struct prop {
 	uint create_time;                     // time prop was created, set by gettime()
 	fix time_created;
 	float alpha_mult;
+	// Runtime provenance only; not a mission/table/network field.
+	bool mission_authored = false;
 	SCP_string fred_layer = "Default";
 	// glow points
 	SCP_deque<bool> glow_point_bank_active;

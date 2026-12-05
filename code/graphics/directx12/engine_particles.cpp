@@ -51,19 +51,19 @@ void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPT
 
 } // namespace
 
-EngineParticles::EngineParticles(ID3D12Device* device, BufferStore& buffers, EngineBitmaps& bitmaps)
+EngineParticles::EngineParticles(ID3D12Device* device, BufferStore& buffers, EngineBitmaps& bitmaps, StockShaderPair temporal)
 	: _device(device), _buffers(buffers), _bitmaps(bitmaps), _layout(device, Layout, std::size(Layout)),
 	  _shader(embeddedStockShader(StockShader::SoftParticle)),
-	  _layerShader(embeddedStockShader(StockShader::SoftParticleLayer))
+	  _layerShader(embeddedStockShader(StockShader::SoftParticleLayer)), _temporal(temporal)
 {
 	if (!_shader) {
 		throw std::runtime_error("D3D12 soft particles require an audited stock shader pair");
 	}
 }
 
-ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_alpha_blend mode, bool layered)
+ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_alpha_blend mode, bool layered, bool temporal)
 {
-	std::vector<UINT> key{static_cast<UINT>(mode), layered ? 1u : 0u};
+	std::vector<UINT> key{static_cast<UINT>(mode), layered ? 1u : 0u, temporal ? 1u : 0u};
 	for (const auto& element : input.elements) {
 		key.insert(key.end(), {element.SemanticIndex, element.Format, element.AlignedByteOffset});
 	}
@@ -72,7 +72,7 @@ ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_al
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
 	desc.pRootSignature = _layout.signature();
-	const auto& shaders = layered ? _layerShader : _shader;
+	const auto& shaders = temporal ? _temporal : (layered ? _layerShader : _shader);
 	if (!shaders) {
 		throw std::logic_error("D3D12 particles require the audited layered shader pair");
 	}
@@ -100,6 +100,19 @@ ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_al
 	desc.SampleDesc.Count = 1;
 	desc.NumRenderTargets = 1;
 	desc.RTVFormats[0] = SceneTargets::colorFormat(SceneTargets::Color::Scene);
+	if (temporal) {
+		desc.NumRenderTargets = 3;
+		desc.BlendState.IndependentBlendEnable = TRUE;
+		for (UINT i = 1; i < 3; ++i) {
+			desc.RTVFormats[i] = DXGI_FORMAT_R8_UNORM;
+			auto& coverage = desc.BlendState.RenderTarget[i];
+			coverage = blend;
+			// union = A + currentMask * (1-A), same visible footprint.
+			coverage.SrcBlend = D3D12_BLEND_ONE;
+			coverage.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+			coverage.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+		}
+	}
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
 	check(_device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf())),
 		"Create stock native D3D12 soft particle pipeline");
@@ -109,7 +122,8 @@ ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_al
 void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
 	const SceneTargets::WritableViews& target, D3D12_RECT clip, bool openGlClipDepth, bool hdr,
 	const SceneTargets::SampledColor& depth, particle_material& material, primitive_type topology,
-	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices, const EngineBatchedSprites::EntryLayer* entryLayer)
+	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices,
+	const EngineBatchedSprites::EntryLayer* entryLayer, const TemporalCoverage* coverage)
 {
 	if (!count) {
 		return;
@@ -129,6 +143,11 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 		throw std::invalid_argument("Unsupported material or geometry for D3D12 soft particles");
 	}
 	const bool linearDepth = depth.view.Format == SceneTargets::colorFormat(SceneTargets::Color::Position);
+	if (coverage && (!hdr || filter || entryLayer || linearDepth ||
+		!coverage->masks[0].ptr || !coverage->masks[1].ptr ||
+		!std::isfinite(coverage->jitterU) || !std::isfinite(coverage->jitterV))) {
+		throw std::invalid_argument("Private temporal particles require unlayered HDR coverage and paired native depth");
+	}
 	if (!recording.commands || !target.color.ptr || !target.width || !target.height ||
 		!depth.image || (!linearDepth && depth.view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS) ||
 		depth.view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
@@ -192,7 +211,7 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 	if (!texture.available(upload) || texture.layerCount() != layers) {
 		throw std::runtime_error("D3D12 soft particles need a resident texture-array view");
 	}
-	auto* pso = pipeline(input, mode, entry.has_value());
+	auto* pso = pipeline(input, mode, entry.has_value(), coverage != nullptr);
 	upload.retain(texture.resource());
 	upload.retain(depth.image);
 	if (entry) {
@@ -201,10 +220,16 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 	const ParticleData data{static_cast<float>(target.width), static_cast<float>(target.height), Min_draw_distance,
 		Max_draw_distance, linearDepth ? 1 : 0, hdr ? 1 : 0, mode == ALPHA_BLEND_ADDITIVE ? 0 : 1, filter};
 	matrix_uniforms matrices{gr_model_view_matrix, gr_projection_matrix};
-	if (openGlClipDepth) {
+	if (openGlClipDepth || coverage) {
 		for (std::size_t column = 0; column < 4; ++column) {
 			auto* entry = matrices.projMatrix.a1d + column * 4;
-			entry[2] = (entry[2] + entry[3]) * 0.5f;
+			if (openGlClipDepth) {
+				entry[2] = (entry[2] + entry[3]) * 0.5f;
+			}
+			if (coverage) {
+				entry[0] += 2 * coverage->jitterU * entry[3];
+				entry[1] -= 2 * coverage->jitterV * entry[3];
+			}
 		}
 	}
 	const auto tables = _layout.reserve(descriptors);
@@ -242,7 +267,12 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 	const D3D12_VIEWPORT viewport{0, 0, data.width, data.height, 0, 1};
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(pso);
-	list->OMSetRenderTargets(1, &target.color, FALSE, nullptr);
+	if (coverage) {
+		const D3D12_CPU_DESCRIPTOR_HANDLE outputs[]{target.color, coverage->masks[0], coverage->masks[1]};
+		list->OMSetRenderTargets(3, outputs, FALSE, nullptr);
+	} else {
+		list->OMSetRenderTargets(1, &target.color, FALSE, nullptr);
+	}
 	list->RSSetViewports(1, &viewport);
 	list->RSSetScissorRects(1, &clip);
 	recordPrimitives(list, _buffers, upload, input, topology, vertices, 0, first, count);

@@ -25,7 +25,13 @@ uniform sampler2D tex;
 void main() {
 	vec4 color = texture(tex, fragTexCoord.xy);
 #ifdef VULKAN
+#ifdef FSO_D3D12_FXAA_HDR_DETECTION
+	// Native prepass samples a same-size FP16 surface at pixel centers.
+	// Like the Vulkan detection proxy, clamp only the value used for luma.
+	vec3 lumaColor = clamp(color.rgb, 0.0, 1.0);
+#else
 	vec3 lumaColor = texture(lumaTex, fragTexCoord.xy).rgb;
+#endif
 	fragOut0 = vec4(color.rgb, dot(lumaColor, vec3(0.299, 0.587, 0.114)));
 #else
 	fragOut0 = vec4(color.rgb, dot(color.rgb, vec3(0.299, 0.587, 0.114)) );

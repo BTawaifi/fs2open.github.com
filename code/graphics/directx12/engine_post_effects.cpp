@@ -6,17 +6,29 @@
 #include "graphics/grinternal.h"
 #include "graphics/post_processing.h"
 #include "io/timer.h"
+#include "lighting/lighting.h"
+#include "math/floating.h"
 #include "mod_table/mod_table.h"
+#include "render/3d.h"
 #include "ship/ship.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <string_view>
 #include <stdexcept>
 
+#ifdef FSO_D3D12_LOCAL_POST_SHADER
+#include "d3d12-local-post.h"
+#endif
+
+extern float Sun_spot;
+extern int Game_subspace_effect;
+
 namespace graphics::directx12 {
 namespace {
 using Parameter = PostEffectUniformType;
+constexpr int MaxLightshaftSamples = 512;
 struct StockEffect { const char* define; Parameter uniform; };
 constexpr StockEffect Effects[] = {
 	{"FLAG_DISTORT_NOISE", Parameter::NoiseAmount},
@@ -33,6 +45,15 @@ constexpr StockEffect Effects[] = {
 static_assert(sizeof(generic_data::post_data) == 80 && offsetof(EnginePostEffects::Payload, nativeEffects) == 80 &&
 	sizeof(EnginePostEffects::Payload) == 84 && offsetof(generic_data::post_data, tint) == 32 &&
 	offsetof(generic_data::post_data, dither) == 44);
+
+struct LightshaftConstants {
+	float sun[2];
+	float density, weight, falloff, intensity, cockpitIntensity;
+	std::int32_t sampleCount;
+	std::uint32_t hasCockpit;
+};
+static_assert(sizeof(LightshaftConstants) == 36 && offsetof(LightshaftConstants, sampleCount) == 28 &&
+	offsetof(LightshaftConstants, hasCockpit) == 32);
 
 unsigned effectBit(const post_effect_t& effect)
 {
@@ -64,7 +85,7 @@ bool equalShaderText(std::string_view a, std::string_view b)
 	return a.empty() && b.empty();
 }
 
-bool usesCustomShaderSource(const char* filename)
+bool usesCustomShaderSource(const char* filename, std::string_view localSource = {}, bool* useLocal = nullptr)
 {
 	// Match the stock shader loader's opt-in policy. Finding a file in
 	// the VFS does not turn it into an override when that policy is off.
@@ -79,15 +100,23 @@ bool usesCustomShaderSource(const char* filename)
 		return true;
 	}
 	const auto bytes = cfilelength(file.get());
-	// Even an all-LF stock file can never grow by more than 2x from CRLF.
-	if (bytes <= 0 || static_cast<std::size_t>(bytes) > stock.size * 2) {
+	// Neither known source can grow by more than 2x from CRLF.
+	if (bytes <= 0 || static_cast<std::size_t>(bytes) > std::max(stock.size, localSource.size()) * 2) {
 		return true;
 	}
 	SCP_string source(static_cast<std::size_t>(bytes), '\0');
 	if (cfread(source.data(), 1, bytes, file.get()) != bytes) {
 		return true;
 	}
-	return !equalShaderText({source.data(), source.size()}, {static_cast<const char*>(stock.data), stock.size});
+	const std::string_view actual(source.data(), source.size());
+	if (equalShaderText(actual, {static_cast<const char*>(stock.data), stock.size})) {
+		return false;
+	}
+	if (useLocal && !localSource.empty() && equalShaderText(actual, localSource)) {
+		*useLocal = true;
+		return false;
+	}
+	return true;
 }
 
 bool finiteRGB(const vec3d& rgb)
@@ -96,13 +125,56 @@ bool finiteRGB(const vec3d& rgb)
 }
 } // namespace
 
-EnginePostEffects::EnginePostEffects(bool bloomAvailable)
+EngineLightshafts::EngineLightshafts(ID3D12Device* device, DXGI_FORMAT sdrFormat,
+	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
+	: _pass(device, sdrFormat, sizeof(LightshaftConstants), vertex, pixel,
+		D3D12_SRV_DIMENSION_TEXTURE2D, true, true, true, 1, 1, true)
+{
+}
+
+void EngineLightshafts::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const FullscreenPass::Target& target, const FullscreenPass::Source& sceneDepth,
+	const FullscreenPass::Source* cockpitDepth, const generic_data::lightshaft_data& stock, int sampleCount) const
+{
+	const auto validDepth = [](const FullscreenPass::Source& source) {
+		if (!source.image || source.view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+			source.view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS || source.view.Texture2D.MipLevels != 1 ||
+			source.view.Texture2D.MostDetailedMip != 0 || source.view.Texture2D.PlaneSlice != 0) {
+			return false;
+		}
+		const auto desc = source.image->GetDesc();
+		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Format == DXGI_FORMAT_R24G8_TYPELESS &&
+			desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1 && desc.MipLevels == 1 &&
+			desc.Width != 0 && desc.Height != 0;
+	};
+	if (!validDepth(sceneDepth) || (cockpitDepth && (!validDepth(*cockpitDepth) ||
+		cockpitDepth->image == sceneDepth.image || cockpitDepth->image->GetDesc().Width != sceneDepth.image->GetDesc().Width ||
+		cockpitDepth->image->GetDesc().Height != sceneDepth.image->GetDesc().Height)) ||
+		sampleCount < 1 || sampleCount > MaxLightshaftSamples || !std::isfinite(stock.sun_pos.x) || !std::isfinite(stock.sun_pos.y) ||
+		!std::isfinite(stock.density) || !std::isfinite(stock.weight) || !std::isfinite(stock.falloff) ||
+		!std::isfinite(stock.intensity) || !std::isfinite(stock.cp_intensity)) {
+		throw std::invalid_argument("Invalid stock lightshaft depth or constants");
+	}
+	const LightshaftConstants constants{{stock.sun_pos.x, stock.sun_pos.y}, stock.density, stock.weight, stock.falloff,
+		stock.intensity, stock.cp_intensity, sampleCount, cockpitDepth ? 1u : 0u};
+	// The root layout requires a second SRV; when no cockpit was rendered,
+	// bind the valid world view again and suppress all cockpit sampling.
+	_pass.draw(list, descriptors, upload, target, sceneDepth, &constants, cockpitDepth ? cockpitDepth : &sceneDepth);
+}
+
+EnginePostEffects::EnginePostEffects(bool bloomAvailable, bool lightshaftsAvailable)
+	: _lightshaftsAvailable(lightshaftsAvailable)
 {
 	if (Post_processing_manager) {
 		throw std::logic_error("DX12 table effects cannot replace an active post-processing manager");
 	}
-	if (usesCustomShaderSource("post-f.sdr") || usesCustomShaderSource("post-v.sdr")) {
-		throw std::runtime_error("DX12 table effects do not support a replacement post-processing shader");
+	std::string_view localSource;
+#ifdef FSO_D3D12_LOCAL_POST_SHADER
+	localSource = {reinterpret_cast<const char*>(local_post_shader::source), sizeof(local_post_shader::source)};
+#endif
+	if (usesCustomShaderSource("post-f.sdr", localSource, &_useLocalShader) || usesCustomShaderSource("post-v.sdr") ||
+		(_lightshaftsAvailable && usesCustomShaderSource("ls-f.sdr"))) {
+		throw std::runtime_error("DX12 table effects require stock shaders or an exactly matching developer-built post-f.sdr");
 	}
 
 	_firstShipEffect = Ship_effects.size();
@@ -110,6 +182,12 @@ EnginePostEffects::EnginePostEffects(bool bloomAvailable)
 	try {
 		if (!manager->parse_table()) {
 			throw std::runtime_error("DX12 could not parse the stock-format post-processing table");
+		}
+		const auto& lightshafts = manager->getLightshaftParams();
+		if (_lightshaftsAvailable && (lightshafts.samplenum < 1 || lightshafts.samplenum > MaxLightshaftSamples ||
+			!std::isfinite(lightshafts.density) || !std::isfinite(lightshafts.weight) ||
+			!std::isfinite(lightshafts.falloff) || !std::isfinite(lightshafts.intensity) || !std::isfinite(lightshafts.cpweight))) {
+			throw std::runtime_error("Invalid D3D12 stock lightshaft table parameters");
 		}
 		for (const auto& effect : manager->getPostEffects()) {
 			effectBit(effect);
@@ -123,13 +201,25 @@ EnginePostEffects::EnginePostEffects(bool bloomAvailable)
 		throw;
 	}
 	_numShipEffects = Ship_effects.size() - _firstShipEffect;
-	if (manager->getLightshaftParams().on) {
-		mprintf(("DX12 table effects do not render lightshafts.\n"));
+	if (!_lightshaftsAvailable) {
+		if (manager->getLightshaftParams().on) {
+			mprintf(("DX12 table effects do not render lightshafts in this profile.\n"));
+		}
+		manager->getLightshaftParams().on = false;
 	}
-	manager->getLightshaftParams().on = false;
 	manager->setBloomShadersOk(bloomAvailable);
 	_manager = manager.get();
 	Post_processing_manager = std::move(manager);
+}
+
+D3D12_SHADER_BYTECODE EnginePostEffects::pixelShader(D3D12_SHADER_BYTECODE stock) const
+{
+#ifdef FSO_D3D12_LOCAL_POST_SHADER
+	if (_useLocalShader) {
+		return {local_post_shader::dxil, sizeof(local_post_shader::dxil)};
+	}
+#endif
+	return stock;
 }
 
 EnginePostEffects::~EnginePostEffects()
@@ -149,9 +239,15 @@ void EnginePostEffects::setEffect(const char* name, int value, const vec3d* rgb)
 		return;
 	}
 	if (!stricmp("lightshafts", name)) {
-		if (value) {
-			throw std::invalid_argument("DX12 private table effects do not support lightshafts");
+		if (!_lightshaftsAvailable) {
+			if (value) {
+				throw std::invalid_argument("DX12 private table effects do not support lightshafts in this profile");
+			}
+			return;
 		}
+		auto& lightshafts = _manager->getLightshaftParams();
+		lightshafts.intensity = value / 100.0f;
+		lightshafts.on = !!value;
 		return;
 	}
 	for (auto& effect : _manager->getPostEffects()) {
@@ -177,7 +273,40 @@ void EnginePostEffects::setDefaults()
 		effect.rgb = effect.default_rgb;
 	}
 	_manager->resetLightshaftParams();
-	_manager->getLightshaftParams().on = false;
+	if (!_lightshaftsAvailable) {
+		_manager->getLightshaftParams().on = false;
+	}
+}
+
+std::optional<EnginePostEffects::LightshaftPayload> EnginePostEffects::activeLightshafts() const
+{
+	if (!_lightshaftsAvailable || !Gr_post_processing_enabled || PostProcessing_override ||
+		Game_subspace_effect || !gr_sunglare_enabled() || !gr_lightshafts_enabled()) {
+		return std::nullopt;
+	}
+	for (int i = 0; i < light_get_global_count(); ++i) {
+		if (!light_has_glare(i)) {
+			continue;
+		}
+		vec3d direction;
+		light_get_global_dir(&direction, i);
+		if (vm_vec_dot(&direction, &Eye_matrix.vec.fvec) <= 0.7f) {
+			continue;
+		}
+		const auto& params = _manager->getLightshaftParams();
+		LightshaftPayload payload{};
+		payload.stock.sun_pos.x = asinf_safe(vm_vec_dot(&direction, &Eye_matrix.vec.rvec)) / PI * 1.5f + 0.5f;
+		payload.stock.sun_pos.y = 0.5f - asinf_safe(vm_vec_dot(&direction, &Eye_matrix.vec.uvec)) / PI *
+			1.5f * gr_screen.clip_aspect; // Native sampled V grows down.
+		payload.stock.density = params.density;
+		payload.stock.weight = params.weight;
+		payload.stock.falloff = params.falloff;
+		payload.stock.intensity = Sun_spot * params.intensity;
+		payload.stock.cp_intensity = Sun_spot * params.cpweight * params.intensity;
+		payload.sampleCount = params.samplenum;
+		return payload;
+	}
+	return std::nullopt;
 }
 
 std::optional<EnginePostEffects::Payload> EnginePostEffects::activePayload() const

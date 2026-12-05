@@ -14,8 +14,8 @@ namespace graphics {
 namespace paths {
 std::unique_ptr<PathRenderer> PathRenderer::s_instance;
 
-bool PathRenderer::init() {
-	s_instance = std::make_unique<PathRenderer>();
+bool PathRenderer::init(std::function<float()> pixelRatio) {
+	s_instance = std::make_unique<PathRenderer>(std::move(pixelRatio));
 
 	return true;
 }
@@ -24,7 +24,7 @@ void PathRenderer::shutdown() {
 	s_instance = nullptr;
 }
 
-PathRenderer::PathRenderer() : m_inFrame(false) {
+PathRenderer::PathRenderer(std::function<float()> pixelRatio) : m_inFrame(false), m_pixelRatio(std::move(pixelRatio)) {
 	m_context = createNanoVGContext();
 }
 
@@ -40,7 +40,9 @@ void PathRenderer::beginFrame() {
 			  "beginFrame() was called withoug ending previous frame! Check your path renderer calls or get a coder!");
 
 	// The pixel ratio makes text and curves rasterize at the resolution they're drawn at
-	nvgBeginFrame(m_context, gr_screen.max_w, gr_screen.max_h, gr_screen.rendering_to_texture == -1 ? Gr_composition_scale : 1.0f);
+	const auto ratio = gr_screen.rendering_to_texture != -1 ? 1.0f :
+		m_pixelRatio ? m_pixelRatio() : Gr_composition_scale;
+	nvgBeginFrame(m_context, gr_screen.max_w, gr_screen.max_h, ratio);
 	m_inFrame = true;
 }
 

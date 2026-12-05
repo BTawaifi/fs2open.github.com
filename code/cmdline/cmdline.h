@@ -14,6 +14,9 @@
 
 #include <optional>
 #include "graphics/2d.h"
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+#include "graphics/directx12/smaa_validation_options.h"
+#endif
 
 int parse_cmdline(int argc, char *argv[]);
 
@@ -165,6 +168,20 @@ extern GraphicsAPI Cmdline_graphics_api;
 extern bool Cmdline_dx12_dev_probe;
 extern bool Cmdline_dx12_dev_probe_warp;
 extern bool Cmdline_dx12_dev_game;
+#endif
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+extern bool Cmdline_dx12_dev_hdr10;
+extern std::optional<graphics::directx12::StockSmaaPreset> Cmdline_dx12_dev_smaa;
+extern bool Cmdline_dx12_dev_dxr_sun;
+extern bool Cmdline_dx12_dev_dxr_point;
+extern bool Cmdline_dx12_dev_dxr_cone;
+extern bool Cmdline_dx12_dev_dxr_tube;
+extern int Cmdline_dx12_dev_dxr_ao;
+extern bool Cmdline_dx12_dev_dxr_forward;
+extern unsigned Cmdline_dx12_dev_msaa;
+extern bool Cmdline_dx12_dev_xr_model_preview;
+extern bool Cmdline_dx12_dev_xr_mission_preview;
+extern SCP_string Cmdline_dx12_dev_fsr_mission_directory;
 #endif
 extern int Cmdline_multithreading;
 

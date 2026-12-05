@@ -19,6 +19,11 @@ constexpr ShaderLayout::Register Layout[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 4},
 };
 
+constexpr ShaderLayout::Register LocalRayLayout[]{
+	Layout[0], Layout[1], Layout[2], Layout[3],
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 64, 1},
+};
+
 // Stock deferred order, not the MRT write order.
 constexpr SceneTargets::Color Inputs[] = {
 	SceneTargets::Color::Scene, SceneTargets::Color::Normal, SceneTargets::Color::Position, SceneTargets::Color::Specular,
@@ -43,14 +48,11 @@ void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPT
 	device->CreateConstantBufferView(&cbv, slot);
 }
 
-} // namespace
-
-DeferredPointPass::DeferredPointPass(ID3D12Device* device)
-	: _device(device), _geometry(device), _layout(device, Layout, std::size(Layout))
+Microsoft::WRL::ComPtr<ID3D12PipelineState> makePipeline(ID3D12Device& device, const ShaderLayout& layout,
+	StockShader kind, const char* context)
 {
-	requireStockShaderSupport(device);
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
-	pso.pRootSignature = _layout.signature();
+	pso.pRootSignature = layout.signature();
 	const D3D12_INPUT_ELEMENT_DESC position{
 		"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0,
 	};
@@ -74,19 +76,26 @@ DeferredPointPass::DeferredPointPass(ID3D12Device* device)
 	pso.SampleDesc.Count = 1;
 	pso.NumRenderTargets = 1;
 	pso.RTVFormats[0] = SceneTargets::colorFormat(SceneTargets::Color::Composite);
-	const auto makePipeline = [&](StockShader kind, auto& pipeline, const char* error) {
-		const auto shader = embeddedStockShader(kind);
-		if (!shader) {
-			throw std::runtime_error(error);
-		}
-		pso.VS = shader.vertex;
-		pso.PS = shader.pixel;
-		check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(pipeline.GetAddressOf())), error);
-	};
-	makePipeline(StockShader::DeferredPoint, _pointPipeline, "Create stock D3D12 deferred point light pipeline");
-	makePipeline(StockShader::DeferredCone, _conePipeline, "Create stock D3D12 deferred cone light pipeline");
+	const auto shader = embeddedStockShader(kind);
+	if (!shader) {
+		throw std::runtime_error(context);
+	}
+	pso.VS = shader.vertex;
+	pso.PS = shader.pixel;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+	check(device.CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(pipeline.GetAddressOf())), context);
+	return pipeline;
+}
 
-	makePipeline(StockShader::DeferredTube, _tubePipeline, "Create stock D3D12 deferred tube light pipeline");
+} // namespace
+
+DeferredPointPass::DeferredPointPass(ID3D12Device* device)
+	: _device(device), _geometry(device), _layout(device, Layout, std::size(Layout))
+{
+	requireStockShaderSupport(device);
+	_pointPipeline = makePipeline(*_device.Get(), _layout, StockShader::DeferredPoint, "Create stock D3D12 deferred point light pipeline");
+	_conePipeline = makePipeline(*_device.Get(), _layout, StockShader::DeferredCone, "Create stock D3D12 deferred cone light pipeline");
+	_tubePipeline = makePipeline(*_device.Get(), _layout, StockShader::DeferredTube, "Create stock D3D12 deferred tube light pipeline");
 
 	const auto uploadMesh = [&](const graphics::util::generated_mesh& mesh) {
 		const int vertexBuffer = _geometry.create(BufferStore::Usage::Static);
@@ -115,6 +124,31 @@ void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 		_pointPipeline.Get(), _sphere);
 }
 
+void DeferredPointPass::drawRayTracedPoint(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+	const vec3d& diffuseColor, float radius, float sourceRadius, float nearPlane, bool openGlClipDepth,
+	const SceneTargets::SampledColor& visibility)
+{
+	if (!std::isfinite(sourceRadius) || sourceRadius < 0) {
+		throw std::invalid_argument("Invalid D3D12 deferred point light source radius");
+	}
+	if (!_rayLocalLayout) {
+		_rayLocalLayout = std::make_unique<ShaderLayout>(_device.Get(), LocalRayLayout, std::size(LocalRayLayout));
+	}
+	if (!_rayPointPipeline) {
+		_rayPointPipeline = makePipeline(*_device.Get(), *_rayLocalLayout, StockShader::DeferredPointRayVisibility,
+			"Create private D3D12 point ray visibility receiver");
+	}
+	deferred_light_data light{};
+	light.diffuseLightColor = diffuseColor;
+	light.lightType = static_cast<int>(Light_Type::Point);
+	light.lightRadius = radius;
+	light.sourceRadius = sourceRadius;
+	light.enable_shadows = 1;
+	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
+		_rayPointPipeline.Get(), _sphere, &visibility);
+}
+
 void DeferredPointPass::drawCone(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
 	const vec3d& diffuseColor, float radius, const vec3d& coneDir, float coneAngle, float coneInnerAngle,
@@ -136,6 +170,35 @@ void DeferredPointPass::drawCone(ID3D12GraphicsCommandList* list, FrameDescripto
 		_conePipeline.Get(), _sphere);
 }
 
+void DeferredPointPass::drawRayTracedCone(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+	const vec3d& diffuseColor, float radius, const vec3d& coneDir, float coneAngle, float coneInnerAngle,
+	bool dualCone, float nearPlane, bool openGlClipDepth, const SceneTargets::SampledColor& visibility)
+{
+	if (!std::isfinite(coneDir.xyz.x) || !std::isfinite(coneDir.xyz.y) || !std::isfinite(coneDir.xyz.z) ||
+		!std::isfinite(coneAngle) || !std::isfinite(coneInnerAngle)) {
+		throw std::invalid_argument("Invalid D3D12 deferred cone light direction or angle");
+	}
+	if (!_rayLocalLayout) {
+		_rayLocalLayout = std::make_unique<ShaderLayout>(_device.Get(), LocalRayLayout, std::size(LocalRayLayout));
+	}
+	if (!_rayConePipeline) {
+		_rayConePipeline = makePipeline(*_device.Get(), *_rayLocalLayout, StockShader::DeferredConeRayVisibility,
+			"Create private D3D12 cone ray visibility receiver");
+	}
+	deferred_light_data light{};
+	light.diffuseLightColor = diffuseColor;
+	light.lightType = static_cast<int>(Light_Type::Cone);
+	light.lightRadius = radius;
+	light.coneDir = coneDir;
+	light.coneAngle = coneAngle;
+	light.coneInnerAngle = coneInnerAngle;
+	light.dualCone = dualCone ? 1 : 0;
+	light.enable_shadows = 1;
+	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
+		_rayConePipeline.Get(), _sphere, &visibility);
+}
+
 void DeferredPointPass::drawTube(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
 	const vec3d& diffuseColor, float radius, float sourceRadius, float segmentLength, float nearPlane, bool openGlClipDepth)
@@ -154,10 +217,37 @@ void DeferredPointPass::drawTube(ID3D12GraphicsCommandList* list, FrameDescripto
 		_tubePipeline.Get(), _cylinder);
 }
 
+void DeferredPointPass::drawRayTracedTube(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+	const vec3d& diffuseColor, float radius, float sourceRadius, float segmentLength, float nearPlane,
+	bool openGlClipDepth, const SceneTargets::SampledColor& visibility)
+{
+	const auto extendedLength = segmentLength + 2.0f * radius;
+	if (!std::isfinite(sourceRadius) || sourceRadius < 0 || !std::isfinite(extendedLength) || segmentLength < 0) {
+		throw std::invalid_argument("Invalid D3D12 deferred tube light source radius or length");
+	}
+	if (!_rayLocalLayout) {
+		_rayLocalLayout = std::make_unique<ShaderLayout>(_device.Get(), LocalRayLayout, std::size(LocalRayLayout));
+	}
+	if (!_rayTubePipeline) {
+		_rayTubePipeline = makePipeline(*_device.Get(), *_rayLocalLayout, StockShader::DeferredTubeRayVisibility,
+			"Create private D3D12 tube ray visibility receiver");
+	}
+	deferred_light_data light{};
+	light.diffuseLightColor = diffuseColor;
+	light.lightType = static_cast<int>(Light_Type::Tube);
+	light.lightRadius = radius;
+	light.sourceRadius = sourceRadius;
+	light.scale.xyz.z = extendedLength;
+	light.enable_shadows = 1;
+	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
+		_rayTubePipeline.Get(), _cylinder, &visibility);
+}
+
 void DeferredPointPass::drawVolume(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
 	deferred_light_data light, float nearPlane, bool openGlClipDepth,
-	ID3D12PipelineState* pipeline, const VolumeMesh& mesh)
+	ID3D12PipelineState* pipeline, const VolumeMesh& mesh, const SceneTargets::SampledColor* visibility)
 {
 	const auto& diffuseColor = light.diffuseLightColor;
 	const auto radius = light.lightRadius;
@@ -208,10 +298,31 @@ void DeferredPointPass::drawVolume(ID3D12GraphicsCommandList* list, FrameDescrip
 	global.invScreenWidth = 1.0f / target.width;
 	global.invScreenHeight = 1.0f / target.height;
 	global.nearPlane = nearPlane;
-	const auto tables = _layout.reserve(descriptors);
+	const auto& layout = visibility ? *_rayLocalLayout : _layout;
+	const auto tables = layout.reserve(descriptors);
 	const auto slot = [&](D3D12_DESCRIPTOR_RANGE_TYPE kind, UINT space, UINT reg) {
-		return _layout.cpuSlot(tables, kind, space, reg);
+		return layout.cpuSlot(tables, kind, space, reg);
 	};
+	if (visibility) {
+		const auto& view = visibility->view;
+		if (!matchesTarget(visibility->image, DXGI_FORMAT_R32_FLOAT) || visibility->image == target.composite ||
+			view.Format != DXGI_FORMAT_R32_FLOAT || view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+			view.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
+			view.Texture2D.MostDetailedMip || view.Texture2D.MipLevels != 1 || view.Texture2D.PlaneSlice ||
+			view.Texture2D.ResourceMinLODClamp != 0) {
+			throw std::invalid_argument("DX12 local ray shadows need a matching single-layer R32_FLOAT visibility image");
+		}
+		Microsoft::WRL::ComPtr<IUnknown> sourceDevice, drawDevice;
+		check(visibility->image->GetDevice(IID_PPV_ARGS(&sourceDevice)), "Identify DX12 local ray visibility device");
+		check(_device->QueryInterface(IID_PPV_ARGS(&drawDevice)), "Identify DX12 local light receiver device");
+		if (sourceDevice.Get() != drawDevice.Get()) {
+			throw std::invalid_argument("DX12 local ray visibility belongs to a different device");
+		}
+		upload.retain(visibility->image);
+		upload.retain(pipeline);
+		upload.retain(layout.signature());
+		_device->CreateShaderResourceView(visibility->image, &view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 64));
+	}
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 0), &light, sizeof(light));
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 1), &global, sizeof(global));
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1), &matrices, sizeof(matrices));
@@ -230,7 +341,7 @@ void DeferredPointPass::drawVolume(ID3D12GraphicsCommandList* list, FrameDescrip
 	upload.retain(target.composite);
 	const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(target.width), static_cast<float>(target.height), 0, 1};
 	const D3D12_RECT rect{0, 0, static_cast<LONG>(target.width), static_cast<LONG>(target.height)};
-	_layout.apply(list, descriptors, tables);
+	layout.apply(list, descriptors, tables);
 	list->OMSetRenderTargets(1, &target.output, FALSE, nullptr);
 	list->RSSetViewports(1, &viewport);
 	list->RSSetScissorRects(1, &rect);

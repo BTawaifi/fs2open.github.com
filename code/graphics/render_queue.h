@@ -26,6 +26,10 @@ public:
 	void submit_buffer_data();
 
 	void add_matrix(const matrix4 &mat);
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	// Read-only stock rows; borrow only inside the current live draw queue.
+	const SCP_vector<matrix4>& privatePreviewRows() const noexcept { return Submodel_matrices; }
+#endif
 };
 
 template <typename Derived, typename DrawEntryT>

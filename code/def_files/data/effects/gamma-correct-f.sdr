@@ -53,6 +53,12 @@ void main()
 	vec3 rec2020 = bt709_to_bt2020(nits / 10000.0);
 	fragOut0 = vec4(linear_to_pq(rec2020), 1.0);
 #else
+#ifdef FSO_D3D12_SDR_UNORM_GAMMA
+	// Native composition is FP16 even for SDR. Table effects can leave
+	// signed or over-range RGB which the stock SDR UNORM image would clip.
+	// Clip before pow so negative inputs never become undefined values.
+	color.rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));
+#endif
 	color.rgb = pow(color.rgb, vec3(1.0 / g));
 
 	fragOut0 = color;

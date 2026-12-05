@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #endif
 
+#include <charconv>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -549,6 +550,20 @@ cmdline_parm vulkan("-vulkan", nullptr, AT_NONE);
 cmdline_parm opengl("-opengl", nullptr, AT_NONE);
 #ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
 cmdline_parm dx12("-dx12", "Select experimental Direct3D 12", AT_NONE);
+cmdline_parm dx12_dev_hdr10("-dx12_dev_hdr10", nullptr, AT_NONE);
+// Explicit private validation only, not a launcher option or saved preference.
+cmdline_parm dx12_dev_smaa("-dx12_dev_smaa", nullptr, AT_NONE);
+cmdline_parm dx12_dev_smaa_preset("-dx12_dev_smaa_preset", nullptr, AT_STRING);
+cmdline_parm dx12_dev_dxr_sun("-dx12_dev_dxr_sun", nullptr, AT_NONE);
+cmdline_parm dx12_dev_dxr_point("-dx12_dev_dxr_point", nullptr, AT_NONE);
+cmdline_parm dx12_dev_dxr_cone("-dx12_dev_dxr_cone", nullptr, AT_NONE);
+cmdline_parm dx12_dev_dxr_tube("-dx12_dev_dxr_tube", nullptr, AT_NONE);
+cmdline_parm dx12_dev_dxr_ao("-dx12_dev_dxr_ao", nullptr, AT_STRING);
+cmdline_parm dx12_dev_dxr_forward("-dx12_dev_dxr_forward", nullptr, AT_NONE);
+cmdline_parm dx12_dev_msaa("-dx12_dev_msaa", nullptr, AT_STRING);
+cmdline_parm dx12_dev_xr_model_preview("-dx12_dev_xr_model_preview", nullptr, AT_NONE);
+cmdline_parm dx12_dev_xr_mission_preview("-dx12_dev_xr_mission_preview", nullptr, AT_NONE);
+cmdline_parm dx12_dev_fsr_mission("-dx12_dev_fsr_mission", nullptr, AT_STRING);
 #endif
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
 // Private one-shot executable diagnostics, never launcher settings.
@@ -605,6 +620,20 @@ GraphicsAPI Cmdline_graphics_api = GraphicsAPI::Default;
 bool Cmdline_dx12_dev_probe = false;
 bool Cmdline_dx12_dev_probe_warp = false;
 bool Cmdline_dx12_dev_game = false;
+#endif
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+bool Cmdline_dx12_dev_hdr10 = false;
+std::optional<graphics::directx12::StockSmaaPreset> Cmdline_dx12_dev_smaa;
+bool Cmdline_dx12_dev_dxr_sun = false;
+bool Cmdline_dx12_dev_dxr_point = false;
+bool Cmdline_dx12_dev_dxr_cone = false;
+bool Cmdline_dx12_dev_dxr_tube = false;
+int Cmdline_dx12_dev_dxr_ao = 0;
+bool Cmdline_dx12_dev_dxr_forward = false;
+unsigned Cmdline_dx12_dev_msaa = 0;
+bool Cmdline_dx12_dev_xr_model_preview = false;
+bool Cmdline_dx12_dev_xr_mission_preview = false;
+SCP_string Cmdline_dx12_dev_fsr_mission_directory;
 #endif
 int Cmdline_multithreading = 1;
 
@@ -2027,6 +2056,12 @@ bool SetCmdlineParams()
 	}
 
 	if (vr.found()) {
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+		if (dx12_dev_xr_model_preview.found() || dx12_dev_xr_mission_preview.found()) {
+			Error(LOCATION, "Private DX12 OpenXR previews cannot be combined with the legacy -vr mode.");
+			return false;
+		}
+#endif
 		Cmdline_enable_vr = true;
 		if (fov_arg.found() || fov_cockpit_arg.found()) {
 			Warning(LOCATION, "FoV Command line settings found. VR-Mode will override these with the HMD's native FoV...");
@@ -2542,9 +2577,98 @@ bool SetCmdlineParams()
 #endif
 
 #ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	{
+		using namespace graphics::directx12;
+		const bool presetFlag = dx12_dev_smaa_preset.found();
+		const auto* name = presetFlag && dx12_dev_smaa_preset.has_param() ? dx12_dev_smaa_preset.str() : nullptr;
+		const auto request = resolvePrivateSmaaRequest(dx12_dev_smaa.found(), presetFlag, name ? name : "",
+			dx12.found(), vulkan.found() || opengl.found() || Cmdline_dx12_dev_probe || Cmdline_dx12_dev_game);
+		Cmdline_dx12_dev_smaa = request.preset;
+		switch (request.error) {
+		case SmaaRequestError::None:
+			break;
+		case SmaaRequestError::PresetRequiresSmaa:
+			Error(LOCATION, "-dx12_dev_smaa_preset requires -dx12_dev_smaa.");
+			break;
+		case SmaaRequestError::RendererConflict:
+			Error(LOCATION, "-dx12_dev_smaa requires explicit -dx12 and no other renderer or probe flags.");
+			break;
+		case SmaaRequestError::InvalidPreset:
+			Error(LOCATION, "-dx12_dev_smaa_preset requires one of: low, medium, high, ultra.");
+			break;
+		}
+	}
+	Cmdline_dx12_dev_dxr_sun = dx12_dev_dxr_sun.found();
+	Cmdline_dx12_dev_dxr_point = dx12_dev_dxr_point.found();
+	Cmdline_dx12_dev_dxr_cone = dx12_dev_dxr_cone.found();
+	Cmdline_dx12_dev_dxr_tube = dx12_dev_dxr_tube.found();
+	Cmdline_dx12_dev_dxr_ao = 0;
+	Cmdline_dx12_dev_dxr_forward = dx12_dev_dxr_forward.found();
+	if (dx12_dev_dxr_ao.found()) {
+		const std::string_view value{dx12_dev_dxr_ao.has_param() ? dx12_dev_dxr_ao.str() : ""};
+		const auto end = value.data() + value.size();
+		const auto parsed = std::from_chars(value.data(), end, Cmdline_dx12_dev_dxr_ao);
+		if (parsed.ec != std::errc{} || parsed.ptr != end || Cmdline_dx12_dev_dxr_ao < 1 || Cmdline_dx12_dev_dxr_ao > 16) {
+			Error(LOCATION, "-dx12_dev_dxr_ao requires a decimal sample count from 1 to 16.");
+			return false;
+		}
+	}
+	if ((Cmdline_dx12_dev_dxr_sun || Cmdline_dx12_dev_dxr_point || Cmdline_dx12_dev_dxr_cone ||
+		 Cmdline_dx12_dev_dxr_tube || Cmdline_dx12_dev_dxr_ao || Cmdline_dx12_dev_dxr_forward) &&
+		(!dx12.found() || vulkan.found() || opengl.found() || Cmdline_dx12_dev_probe || Cmdline_dx12_dev_game)) {
+		const auto flag = Cmdline_dx12_dev_dxr_ao ? "-dx12_dev_dxr_ao" :
+			(Cmdline_dx12_dev_dxr_tube ? "-dx12_dev_dxr_tube" :
+				(Cmdline_dx12_dev_dxr_cone ? "-dx12_dev_dxr_cone" :
+					(Cmdline_dx12_dev_dxr_point ? "-dx12_dev_dxr_point" :
+						(Cmdline_dx12_dev_dxr_forward ? "-dx12_dev_dxr_forward" : "-dx12_dev_dxr_sun"))));
+		Error(LOCATION, "%s requires explicit -dx12 and no other renderer or probe flags.", flag);
+	}
+	Cmdline_dx12_dev_msaa = 0;
+	if (dx12_dev_msaa.found()) {
+		const std::string_view value{dx12_dev_msaa.has_param() ? dx12_dev_msaa.str() : ""};
+		if (value == "4") {
+			Cmdline_dx12_dev_msaa = 4;
+		} else if (value == "8") {
+			Cmdline_dx12_dev_msaa = 8;
+		} else if (value == "16") {
+			Cmdline_dx12_dev_msaa = 16;
+		} else {
+			Error(LOCATION, "-dx12_dev_msaa requires exactly 4, 8 or 16 samples.");
+			return false;
+		}
+		if (!dx12.found() || vulkan.found() || opengl.found() || Cmdline_dx12_dev_probe || Cmdline_dx12_dev_game) {
+			Error(LOCATION, "-dx12_dev_msaa requires explicit -dx12 and no other renderer or probe flags.");
+			return false;
+		}
+	}
+	Cmdline_dx12_dev_xr_model_preview = dx12_dev_xr_model_preview.found();
+	Cmdline_dx12_dev_xr_mission_preview = dx12_dev_xr_mission_preview.found();
+	if ((Cmdline_dx12_dev_xr_model_preview || Cmdline_dx12_dev_xr_mission_preview) &&
+		(!dx12.found() || vulkan.found() || opengl.found() || Cmdline_dx12_dev_probe || Cmdline_dx12_dev_game)) {
+		Error(LOCATION, "Private DX12 OpenXR previews require explicit -dx12 and no other renderer or probe flags.");
+		return false;
+	}
+	if (Cmdline_dx12_dev_xr_model_preview && Cmdline_dx12_dev_xr_mission_preview) {
+		Error(LOCATION, "Choose one private DX12 OpenXR preview, not both briefing and mission.");
+		return false;
+	}
+	Cmdline_dx12_dev_fsr_mission_directory.clear();
+	if (dx12_dev_fsr_mission.found()) {
+		const auto* path = dx12_dev_fsr_mission.has_param() ? dx12_dev_fsr_mission.str() : nullptr;
+		if (!path || !*path || !dx12.found() || vulkan.found() || opengl.found() || vr.found() ||
+			Cmdline_dx12_dev_probe || Cmdline_dx12_dev_game) {
+			Error(LOCATION, "-dx12_dev_fsr_mission requires a matching DX12 SDK runtime directory, explicit -dx12, and no other renderer or probe flags.");
+			return false;
+		}
+		Cmdline_dx12_dev_fsr_mission_directory = path;
+	}
+	Cmdline_dx12_dev_hdr10 = dx12_dev_hdr10.found();
+	if (Cmdline_dx12_dev_hdr10 && (vulkan.found() || opengl.found() || Cmdline_dx12_dev_probe)) {
+		Error(LOCATION, "-dx12_dev_hdr10 can be used only with the Direct3D 12 game renderer.");
+	}
 	if (dx12.found()) {
 		if (vulkan.found() || opengl.found() || Cmdline_dx12_dev_game || Cmdline_dx12_dev_probe) {
-			Error(LOCATION, "-dx12 cannot be combined with -opengl, -vulkan or a private DX12 flag.");
+			Error(LOCATION, "-dx12 cannot be combined with -opengl, -vulkan, -dx12_dev_game or a DX12 probe flag.");
 		}
 		Cmdline_graphics_api = GraphicsAPI::Direct3D12;
 		options::OptionsManager::instance()->setOverride("Graphics.RenderAPI",

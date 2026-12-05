@@ -13,6 +13,7 @@
 
 #include "util/FSTestFixture.h"
 
+#include <algorithm>
 #include <gtest/gtest.h>
 
 using namespace options;
@@ -400,54 +401,103 @@ TEST_F(OptionsManagerPersistHook, PersistOneOptionReportsOnlyThatOption)
 	EXPECT_TRUE(mgr->persistOptionChanges(_option.get()));
 }
 
-// Graphics.RenderAPI only exists in builds compiled with Vulkan support (code/graphics/2d.cpp gates the whole
-// option definition on #ifdef WITH_VULKAN) -- in an OpenGL-only build there's nothing to choose between, so
-// gr_get_configured_render_api() just returns GraphicsAPI::Default and no option is registered at all.
+// The validation feature definition is private to the engine library. Inspect
+// the registered chooser so this same executable tests stock and validation builds.
+static_assert(static_cast<int>(GraphicsAPI::OpenGL) == 2);
+static_assert(static_cast<int>(GraphicsAPI::Vulkan) == 3);
+static_assert(static_cast<int>(GraphicsAPI::Direct3D12) == 4);
+
+TEST_F(OptionsManagerOverride, RenderAPIMenuAndOverridesMatchAvailableBackends)
+{
+	auto* mgr = OptionsManager::instance();
+	auto* opt = mgr->getOptionByKey("Graphics.RenderAPI");
 #ifdef WITH_VULKAN
-
-TEST_F(OptionsManagerOverride, RenderAPIOverrideRoundTrips)
-{
-	auto* opt = OptionsManager::instance()->getOptionByKey("Graphics.RenderAPI");
 	ASSERT_NE(opt, nullptr);
-	auto* typedOpt = static_cast<const Option<GraphicsAPI>*>(opt);
-
-	// Exactly the value built in cmdline.cpp's -vulkan handling.
-	OptionsManager::instance()->setOverride("Graphics.RenderAPI",
-		std::unique_ptr<json_t>(json_integer(static_cast<int>(GraphicsAPI::Vulkan))), "-vulkan");
-
-	ASSERT_EQ(typedOpt->getValue(), GraphicsAPI::Vulkan);
-	ASSERT_EQ(gr_get_configured_render_api(), GraphicsAPI::Vulkan);
-}
-
-TEST_F(OptionsManagerOverride, RenderAPIMenuInitPathDoesNotThrow)
-{
-	// Unlike VSync/Shadows/etc, RenderAPI's display function is plain text (no XSTR()), so -- unlike those --
-	// it's safe to exercise the exact calls ingame_options_init() makes when building the options menu
-	// (getValidValues() for the dropdown entries, getCurrentValueDescription() for the current selection),
-	// giving at least some coverage of the menu-construction path itself, not just the deserializer.
-	auto* opt = OptionsManager::instance()->getOptionByKey("Graphics.RenderAPI");
-	ASSERT_NE(opt, nullptr);
-	ASSERT_EQ(opt->getType(), OptionType::Selection);
-	ASSERT_EQ(opt->getValidValues().size(), 2u);
-
-	OptionsManager::instance()->setOverride("Graphics.RenderAPI",
-		std::unique_ptr<json_t>(json_integer(static_cast<int>(GraphicsAPI::OpenGL))), "-opengl");
-	ASSERT_EQ(opt->getCurrentValueDescription().display, "OpenGL");
-
-	OptionsManager::instance()->setOverride("Graphics.RenderAPI",
-		std::unique_ptr<json_t>(json_integer(static_cast<int>(GraphicsAPI::Vulkan))), "-vulkan");
-	ASSERT_EQ(opt->getCurrentValueDescription().display, "Vulkan");
-}
-
-#else
-
-TEST_F(OptionsManagerOverride, RenderAPIIsAbsentWithoutVulkanSupport)
-{
-	ASSERT_EQ(OptionsManager::instance()->getOptionByKey("Graphics.RenderAPI"), nullptr);
-	ASSERT_EQ(gr_get_configured_render_api(), GraphicsAPI::Default);
-}
-
 #endif
+	if (!opt) {
+		EXPECT_EQ(gr_get_configured_render_api(), GraphicsAPI::Default);
+		return;
+	}
+
+	ASSERT_EQ(opt->getType(), OptionType::Selection);
+	const auto values = opt->getValidValues();
+	bool hasOpenGL = false;
+	bool hasVulkan = false;
+	bool hasDirect3D12 = false;
+	for (const auto& value : values) {
+		json_error_t error{};
+		const std::unique_ptr<json_t> encoded(json_loads(value.serialized.c_str(), JSON_DECODE_ANY, &error));
+		ASSERT_TRUE(encoded && json_is_integer(encoded.get()));
+		const auto raw = json_integer_value(encoded.get());
+		const char* flag = nullptr;
+		if (raw == static_cast<int>(GraphicsAPI::OpenGL)) {
+			EXPECT_FALSE(hasOpenGL);
+			hasOpenGL = true;
+			flag = "-opengl";
+			EXPECT_EQ(value.display, "OpenGL");
+		} else if (raw == static_cast<int>(GraphicsAPI::Vulkan)) {
+			EXPECT_FALSE(hasVulkan);
+			hasVulkan = true;
+			flag = "-vulkan";
+			EXPECT_EQ(value.display, "Vulkan");
+		} else if (raw == static_cast<int>(GraphicsAPI::Direct3D12)) {
+			EXPECT_FALSE(hasDirect3D12);
+			hasDirect3D12 = true;
+			flag = "-dx12";
+			EXPECT_EQ(value.display, "Direct3D 12 (experimental)");
+		} else {
+			FAIL() << "Unexpected serialized renderer " << raw;
+		}
+		mgr->clearOverrides();
+		mgr->setConfigValue("Graphics.RenderAPI", std::unique_ptr<json_t>(json_integer(raw)));
+		EXPECT_EQ(gr_get_configured_render_api(), static_cast<GraphicsAPI>(raw));
+		EXPECT_EQ(opt->getCurrentValueDescription().display, value.display);
+		mgr->setOverride("Graphics.RenderAPI", std::unique_ptr<json_t>(json_integer(raw)), flag);
+		EXPECT_EQ(gr_get_configured_render_api(), static_cast<GraphicsAPI>(raw));
+		EXPECT_EQ(opt->getCurrentValueDescription().display, value.display);
+	}
+
+#ifdef WITH_OPENGL
+	EXPECT_TRUE(hasOpenGL);
+#else
+	EXPECT_FALSE(hasOpenGL);
+#endif
+#ifdef WITH_VULKAN
+	EXPECT_TRUE(hasVulkan);
+#else
+	EXPECT_FALSE(hasVulkan);
+	EXPECT_TRUE(hasDirect3D12); // Without Vulkan only the validation build registers this option.
+#endif
+}
+
+TEST_F(OptionsManagerOverride, UnavailableSavedRendererUsesDefaultWithoutRewritingValue)
+{
+	constexpr auto key = "Graphics.RenderAPI";
+	auto* mgr = OptionsManager::instance();
+	auto* opt = mgr->getOptionByKey(key);
+	if (!opt) {
+		EXPECT_EQ(gr_get_configured_render_api(), GraphicsAPI::Default);
+		return;
+	}
+	const auto* typed = static_cast<const Option<GraphicsAPI>*>(opt);
+	const auto defaultRenderer = typed->getDefaultValueFunc()();
+	EXPECT_NE(defaultRenderer, GraphicsAPI::Direct3D12);
+
+	const auto allowed = opt->getValidValues();
+	const auto checkUnavailable = [&](int raw) {
+		mgr->setConfigValue(key, std::unique_ptr<json_t>(json_integer(raw)));
+		EXPECT_EQ(gr_get_configured_render_api(), defaultRenderer);
+		const auto stored = mgr->getValueFromConfig(key);
+		ASSERT_TRUE(stored.has_value() && json_is_integer(stored->get()));
+		EXPECT_EQ(json_integer_value(stored->get()), raw);
+	};
+	checkUnavailable(999);
+	if (std::none_of(allowed.begin(), allowed.end(), [](const auto& value) {
+			return value.display == "Direct3D 12 (experimental)";
+		})) {
+		checkUnavailable(static_cast<int>(GraphicsAPI::Direct3D12));
+	}
+}
 
 TEST_F(OptionsManagerOverride, FlagsetOverrideRoundTrips)
 {

@@ -204,10 +204,11 @@ D3D12_TEXTURE_ADDRESS_MODE samplerAddress(const material& state)
 } // namespace
 
 DefaultMaterialPass::DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
-	ShaderFamily family)
+	ShaderFamily family, D3D12_SHADER_BYTECODE hudPixel)
 	: _device(device), _layout(device, family == ShaderFamily::BatchedSpritesLayer ? LayeredRegisters : Registers,
 		  family == ShaderFamily::BatchedSpritesLayer ? std::size(LayeredRegisters) : std::size(Registers)), _family(family),
-	  _vertex(shaderBytes(vertex)), _pixel(shaderBytes(pixel))
+	  _vertex(shaderBytes(vertex)), _pixel(shaderBytes(pixel)),
+	  _hudPixel(hudPixel.BytecodeLength ? shaderBytes(hudPixel) : std::vector<std::uint8_t>{})
 {
 	requireStockShaderSupport(device);
 }
@@ -217,7 +218,8 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
 	state.pRootSignature = _layout.signature();
 	state.VS = {_vertex.data(), _vertex.size()};
-	state.PS = {_pixel.data(), _pixel.size()};
+	const auto& pixel = target.hudCoverage.ptr ? _hudPixel : _pixel;
+	state.PS = {pixel.data(), pixel.size()};
 	state.InputLayout = {ia.elements.data(), static_cast<UINT>(ia.elements.size())};
 	state.PrimitiveTopologyType = topologyType(draw.topology);
 	switch (draw.state.get_fill_mode()) {
@@ -240,6 +242,12 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	state.BlendState.RenderTarget[0] = blend(draw.state, target.preserveCoverageAlpha, draw.colorWritesEnabled);
 	state.NumRenderTargets = 1;
 	state.RTVFormats[0] = target.colorFormat;
+	if (target.hudCoverage.ptr) {
+		state.NumRenderTargets = 2;
+		state.RTVFormats[1] = target.colorFormat;
+		state.BlendState.IndependentBlendEnable = TRUE;
+		state.BlendState.RenderTarget[1] = blend(draw.state, true, draw.colorWritesEnabled);
+	}
 	state.DSVFormat = target.depthFormat;
 	state.SampleMask = std::numeric_limits<UINT>::max();
 	state.SampleDesc.Count = 1;
@@ -251,7 +259,7 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 		state.PrimitiveTopologyType, state.RasterizerState.FillMode, state.RasterizerState.CullMode,
 		state.RasterizerState.FrontCounterClockwise, state.RasterizerState.DepthBias,
 		bias < 0,
-		target.colorFormat, target.depthFormat, b.BlendEnable,
+		target.colorFormat, target.depthFormat, state.NumRenderTargets, b.BlendEnable,
 		b.SrcBlend, b.DestBlend, b.SrcBlendAlpha, b.DestBlendAlpha, b.RenderTargetWriteMask,
 		d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask, d.StencilWriteMask,
 		f.StencilFunc, f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp,
@@ -269,6 +277,31 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	check(_device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(compiled.GetAddressOf())),
 		"Create shared stock primitive D3D12 pipeline");
 	return _pipelines.emplace(std::move(key), std::move(compiled)).first->second.Get();
+}
+
+bool DefaultMaterialPass::prepareHudCoverage(const Target& target, const Request& draw) noexcept
+{
+	const auto mode = draw.state.get_blend_mode();
+	const auto& mask = draw.state.get_color_mask();
+	// Only layout-identical ordinary HUD source-over draws can be retained.
+	// Reject auxiliary coverage without touching the original draw on any
+	// bad state or optional MRT pipeline creation failure.
+	if (!target.hudCoverage.ptr || _hudPixel.empty() || _family != ShaderFamily::Default ||
+		target.hdr || target.flipClipY || target.colorFormat != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+		draw.state.get_depth_mode() != ZBUFFER_TYPE_NONE || draw.state.is_stencil_enabled() ||
+		draw.globalStencilMode != GR_STENCIL_NONE || !draw.colorWritesEnabled || !mask.x || !mask.y || !mask.z || !mask.w ||
+		draw.state.get_clip_plane().enabled || draw.state.has_buffer_blend_modes() ||
+		draw.state.get_texture_map(TM_BASE_TYPE) < 0 || draw.state.get_texture_type() != TCACHE_TYPE_AABITMAP ||
+		(mode != ALPHA_BLEND_ALPHA_BLEND_ALPHA && mode != ALPHA_BLEND_PREMULTIPLIED)) {
+		return false;
+	}
+	try {
+		const auto ia = describeInput(draw.layout, (1u << VATTRIB_POSITION) | (1u << VATTRIB_COLOR) |
+			(1u << VATTRIB_TEXCOORD));
+		return pipeline(ia, target, draw) != nullptr;
+	} catch (...) {
+		return false;
+	}
 }
 
 void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buffers, FrameUpload& upload,
@@ -348,6 +381,15 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	default:
 		throw std::invalid_argument("Unknown clip-depth convention for engine primitive");
 	}
+	if (target.rasterJitterUv[0] != 0 || target.rasterJitterUv[1] != 0) {
+		// Ordinary targets keep their original shared projection. Only
+		// the approved static sky draw gets the stock FSR world jitter.
+		for (std::size_t column = 0; column < 4; ++column) {
+			auto* position = matrices.projMatrix.a1d + column * 4;
+			position[0] += 2 * target.rasterJitterUv[0] * position[3];
+			position[1] -= 2 * target.rasterJitterUv[1] * position[3];
+		}
+	}
 	const auto viewProj = upload.uploadConstants(&matrices, sizeof(matrices));
 	upload.retain(draw.texture.resource());
 	const auto tables = _layout.reserve(descriptors);
@@ -372,7 +414,12 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(pso);
-	list->OMSetRenderTargets(1, &target.color, FALSE, target.depth.ptr ? &target.depth : nullptr);
+	if (target.hudCoverage.ptr) {
+		const D3D12_CPU_DESCRIPTOR_HANDLE color[] = {target.color, target.hudCoverage};
+		list->OMSetRenderTargets(2, color, FALSE, target.depth.ptr ? &target.depth : nullptr);
+	} else {
+		list->OMSetRenderTargets(1, &target.color, FALSE, target.depth.ptr ? &target.depth : nullptr);
+	}
 	const auto stencilReference = draw.state.is_stencil_enabled()
 		? static_cast<UINT>(draw.state.get_stencil_func().ref & 0xff)
 		: draw.globalStencilMode == GR_STENCIL_NONE ? 0u : 1u;

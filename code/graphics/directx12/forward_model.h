@@ -2,6 +2,7 @@
 
 #include "shader_layout.h"
 #include "shadow_cascades.h"
+#include "raytracing_build.h"
 #include "texture_upload.h"
 
 namespace graphics::directx12 {
@@ -46,12 +47,17 @@ public:
 		bool slopeDepthBias = false;
 		bool dynamicMaterial = false;
 		bool rasterShadows = false;
+		bool rayShadows = false; // Explicit first-sun world forward ray-query variant.
+		bool geometryMotion = false; // Requires an audited MRT motion shader and active scene.
+		UINT samples = 1; // Multisampling is staged only for opaque deferred G-buffer draws.
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
 		D3D12_VIEWPORT viewport;
 		D3D12_RECT scissor;
 		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, ExtraGBufferTargets> gBuffer{};
+		D3D12_CPU_DESCRIPTOR_HANDLE motion{};
+		UINT samples = 1;
 	};
 
 	ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
@@ -75,6 +81,14 @@ public:
 		FrameUpload::Slice constants;
 		ShadowCascades::SampledDepth depth;
 	};
+	struct RayScene {
+		RayTracingBuild::QueryLease query;
+		std::array<float, 3> viewOrigin;
+	};
+	struct RayShadow {
+		FrameUpload::Slice constants;
+		RayTracingBuild::QueryLease query;
+	};
 	struct SceneSample {
 		ID3D12Resource* image;
 		D3D12_SHADER_RESOURCE_VIEW_DESC view;
@@ -83,7 +97,7 @@ public:
 		const Target& target, const FrameUpload::Slice& constants, const Maps& maps,
 		const D3D12_SAMPLER_DESC& sampler, UINT8 stencilRef = 0, const FrameUpload::Slice* warp = nullptr,
 		const FrameUpload::Slice* transforms = nullptr, const RasterShadow* shadow = nullptr,
-		const SceneSample* scene = nullptr) const;
+		const SceneSample* scene = nullptr, const RayShadow* ray = nullptr) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
@@ -98,6 +112,9 @@ private:
 	bool _ambient;
 	bool _dynamicMaterial;
 	bool _rasterShadows;
+	bool _rayShadows;
+	bool _geometryMotion;
+	UINT _samples;
 };
 
 } // namespace graphics::directx12

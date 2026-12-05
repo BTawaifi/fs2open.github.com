@@ -5456,6 +5456,7 @@ void post_process_mission_props()
 			auto createdProp = prop_id_lookup(obj.instance);
 			if (createdProp != nullptr) {
 				createdProp->fred_layer = propp.fred_layer;
+				createdProp->mission_authored = true;
 			}
 		}
 	}

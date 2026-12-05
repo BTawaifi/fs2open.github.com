@@ -19,13 +19,15 @@ public:
 	explicit DeferredAmbientPass(ID3D12Device* device, bool environment = false);
 	void draw(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 		const SceneTargets::DeferredLightingViews& target, const vec3d& ambientRgb, float nearPlane,
-		const DeferredEnvironment* environment = nullptr) const;
+		const DeferredEnvironment* environment = nullptr, const SceneTargets::SampledColor* rayAo = nullptr) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	bool _environment;
 	ShaderLayout _layout;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> _pipeline;
+	mutable std::unique_ptr<ShaderLayout> _aoLayout;
+	mutable Microsoft::WRL::ComPtr<ID3D12PipelineState> _aoPipeline;
 };
 
 } // namespace graphics::directx12

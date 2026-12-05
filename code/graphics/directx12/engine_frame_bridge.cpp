@@ -1,4 +1,5 @@
 #include "engine_frame_bridge.h"
+#include "temporal_motion_resolve.h"
 #include "engine_debug_groups.h"
 #include "engine_batched_sprites.h"
 #include "engine_direct_lens.h"
@@ -21,12 +22,15 @@
 #include "deferred_directional_pass.h"
 #include "engine_rocket_ui.h"
 #include "shader_pack.h"
+#include "stock_smaa.h"
 
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
 #include "globalincs/systemvars.h"
 #include "lighting/lighting.h"
 #include "graphics/matrix.h"
+#include "graphics/openxr.h"
+#include "graphics/post_processing.h"
 #include "globalincs/systemvars.h"
 #include "graphics/shadows.h"
 #include "mod_table/mod_table.h"
@@ -37,7 +41,9 @@
 #include "osapi/osapi.h"
 #include "pngutils/pngutils.h"
 #include "render/batching.h"
+#include "render/3d.h"
 #include "ship/alcubierre_render.h"
+#include "starfield/starfield.h"
 
 #include <algorithm>
 #include <exception>
@@ -49,6 +55,7 @@ extern float Gr_gamma;
 extern bool gr_htl_projection_matrix_set;
 
 extern float flFrametime;
+extern float flRealframetime;
 
 namespace graphics::directx12 {
 namespace {
@@ -217,17 +224,103 @@ private:
 };
 
 EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options)
-	: _dispatch(dispatch), _options(std::move(options)), _viewport(window, _options.warp, _options.debug)
+	: _dispatch(dispatch), _options(std::move(options)), _viewport(window, _options.warp, _options.debug, _options.hdr10,
+		_options.modelMotion ? _options.modelMotion->sceneScale : SceneRenderScale{}, _options.fixedSceneExtent,
+		_options.privateFsr && _options.privateFsr->stockNativeFallback)
 {
+	if (_options.nativeResolutionHud && (!_options.fixedSceneExtent || openxr_enabled())) {
+		throw std::invalid_argument("D3D12 native-resolution HUD needs fixed-world mono desktop composition");
+	}
+	if (_options.fixedSceneExtent && (!_options.stockDesktopProfile || _options.privateFsr || _options.modelMotion)) {
+		throw std::invalid_argument("D3D12 fixed world extent needs the stock desktop profile without private temporal rendering");
+	}
+	if ((_options.privateSmaaDesktopRequest && (!_options.stockDesktopProfile || !_options.privateSmaa)) ||
+		(_options.privateSmaa && ((_options.stockDesktopProfile && !_options.privateSmaaDesktopRequest) ||
+			_options.antiAliasing || openxr_enabled() || !privateSmaaShaders(*_options.privateSmaa) ||
+			!stockSmaaLookupAssetsValid()))) {
+		throw std::invalid_argument("Private DX12 SMAA needs the explicit mono validation request, audited shaders and stock lookup textures");
+	}
+	if (_options.hdr10) {
+		// DXGI negotiation is lazy for SDR. The explicit hardware HDR test
+		// must negotiate before the desktop owner changes stock global state.
+		SwapChain::Recording validation{};
+		if (!_viewport.beginFrame(validation)) {
+			throw std::runtime_error("D3D12 HDR10 validation needs a visible drawable on an HDR-enabled display");
+		}
+		const auto hdrActive = _viewport.hdr10Active();
+		_viewport.discardFrame();
+		if (!hdrActive) {
+			throw std::runtime_error("D3D12 HDR10 validation could not negotiate HDR on the current display");
+		}
+	}
+	if (_options.modelMotion) {
+		const auto& m = *_options.modelMotion;
+		if (&_dispatch != &gr_screen || (!m.record && !_options.privateFsr) || !m.forward.ordinary || !m.forward.batched ||
+			!m.forward.hull || !m.forward.batchedHull ||
+			(_options.stockForwardCsm && (!m.forward.csm || !m.forward.batchedCsm)) ||
+			(_options.deferredAmbient && (!m.deferred.ordinary || !m.deferred.batched))) {
+			throw std::invalid_argument("DX12 private model-motion diagnostic needs the global scene and audited shader pairs");
+		}
+	}
+
+	const bool mixedStockFsr = privateStockFsrMission() && _options.privateFsr->stockNativeFallback;
+	const bool deferredStockFsr = privateStockFsrMission() && _options.privateFsr->stockDeferred;
+	if (_options.modelMotion && _options.modelMotion->sceneScale.numerator != _options.modelMotion->sceneScale.denominator &&
+		((_options.stockDesktopProfile && !privateStockFsrMission()) ||
+			(!deferredStockFsr && (_options.deferredAmbient || _options.stockSceneDeferredLights)) ||
+			_options.stockEnvironmentLighting || _options.stockVolumetricNebula || _options.stockShadowCaster ||
+			_options.stockForwardCsm || _options.stockDeferredDirectionalCsm || _options.privateDirectionalRayVisibility ||
+			_options.privatePointRayVisibility || _options.privateRayAmbient ||
+			(!mixedStockFsr && (_options.sharedAlcubierreLayers || _options.adaptiveLensMapDivisor ||
+				_options.adaptiveExactEntry || _options.ordinaryDistortion)) || (_options.softParticles &&
+				(!_options.privateFsr || !_options.privateFsr->temporalParticles)) ||
+			(_options.tablePostEffects && !privateStockFsrMission()))) {
+		throw std::invalid_argument("DX12 scene scaling is limited to private forward model-motion diagnostics and direct lens");
+	}
+
+	if (_options.privateFsr) {
+#ifndef FSO_D3D12_FSR_ADAPTER
+		throw std::invalid_argument("Private DX12 FSR requires an explicitly configured matching AMD DX12 SDK build");
+#else
+		const auto& fsr = *_options.privateFsr;
+		if (!_options.modelMotion || !_options.toneMapping || _options.warp || _options.hdr10 ||
+			(!mixedStockFsr && _options.directLens != static_cast<bool>(fsr.directLensExpected)) ||
+			_options.softParticles != static_cast<bool>(fsr.temporalParticles) ||
+			(fsr.stockMission && (!fsr.temporalParticles || (!_options.tablePostEffects) ||
+				(!mixedStockFsr && _options.directLens))) ||
+			(fsr.stockNativeFallback && (!mixedStockFsr || !_options.stockDesktopProfile || fsr.directLensExpected ||
+				!_options.directLens || !_options.ordinaryDistortion || !_options.sharedAlcubierreLayers ||
+				!_options.adaptiveExactEntry || _options.adaptiveLensMapDivisor != 4)) ||
+			(fsr.stockDeferred && (!deferredStockFsr || !_options.stockDesktopProfile || !_options.stockSceneDeferredLights ||
+				!_options.deferredAmbient || _options.privateStockMsaa)) ||
+			_options.privateSmaa || _options.antiAliasing || _options.bloomIntensity ||
+			!fsr.runtimeDirectory.is_absolute() || !fsr.motionResolve.pShaderBytecode ||
+			!fsr.motionResolve.BytecodeLength ||
+			_options.modelMotion->sceneScale.numerator >= _options.modelMotion->sceneScale.denominator) {
+			throw std::invalid_argument("Private DX12 FSR accepts only hardware scaled opaque model/tonemap fixtures");
+		}
+#endif
+	}
+
 	const auto device = _viewport.device().gpu.Get();
 	if (_options.stockDesktopProfile) {
 		// The DDS header policy is stable from bitmap-manager init to
 		// teardown. Generic fixture profiles retain their existing policy.
 		_desktopDds = EngineBitmaps::queryDdsCapabilities(device);
 	}
+	if (_options.privateStockMsaa) {
+		if (!_options.stockDesktopProfile || !_options.stockSceneDeferredLights || !_options.deferredAmbient ||
+			!_options.toneMapping || Cmdline_msaa_enabled != 0 || _options.modelMotion || _options.privateFsr ||
+			_options.privateSmaa || _options.privateDirectionalRayVisibility || _options.privatePointRayVisibility ||
+			_options.privateRayAmbient || openxr_enabled()) {
+			throw std::invalid_argument(
+				"Private DX12 MSAA requires stock mono deferred world rendering without normal MSAA, motion, FSR, SMAA or DXR shadows");
+		}
+		_stockMsaa = std::make_unique<StockMsaaResolve>(device, *_options.privateStockMsaa);
+	}
 	const auto primitive = requireShader(StockShader::DefaultMaterial);
 	_primitives = std::make_unique<EnginePrimitives>(device, primitive.vertex, primitive.pixel,
-		[this](bool needsDepthStencil) { return primitiveTarget(needsDepthStencil); });
+		[this](bool needsDepthStencil) { return primitiveTarget(needsDepthStencil, false, stars_drawing_private_temporal_bitmap()); });
 	_shieldImpact = std::make_unique<EngineShieldImpact>(device, _primitives->buffers(), _primitives->bitmaps());
 	_batchedSprites = std::make_unique<EngineBatchedSprites>(device, _primitives->buffers(), _primitives->bitmaps());
 	_rocketUI = std::make_unique<EngineRocketUI>(device, _primitives->buffers(), _primitives->bitmaps());
@@ -252,6 +345,61 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 	if (_options.stockDeferredDirectionalCsm) {
 		requireShader(StockShader::DeferredDirectionalCsm);
 	}
+	if (_options.privateTubeRayReceiver) {
+		if (!_options.privatePointRayVisibility) {
+			throw std::invalid_argument("DX12 private tube visibility requires the audited local-light ray pipeline");
+		}
+		requireShader(StockShader::DeferredTubeRayVisibility);
+	}
+	if (_options.privateConeRayReceiver) {
+		if (!_options.privatePointRayVisibility) {
+			throw std::invalid_argument("DX12 private cone visibility requires the audited local-light ray pipeline");
+		}
+		requireShader(StockShader::DeferredConeRayVisibility);
+	}
+	if (_options.privatePointRayVisibility) {
+		if (!_options.privateDirectionalRayVisibility || !_options.privatePointRayVisibility->pShaderBytecode ||
+			!_options.privatePointRayVisibility->BytecodeLength) {
+			throw std::invalid_argument("DX12 private point ray shadows require a prepared native ray scene and point visibility shader");
+		}
+		requireShader(StockShader::DeferredPointRayVisibility);
+	}
+	if (_options.privateForwardRayReceiver) {
+		if (!_options.privateDirectionalRayVisibility || !_options.stockForwardCsm) {
+			throw std::invalid_argument("DX12 private forward rays require the current native ray scene and raster fallback");
+		}
+		requireShader(StockShader::ForwardDynamicRay);
+		requireShader(StockShader::ForwardDynamicRayBatched);
+	}
+	if (_options.privateRayAmbient) {
+		const auto& ao = *_options.privateRayAmbient;
+		if (!ao.shader.pShaderBytecode || !ao.shader.BytecodeLength ||
+			ao.samples < 1 || ao.samples > 16) {
+			throw std::invalid_argument("DX12 private ambient occlusion requires the audited native DXR scene and sample count");
+		}
+		requireShader(StockShader::DeferredAmbientRayAo);
+		if (_options.stockEnvironmentLighting) {
+			requireShader(StockShader::DeferredAmbientEnvironmentRayAo);
+		}
+	}
+	if (_options.privateDirectionalRayVisibility || _options.privateRayAmbient) {
+		if (_options.warp || !_options.stockSceneDeferredLights || !_options.deferredAmbient) {
+			throw std::invalid_argument("DX12 private ray tracing needs the hardware stock deferred path");
+		}
+		const auto sun = _options.privateDirectionalRayVisibility.value_or(D3D12_SHADER_BYTECODE{});
+		if (_options.privateDirectionalRayVisibility) {
+			if (!sun.pShaderBytecode || !sun.BytecodeLength) {
+				throw std::invalid_argument("DX12 private directional ray shadows need visibility bytecode");
+			}
+			requireShader(StockShader::DeferredDirectionalRayVisibility);
+		}
+		_directionalRayShadows = std::make_unique<EngineDirectionalRayShadows>(_viewport, _primitives->buffers(),
+			sun.pShaderBytecode, sun.BytecodeLength,
+			_options.privatePointRayVisibility.value_or(D3D12_SHADER_BYTECODE{}), _options.privateConeRayReceiver,
+			_options.privateTubeRayReceiver,
+			_options.privateRayAmbient ? _options.privateRayAmbient->shader : D3D12_SHADER_BYTECODE{},
+			_options.privateRayAmbient ? _options.privateRayAmbient->samples : 0);
+	}
 	_models = std::make_unique<EngineForwardModels>(device, _primitives->buffers(), _primitives->uniforms(),
 		_primitives->bitmaps(), modelShader(StockShader::ForwardDiffuse), modelShader(StockShader::ForwardDiffuseHdr),
 		modelShader(StockShader::ForwardLit), modelShader(StockShader::ForwardLitHdr),
@@ -266,12 +414,14 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 				return ForwardModel::SceneSample{source->image, source->view};
 			}
 			return std::nullopt;
-		});
+		}, _options.modelMotion ? &_options.modelMotion->forward : nullptr);
 	if (_options.tablePostEffects) {
 		const auto shaders = requireShader(StockShader::TablePostEffects);
+		_tableEffects = std::make_unique<EnginePostEffects>(static_cast<bool>(_options.bloomIntensity), true);
 		_tableEffectsPass = std::make_unique<FullscreenPass>(device, CompositionTarget::Format,
-			sizeof(EnginePostEffects::Payload), shaders.vertex, shaders.pixel);
-		_tableEffects = std::make_unique<EnginePostEffects>(static_cast<bool>(_options.bloomIntensity));
+			sizeof(EnginePostEffects::Payload), shaders.vertex, _tableEffects->pixelShader(shaders.pixel));
+		const auto shafts = requireShader(StockShader::StockLightshafts);
+		_lightshafts = std::make_unique<EngineLightshafts>(device, CompositionTarget::Format, shafts.vertex, shafts.pixel);
 	}
 	if (_options.directLens) {
 		_directLens = std::make_unique<EngineDirectLens>(device, _primitives->buffers(), _primitives->bitmaps());
@@ -306,14 +456,16 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		_imgui = std::make_unique<EngineImGui>(_viewport.device(), window);
 	}
 	if (_options.softParticles) {
-		_particles = std::make_unique<EngineParticles>(device, _primitives->buffers(), _primitives->bitmaps());
+		_particles = std::make_unique<EngineParticles>(device, _primitives->buffers(), _primitives->bitmaps(),
+			_options.privateFsr ? _options.privateFsr->temporalParticles : StockShaderPair{});
 	}
 	if (_options.stockEnvironmentLighting && (!_options.stockSceneDeferredLights || !_options.deferredAmbient)) {
 		throw std::invalid_argument("D3D12 environment lighting requires the stock deferred path");
 	}
 	if (_options.deferredAmbient) {
 		_deferredModels = std::make_unique<EngineDeferredModels>(device, _primitives->buffers(),
-			_primitives->uniforms(), _primitives->bitmaps(), *_modelTransforms);
+			_primitives->uniforms(), _primitives->bitmaps(), *_modelTransforms,
+			_options.modelMotion ? &_options.modelMotion->deferred : nullptr);
 		_decals = std::make_unique<EngineDecals>(device, _primitives->buffers(), _primitives->uniforms(), _primitives->bitmaps());
 		_deferredAmbient = std::make_unique<DeferredAmbientPass>(device);
 		if (_options.stockVolumetricNebula) {
@@ -479,13 +631,28 @@ void EngineFrameBridge::install()
 	_restore.emplace_back([deferred = Deferred_lighting] { Deferred_lighting = deferred; });
 	Deferred_lighting = false;
 	_primitives->install(_dispatch);
+	if (_stockMsaa) {
+		auto stencil = std::move(_dispatch.gf_stencil_set);
+		_dispatch.gf_stencil_set = [this, stencil = std::move(stencil)](int mode) {
+			if (_msaaDeferredPending && mode != GR_STENCIL_NONE) {
+				throw std::logic_error("Private DX12 MSAA does not resolve world stencil writes");
+			}
+			return stencil(mode);
+		};
+	}
 	// The normal mission loader resets effects even with no table manager.
 	_dispatch.gf_post_process_set_effect = [this](const char* name, int value, const vec3d* rgb) {
+		if (privateStockFsrMission() && _privateFsrRaster) {
+			throw std::logic_error("Cannot mutate table effects during the private stock DX12 FSR world pass");
+		}
 		if (_tableEffects) {
 			_tableEffects->setEffect(name, value, rgb);
 		}
 	};
 	_dispatch.gf_post_process_set_defaults = [this] {
+		if (privateStockFsrMission() && _privateFsrRaster) {
+			throw std::logic_error("Cannot reset table effects during the private stock DX12 FSR world pass");
+		}
 		if (_tableEffects) {
 			_tableEffects->setDefaults();
 		}
@@ -585,6 +752,9 @@ void EngineFrameBridge::install()
 		if (!material || !layout) {
 			throw std::invalid_argument("D3D12 Rocket UI requires material and layout");
 		}
+		if (usesScaledWorld() && !_bitmapTarget) {
+			throw std::logic_error("DX12 UI/movie pass is not a scaled-world draw route");
+		}
 		const auto stencil = _primitives->stencilMode();
 		const auto draw = primitiveTarget(stencil != GR_STENCIL_NONE || material->is_stencil_enabled());
 		if (draw) {
@@ -602,10 +772,15 @@ void EngineFrameBridge::install()
 		if (!material || !layout || _bitmapTarget) {
 			throw std::invalid_argument("D3D12 NanoVG requires a material, layout and onscreen target");
 		}
-		// The NanoVG uniform block carries its own scissor.
+		if (usesScaledWorld() && !_options.fixedSceneExtent && !_bitmapTarget) {
+			throw std::logic_error("DX12 NanoVG is not a temporally scaled world draw route");
+		}
+		// The stock starfield uses NanoVG in the open world pass. The
+		// uniform scissor is logical; map it to the actual selected target.
 		if (const auto draw = primitiveTarget(material->is_stencil_enabled(), true)) {
-			_nanoVG->draw(*draw, *material, type, *layout, first, count, buffer, draw->recording.width,
-				draw->recording.height, _primitives->colorWritesEnabled());
+			const auto [width, height] = activeDrawExtent();
+			_nanoVG->draw(*draw, *material, type, *layout, first, count, buffer, width, height,
+				_primitives->colorWritesEnabled());
 		}
 	};
 	_dispatch.gf_render_movie = [this](movie_material* material, primitive_type type, vertex_layout* layout,
@@ -615,6 +790,9 @@ void EngineFrameBridge::install()
 		}
 		if (!material || !layout || _bitmapTarget || _primitives->stencilMode() != GR_STENCIL_NONE) {
 			throw std::invalid_argument("D3D12 movie draw requires stock onscreen, non-stencil state");
+		}
+		if (usesScaledWorld() && !_bitmapTarget) {
+			throw std::logic_error("DX12 UI/movie pass is not a scaled-world draw route");
 		}
 		if (const auto draw = primitiveTarget(false)) {
 			_movies->draw(*draw, *material, type, *layout, count, buffer, offset, _dispatch.max_w, _dispatch.max_h,
@@ -646,6 +824,9 @@ void EngineFrameBridge::install()
 	_dispatch.gf_bm_set_render_target = [this](int handle, int face) { return setBitmapTarget(handle, face); };
 	_dispatch.gf_post_process_save_zbuffer = [this] {
 		if (_phase == Phase::Scene && !_bitmapTarget && !_skipped) {
+			if (_privateFsrRaster && privateStockFsrMission()) {
+				throw std::logic_error("Private stock DX12 FSR rejected a cockpit after temporal raster began");
+			}
 			_viewport.beginCockpitDepth();
 			// Preserve the stock save-depth contract without clearing the
 			// world attachment that must be restored afterward.
@@ -728,6 +909,9 @@ void EngineFrameBridge::install()
 	// lens snapshots are only needed when shared batching queues a bubble.
 	_dispatch.gf_copy_effect_texture = [this](EffectSnapshotMode mode) {
 		if (_phase == Phase::Scene && !_skipped && !_bitmapTarget) {
+			if (_privateFsrRaster && privateStockFsrMission()) {
+				throw std::logic_error("Private stock DX12 FSR rejected a distortion snapshot after temporal raster began");
+			}
 			_adaptiveBubble = nullptr;
 			_adaptiveReady = false;
 			_entryReady = false;
@@ -748,6 +932,9 @@ void EngineFrameBridge::install()
 	if (_options.sharedAlcubierreLayers) {
 		_dispatch.gf_alcubierre_prepare_entry = [this](int slot, distortion_material* material, vertex_layout* layout,
 			gr_buffer_handle buffer) {
+			if (_privateFsrRaster && privateStockFsrMission()) {
+				throw std::logic_error("Private stock DX12 FSR rejected Alcubierre preparation after temporal raster began");
+			}
 			return material && layout && prepareNativeEntry(slot, *material, *layout, buffer);
 		};
 	}
@@ -759,6 +946,14 @@ void EngineFrameBridge::install()
 			}
 			if (_skipped) {
 				return;
+			}
+			if (_privateFsrRaster && (privateStockFsrMission() || material->get_warp_bubble())) {
+				// This would combine warped color with pre-lens world
+				// history. It is too late to switch to the unjittered route.
+				try { discardFrame(); } catch (...) {}
+				throw std::logic_error(privateStockFsrMission()
+					? "Private stock DX12 FSR rejected late distortion after temporal raster began"
+					: "Private DX12 FSR rejected an undeclared direct lens after raster jitter");
 			}
 			const auto views = _viewport.activeSceneGeometry();
 			const auto snapshot = material->get_warp_bubble()
@@ -869,17 +1064,38 @@ void EngineFrameBridge::install()
 			}
 			const auto views = _viewport.activeSceneGeometry().value();
 			const auto entry = material->get_layer_filter() ? nativeEntryLayer(material->get_layer_map()) : std::nullopt;
-			const auto sampled = _viewport.beginParticleDepth(!gr_scene_depth_has_forward_hulls);
 			try {
-				_particles->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
-					views, clip(views.width, views.height),
-					_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL, _sceneTone.has_value(),
-					sampled, *material, type, *layout, first, count, buffer, entry ? &*entry : nullptr);
-			} catch (...) {
+				std::optional<EngineParticles::TemporalCoverage> coverage;
+				if (_privateFsrRaster) {
+					const auto blend = material->get_blend_mode();
+					if (!_fsrModelDrawn || material->get_layer_filter() ||
+						(blend != ALPHA_BLEND_ALPHA_BLEND_ALPHA && blend != ALPHA_BLEND_ADDITIVE)) {
+						throw std::logic_error("Private temporal particles require a finished opaque model pass and supported unlayered blend");
+					}
+					coverage = EngineParticles::TemporalCoverage{_viewport.beginTemporalParticles(),
+						_privateFsrRaster->jitterU, _privateFsrRaster->jitterV};
+					_privateParticlePhase = true;
+				}
+				const auto sampled = _viewport.beginParticleDepth(!coverage && !gr_scene_depth_has_forward_hulls);
+				try {
+					_particles->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+						views, clip(views.width, views.height),
+						_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL, _sceneTone.has_value(),
+						sampled, *material, type, *layout, first, count, buffer, entry ? &*entry : nullptr,
+						coverage ? &*coverage : nullptr);
+				} catch (...) {
+					_viewport.endParticleDepth();
+					throw;
+				}
 				_viewport.endParticleDepth();
+			} catch (...) {
+				if (_privateFsrRaster) {
+					const auto failure = std::current_exception();
+					try { discardFrame(); } catch (...) {}
+					std::rethrow_exception(failure);
+				}
 				throw;
 			}
-			_viewport.endParticleDepth();
 		};
 	}
 	_dispatch.gf_clear = [this] { clearColor(); };
@@ -902,6 +1118,9 @@ void EngineFrameBridge::install()
 	};
 	_dispatch.gf_zbuffer_clear = [this](int enable) { clearDepth(enable); };
 	_dispatch.gf_stencil_clear = [this] {
+		if (_msaaDeferredPending) {
+			throw std::logic_error("Private DX12 MSAA does not resolve world stencil clears");
+		}
 		if (!acquire()) {
 			return;
 		}
@@ -949,12 +1168,15 @@ void EngineFrameBridge::installDeferred()
 {
 	// Native projected decals do not imply general instancing/independent blend.
 	_dispatch.gf_projected_decals_capable = [this] {
-		return _decals && _options.stockSceneDeferredLights && light_deferred_enabled() &&
-			(_phase != Phase::Scene || _sceneTone.has_value());
+		return _decals && !_msaaDeferredPending && _options.stockSceneDeferredLights && light_deferred_enabled() &&
+			(_phase != Phase::Scene || sceneHasDeferredEncoding());
 	};
 	_dispatch.gf_start_decal_pass = [this] {
-		if (!_deferredGeometry || _drawingDecals || _phase != Phase::Scene || _bitmapTarget) {
-			throw std::logic_error("D3D12 projected decals require active G-buffer geometry");
+		if (_privateFsrRaster && privateStockFsrMission()) {
+			throw std::logic_error("Private temporal DX12 G-buffer does not support active projected decals");
+		}
+		if (_msaaDeferredPending || !_deferredGeometry || _drawingDecals || _phase != Phase::Scene || _bitmapTarget) {
+			throw std::logic_error("D3D12 projected decals require active single-sample or resolved G-buffer geometry");
 		}
 		if (!_skipped) {
 			_viewport.beginDecals();
@@ -986,7 +1208,7 @@ void EngineFrameBridge::installDeferred()
 	};
 	const auto stockDeferredDisabled = [this] {
 		return _options.stockSceneDeferredLights &&
-			(!light_deferred_enabled() || (!_skipped && !_sceneTone));
+			(!light_deferred_enabled() || (!_skipped && !sceneHasDeferredEncoding()));
 	};
 	_dispatch.gf_deferred_lighting_begin = [this, stockDeferredDisabled](bool clearNonColor) {
 		if (_shadowWriting || _shadowViewState) {
@@ -995,11 +1217,31 @@ void EngineFrameBridge::installDeferred()
 		if (stockDeferredDisabled()) {
 			return;
 		}
-		if (_phase != Phase::Scene || _bitmapTarget || (!_skipped && !_sceneTone) || _deferredGeometry || _deferredLightViews) {
-			throw std::logic_error("D3D12 private deferred geometry requires a fresh HDR scene");
+		if (_phase != Phase::Scene || _bitmapTarget || (!_skipped && !sceneHasDeferredEncoding()) ||
+			_deferredGeometry || _deferredLightViews || (_privateFsrRaster &&
+				(!privateStockFsrMission() || !_options.privateFsr->stockDeferred || _fsrDeferredResolved ||
+					_viewport.cockpitDepthActive()))) {
+			throw std::logic_error("D3D12 private deferred geometry requires a fresh stock scene");
 		}
 		if (!_skipped) {
-			_viewport.beginDeferredGeometry(clearNonColor);
+			// Sun lights exist now (the stock stars were already queued).
+			// Capture caster space once with the normal world camera; the
+			// later cockpit G-buffer is intentionally camera-local.
+			if (_directionalRayShadows && !_preparedRayCasters.has_value() && Lighting_mode == lighting_mode::NORMAL) {
+				_preparedRayCasters = _directionalRayShadows->prepareCasters();
+			}
+			// Cockpit uses its existing single-sample depth scope after
+			// the world is resolved. No-post/override world paths also
+			// stay on their original single-sample encoding.
+			if (_stockMsaa && _sceneTone && !_viewport.cockpitDepthActive()) {
+				if (openxr_enabled() || _primitives->stencilMode() != GR_STENCIL_NONE) {
+					throw std::logic_error("Private DX12 MSAA world pass needs mono raster without stencil");
+				}
+				_viewport.beginMsaaDeferredGeometry(*_stockMsaa);
+				_msaaDeferredPending = true;
+			} else {
+				_viewport.beginDeferredGeometry(clearNonColor);
+			}
 		}
 		_deferredGeometry = true;
 		Deferred_lighting = true; // Stock model setup reads this while packing material uniforms.
@@ -1009,15 +1251,19 @@ void EngineFrameBridge::installDeferred()
 			return;
 		}
 		if (!_deferredGeometry || Cmdline_msaa_enabled > 0) {
-			throw std::logic_error("D3D12 deferred resolve requires an active single-sample G-buffer");
+			throw std::logic_error("D3D12 deferred resolve requires its active G-buffer and no normal MSAA selection");
+		}
+		if (_msaaDeferredPending) {
+			_viewport.resolveMsaaDeferredGeometry(*_stockMsaa, g3_get_hfov(Proj_fov));
+			_msaaDeferredPending = false;
 		}
 	};
 	_dispatch.gf_deferred_lighting_end = [this, stockDeferredDisabled] {
 		if (!_deferredGeometry && stockDeferredDisabled()) {
 			return;
 		}
-		if (!_deferredGeometry) {
-			throw std::logic_error("D3D12 private deferred geometry is not active");
+		if (!_deferredGeometry || _msaaDeferredPending) {
+			throw std::logic_error("DX12 deferred lighting requires an active G-buffer resolved before the end callback");
 		}
 		if (!_skipped) {
 			_deferredLightViews = _viewport.beginDeferredLighting();
@@ -1033,6 +1279,11 @@ void EngineFrameBridge::installDeferred()
 			throw std::logic_error("D3D12 private deferred lighting has no G-buffer inputs");
 		}
 		if (_options.stockSceneDeferredLights) {
+			if (_privateFsrRaster && (!stockDeferredHasOnlyDirectionalLights() || _fogOverride ||
+				The_mission.flags[Mission::Mission_Flags::Fullneb] ||
+				(The_mission.volumetrics && The_mission.volumetrics->get_enabled()))) {
+				throw std::logic_error("Private temporal DX12 G-buffer requires ambient/directional without fog");
+			}
 			auto& bitmaps = _primitives->bitmaps();
 			auto& upload = _viewport.transientUpload();
 			const auto& frame = *_viewport.activeFrame();
@@ -1045,7 +1296,7 @@ void EngineFrameBridge::installDeferred()
 					{irr.resource(), irr.describeCube()}, gr_env_texture_matrix});
 			}
 			std::optional<DeferredDirectionalShadow> shadow;
-			if (_options.stockDeferredDirectionalCsm && Shadow_quality != ShadowQuality::Disabled &&
+			if (!_options.privateDirectionalRayVisibility && _options.stockDeferredDirectionalCsm && Shadow_quality != ShadowQuality::Disabled &&
 				stockDeferredHasDirectionalLight()) {
 				const auto depth = stockShadowDepth();
 				if (!depth || shadows_use_raytracing()) {
@@ -1058,12 +1309,43 @@ void EngineFrameBridge::installDeferred()
 				shadows_fill_deferred_global_data(global);
 				shadow = DeferredDirectionalShadow::fromStock(*depth, global.inv_view_matrix, payload.cpu, bytes, true);
 			}
+			std::function<void()> directionalOverride;
+			if (_options.privateDirectionalRayVisibility) {
+				directionalOverride = [this] {
+					if (!_preparedRayCasters) {
+						throw std::logic_error("DX12 private directional ray shadows require the current world caster preparation before cockpit lighting");
+					}
+					_directionalRayShadows->drawDirectional(*_preparedRayCasters, *_deferredDirectional,
+						*_deferredLightViews, gr_view_matrix, gr_near_plane);
+				};
+			}
+			PrivatePointDraw pointOverride;
+			if (_options.privatePointRayVisibility) {
+				if (!_preparedRayCasters) {
+					throw std::logic_error("DX12 private point ray shadows require the current world caster preparation");
+				}
+				pointOverride = _directionalRayShadows->pointOverride(*_preparedRayCasters, *_deferredPoint, *_deferredLightViews,
+					gr_view_matrix, gr_near_plane, _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL);
+			}
+			std::optional<SceneTargets::SampledColor> ambientOcclusion;
+			if (_options.privateRayAmbient) {
+				if (!_preparedRayCasters) {
+					throw std::logic_error("DX12 private ambient occlusion requires the current world caster preparation");
+				}
+				ambientOcclusion = _directionalRayShadows->ambientOcclusion(*_preparedRayCasters, *_deferredLightViews,
+					gr_view_matrix, gr_near_plane);
+			}
 			drawStockDeferredLights(frame.commands, _viewport.transientDescriptors(),
 				upload, *_deferredLightViews, environment ? *_deferredEnvironmentAmbient : *_deferredAmbient,
 				*_deferredDirectional, *_deferredPoint, gr_view_matrix, gr_projection_matrix, gr_near_plane,
 				_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL,
-				environment ? &*environment : nullptr, shadow ? &*shadow : nullptr);
+				environment ? &*environment : nullptr, shadow ? &*shadow : nullptr, directionalOverride, pointOverride,
+				ambientOcclusion ? &*ambientOcclusion : nullptr);
 			finishDeferredScene();
+			if (_privateFsrRaster) {
+				_fsrDeferredResolved = true;
+				_fsrModelDrawn = _fsrDeferredModelDrawn;
+			}
 			_deferredLightViews.reset();
 			return;
 		}
@@ -1121,14 +1403,41 @@ void EngineFrameBridge::installDeferred()
 			throw std::invalid_argument("Unsupported D3D12 private G-buffer model state");
 		}
 		const auto views = _viewport.deferredGeometryViews();
+		if (views.motion.ptr && material->get_velocity_output() &&
+			_motionCaptureSerial == gr_scene_camera_capture_serial()) {
+			throw std::logic_error("DX12 deferred velocity requires the current scene camera capture");
+		}
 		const auto vp = drawViewport(views.width, views.height);
 		const auto area = clip(views.width, views.height);
 		if (vp && nonempty(area)) {
+			auto temporal = _privateFsrRaster;
+			if (temporal) {
+				if (gr_scene_camera_capture_serial() - _motionCaptureSerial != 1) {
+					throw std::logic_error("Private temporal DX12 G-buffer requires one captured world camera");
+				}
+				matrix4 current, previous;
+				float captured[4];
+				gr_get_velocity_camera(&current, &previous, captured);
+				constexpr float full[]{0, 0, 1, 1};
+				if (!std::equal(std::begin(captured), std::end(captured), std::begin(full))) {
+					throw std::logic_error("Private temporal DX12 G-buffer camera must match the full physical viewport");
+				}
+				std::copy(std::begin(current.a1d), std::end(current.a1d), temporal->capturedWorldClip.begin());
+				temporal->acceptedWorldClip = _modelMotionHistory.acceptedViewProjection();
+				temporal->wroteModel = &_fsrDeferredModelDrawn;
+			}
 			_deferredModels->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
 				views, *vp, area, _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL,
-				_options.modelFrontCounterClockwise, *material, *source, *mesh, group, _options.stockDeferredDirectionalCsm);
+				_options.modelFrontCounterClockwise, *material, *source, *mesh, group,
+				_options.stockDeferredDirectionalCsm || _options.privateDirectionalRayVisibility.has_value(),
+				temporal ? &*temporal : nullptr);
 		}
 	};
+}
+
+UINT EngineFrameBridge::deferredSamplesForValidation()
+{
+	return _deferredGeometry && !_skipped ? _viewport.deferredGeometryViews().samples : 0;
 }
 
 void EngineFrameBridge::finishDeferredScene()
@@ -1192,6 +1501,9 @@ bool EngineFrameBridge::acquire()
 		_primitives->bitmaps().flushPreloadBeforeRender();
 		SwapChain::Recording recording{};
 		_skipped = !_viewport.beginFrame(recording);
+		if (!_skipped && _options.hdrOutputChanged) {
+			_options.hdrOutputChanged(_viewport.hdr10Active());
+		}
 		if (!_skipped && _debugGroups) {
 			_debugGroups->startList(recording.commands);
 		}
@@ -1200,21 +1512,99 @@ bool EngineFrameBridge::acquire()
 	return !_skipped;
 }
 
+bool EngineFrameBridge::privateStockFsrDrawableNeedsNative() const noexcept
+{
+	if (!privateStockFsrMission() || !_options.modelMotion) {
+		return false;
+	}
+	const auto extent = _viewport.drawableExtent();
+	// No drawable is a normal skipped frame. A drawable whose dimensions
+	// cannot be split exactly should use the pre-raster native route.
+	return extent && !chooseSceneExtent(*extent, _options.modelMotion->sceneScale);
+}
+
+void EngineFrameBridge::authorizePrivateStockFsrScene(PrivateStockFsrPlan plan)
+{
+	if (!privateStockFsrMission() || _phase == Phase::Scene || _phase == Phase::Composition ||
+		_bitmapTarget || _privateStockScenePlan) {
+		throw std::logic_error("Private stock DX12 FSR authorization belongs before exactly one world scene");
+	}
+	const bool native = plan == PrivateStockFsrPlan::SpatialNative && _options.privateFsr->stockNativeFallback;
+	if ((!native && plan != PrivateStockFsrPlan::TemporalScaled) ||
+		!batching_private_temporal_queue_empty() || !privateStockFsrPostCompatible()) {
+		throw std::logic_error("This stock mission frame is outside the private DX12 FSR scene subset");
+	}
+	_privateStockScenePlan = plan;
+}
+
 void EngineFrameBridge::beginScene(bool clear)
 {
+	if (privateStockFsrMission()) {
+		const auto plan = std::exchange(_privateStockScenePlan, std::nullopt);
+		if (!plan) {
+			throw std::logic_error("Private stock DX12 FSR requires positive pre-raster mission authorization");
+		}
+		_privateStockSpatialScene = *plan == PrivateStockFsrPlan::SpatialNative;
+		if (_privateStockSpatialScene) {
+			// The old SDK life is held by its accepted upload ticket, not
+			// by this owner. Reentry must never reuse temporal camera/poses.
+			_privateFsr.reset();
+			_modelMotionHistory.reset();
+			_modelObjectHistory.reset();
+		}
+	}
+	if (_options.modelMotion && openxr_enabled()) {
+		throw std::logic_error("The native model-motion diagnostic is mono-only");
+	}
 	const bool drawable = acquire();
 	if (_phase != Phase::Ready || _bitmapTarget || _shadowWriting) {
 		throw std::logic_error("D3D12 scene start follows rendering already routed in this frame");
 	}
+	// Like stock GL, disabling post-processing does not disable stock
+	// scene lighting. Keep its SDR color encoding all the way to the copy.
+	// An explicit per-scene override retains the existing forward route.
+	_stockSdrDeferredScene = _options.stockSceneDeferredLights &&
+		!Gr_post_processing_enabled && !PostProcessing_override;
 	if (drawable) {
 		const bool stockPostAllowed = !_options.stockSceneDeferredLights ||
 			(Gr_post_processing_enabled && !PostProcessing_override);
 		_sceneTone = stockPostAllowed && _options.toneMapping ? _options.toneMapping() : std::nullopt;
 		_sceneAA = stockPostAllowed && _options.antiAliasing ? _options.antiAliasing() : AntiAliasMode::None;
+		if (_options.privateFsr && !_privateStockSpatialScene) {
+			try {
+				beginPrivateFsrRaster(clear);
+			} catch (...) {
+				const auto failure = std::current_exception();
+				try { discardFrame(); } catch (...) {}
+				std::rethrow_exception(failure);
+			}
+		}
 		if (_ordinaryDistortion && Gr_framebuffer_effects.any_set()) {
 			_ordinaryDistortion->advanceNoise(flFrametime);
 		}
-		_viewport.beginScene(clear);
+		try {
+			if (_privateStockSpatialScene) {
+				_viewport.selectNativeScene();
+			}
+			_viewport.beginScene(clear, _options.modelMotion && !_privateStockSpatialScene);
+		} catch (...) {
+			if (_options.privateFsr) {
+				const auto failure = std::current_exception();
+				try { discardFrame(); } catch (...) {}
+				std::rethrow_exception(failure);
+			}
+			throw;
+		}
+		if (_privateStockSpatialScene) {
+			_previousMotionCapture = Gr_motion_vectors_active;
+			Gr_motion_vectors_active = false;
+		}
+		if (_options.modelMotion && !_privateFsrLensBypass && !_privateStockSpatialScene) {
+			_motionSceneTicket = _viewport.transientUpload().ticket();
+			_motionCaptureSerial = gr_scene_camera_capture_serial();
+			_previousMotionCapture = Gr_motion_vectors_active;
+			Gr_motion_vectors_active = true;
+		}
 		// Shared model setup reads this flag when it chooses the shader
 		// material and packs its uniforms. It is scene-local, never a
 		// declaration that this SDR output uses an HDR monitor swap chain.
@@ -1245,11 +1635,45 @@ void EngineFrameBridge::endScene()
 		High_dynamic_range = *_previousSceneHdr;
 		_previousSceneHdr.reset();
 	}
+	std::optional<TemporalUpscaler::SampledOutput> fsrOutput;
 	if (!_skipped) {
-		_viewport.endScene();
-		applySceneBloom();
+		try {
+			if (privateStockFsrMission() && ((!_privateStockSpatialScene && !batching_private_temporal_queue_empty()) ||
+				!privateStockFsrPostCompatible())) {
+				throw std::logic_error("Private stock DX12 FSR ended with unsupported world batches or post settings");
+			}
+			_viewport.endScene();
+			restoreModelMotionCapture();
+			if (_options.modelMotion && !_privateFsrLensBypass && !_privateStockSpatialScene) {
+				recordModelMotionDiagnostic();
+			}
+			if (_options.privateFsr && !_privateFsrLensBypass && !_privateStockSpatialScene) {
+				fsrOutput = recordPrivateFsr();
+			}
+			applySceneBloom();
+		} catch (...) {
+			if (_options.privateFsr) {
+				const auto failure = std::current_exception();
+				try { discardFrame(); } catch (...) {}
+				std::rethrow_exception(failure);
+			}
+			throw;
+		}
 	}
 	_phase = Phase::Ready;
+	if (fsrOutput) {
+		try {
+			beginComposition();
+			const auto target = _viewport.activeComposition().value();
+			_tone->draw(target.commands, _viewport.transientDescriptors(), _viewport.transientUpload(),
+				{target.color, target.rtv, target.width, target.height}, {fsrOutput->image, fsrOutput->view}, &*_sceneTone);
+		} catch (...) {
+			const auto failure = std::current_exception();
+			try { discardFrame(); } catch (...) {}
+			std::rethrow_exception(failure);
+		}
+		return;
+	}
 	beginComposition();
 	if (!_skipped) {
 		if (_sceneTone) {
@@ -1257,8 +1681,236 @@ void EngineFrameBridge::endScene()
 		} else {
 			_viewport.compositeScene(*_copy, nullptr);
 		}
-		applySceneFxaa();
+		if (_options.privateSmaa) {
+			try {
+				applySceneSmaa();
+			} catch (...) {
+				const auto failure = std::current_exception();
+				try { discardFrame(); } catch (...) {}
+				std::rethrow_exception(failure);
+			}
+		} else {
+			applySceneFxaa();
+		}
+		applySceneLightshafts();
 		applySceneTableEffects();
+	}
+}
+
+void EngineFrameBridge::recordModelMotionDiagnostic()
+{
+	const auto captures = gr_scene_camera_capture_serial() - _motionCaptureSerial;
+	if (_privateFsrRaster && captures != 1) {
+		throw std::logic_error("Private DX12 temporal scene requires exactly one fresh world camera capture");
+	}
+	if (!captures) {
+		throw std::logic_error("DX12 model-motion diagnostic requires a new world camera capture in this scene");
+	}
+	const auto& frame = *_viewport.activeFrame();
+	const auto render = _viewport.sceneExtent();
+	const std::array<UINT, 2> extent{render.width, render.height};
+	const bool cut = gr_consume_temporal_reset() || extent != _motionExtent ||
+		(_privateFsrRaster && _modelObjectHistory.needsReset());
+	_motionExtent = extent;
+	TemporalMotionHistory::Camera camera{};
+	matrix4 current, previous;
+	gr_get_velocity_camera(&current, &previous, camera.viewport.data());
+	std::copy(std::begin(current.a1d), std::end(current.a1d), camera.viewProjection.begin());
+	if (_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL) {
+		camera.viewProjection = temporalD3dClipFromGl(camera.viewProjection);
+	}
+	if (_privateFsrRaster && privateStockFsrMission()) {
+		if (_pendingStaticSky != stars_private_temporal_bitmap_revision()) {
+			throw std::logic_error("The static stock sky changed after private FSR raster began");
+		}
+		if (_pendingStaticSky) {
+			matrix4 sky{};
+			gr_get_scene_sky_projection(&sky);
+			TemporalMatrix skyProjection{};
+			std::copy(std::begin(sky.a1d), std::end(sky.a1d), skyProjection.begin());
+			camera.skyViewProjection = _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL ?
+				temporalD3dClipFromGl(skyProjection) : skyProjection;
+		}
+	}
+	camera.worldNear = Min_draw_distance;
+	camera.cockpitNear = Min_draw_distance_cockpit;
+	camera.farPlane = Max_draw_distance;
+	// Motion clips remain unjittered. For the strict FSR subset the model
+	// draw applied this offset only to the separate raster projection copy.
+	if (_privateFsrRaster) {
+		camera.jitterUv = {_privateFsrRaster->jitterU, _privateFsrRaster->jitterV};
+	}
+	if (!_modelMotionHistory.begin(camera, cut)) {
+		throw std::logic_error("DX12 model-motion diagnostic requires an actual captured world camera");
+	}
+	if (_options.modelMotion->record) {
+		_options.modelMotion->record(frame, _viewport.transientUpload(), _viewport.transientDescriptors(),
+			_viewport.finishedMotionInputs(), _modelMotionHistory.constants(), _sceneTone.has_value());
+	}
+}
+
+bool EngineFrameBridge::privateStockFsrPostCompatible() const
+{
+	return Gr_post_processing_enabled && !PostProcessing_override && Gr_fsr_mode == FsrMode::Off &&
+		light_deferred_enabled() == _options.privateFsr->stockDeferred &&
+		Shadow_quality == ShadowQuality::Disabled && Cmdline_msaa_enabled == 0 && gr_bloom_intensity() == 0 &&
+		_tableEffects && !_tableEffects->activePayload() && !_tableEffects->activeLightshafts();
+}
+
+#ifdef FSO_D3D12_FSR_ADAPTER
+static constexpr bool fullPrivateFsrClear(D3D12_RECT area, UINT width, UINT height) noexcept
+{
+	return area.left == 0 && area.top == 0 && area.right == static_cast<LONG>(width) &&
+		area.bottom == static_cast<LONG>(height);
+}
+
+static constexpr bool neutralPrivateFsrClear(const std::array<float, 4>& color, LogicalSceneClip logical) noexcept
+{
+	return color[0] == 0.0f && color[1] == 0.0f && color[2] == 0.0f && color[3] == 1.0f &&
+		logical.x == 0 && logical.y == 0 && logical.logicalWidth > 0 && logical.logicalHeight > 0 &&
+		logical.width == logical.logicalWidth && logical.height == logical.logicalHeight;
+}
+
+static_assert(fullPrivateFsrClear({0, 0, 1280, 720}, 1280, 720));
+static_assert(!fullPrivateFsrClear({0, 0, 1279, 720}, 1280, 720));
+static_assert(neutralPrivateFsrClear({0, 0, 0, 1}, {0, 0, 1280, 720, 1280, 720}));
+static_assert(!neutralPrivateFsrClear({0, 0.25f, 0, 1}, {0, 0, 1280, 720, 1280, 720}));
+static_assert(!neutralPrivateFsrClear({0, 0, 0, 1}, {1, 0, 1280, 720, 1280, 720}));
+#endif
+
+void EngineFrameBridge::beginPrivateFsrRaster(bool clear)
+{
+#ifdef FSO_D3D12_FSR_ADAPTER
+	const auto& frame = *_viewport.activeFrame();
+	const auto extent = _viewport.sceneExtent();
+	const bool stock = privateStockFsrMission();
+	const bool stockColor = _clears.empty() || (_clears.size() == 1 &&
+		fullPrivateFsrClear(_clears.front().area, frame.width, frame.height) &&
+		neutralPrivateFsrClear(_clears.front().color, _clears.front().logical));
+	// g3_start_frame queues the first clear when game_zbuffer is enabled
+	// (the stock default); game_render_frame then always queues the second.
+	const bool stockDepth = !_depthClears.empty() && _depthClears.size() <= 2 && !_clearStencil &&
+		std::all_of(_depthClears.begin(), _depthClears.end(), [&](const DepthClear& request) {
+			return fullPrivateFsrClear(request.drawableArea, frame.width, frame.height);
+		});
+	if (!clear || !_sceneTone || !Gr_post_processing_enabled || PostProcessing_override ||
+		!std::holds_alternative<float>(Proj_fov) ||
+		(stock ? !stockColor || !stockDepth || !privateStockFsrPostCompatible() : !_clears.empty())) {
+		throw std::logic_error("Private DX12 FSR requires an uninterrupted perspective HDR scene and neutral full-view clears");
+	}
+	if (stock) {
+		// game_do_full_frame may queue a black color clear (DETAIL_FLAG_CLEAR)
+		// and the two stock depth callsites may queue identical full clears.
+		// SceneTargets begin(clear=true) clears color/depth on the scaled
+		// target once. Do not replay those clears on a different target.
+		_clears.clear();
+		_depthClears.clear();
+	}
+	_pendingStaticSky = stock ? stars_private_temporal_bitmap_revision() : std::nullopt;
+	if (_pendingStaticSky != _acceptedStaticSky) {
+		// An authored background replacement is a cut before SDK
+		// jitter, never a promise of continuity from the last submit.
+		_privateFsr.reset();
+		_modelMotionHistory.reset();
+		_modelObjectHistory.reset();
+	}
+	const auto& declaredLens = _options.privateFsr->directLensExpected;
+	if (declaredLens && declaredLens()) {
+		// No reactive mask can reconstruct correspondence through this
+		// color-only optical warp. Render it unjittered and present spatially.
+		// In-flight SDK resources remain retained by their submitted slots.
+		_privateFsr.reset();
+		_modelMotionHistory.reset();
+		_modelObjectHistory.reset();
+		_privateFsrLensBypass = true;
+		return;
+	}
+	if (!_privateMotionResolve) {
+		_privateMotionResolve = std::make_shared<TemporalMotionResolve>(_viewport.device().gpu.Get(),
+			_options.privateFsr->motionResolve);
+	}
+	const bool replacement = !_privateFsr || extent.width != _fsrExtent.width || extent.height != _fsrExtent.height ||
+		frame.width != _fsrOutputExtent.width || frame.height != _fsrOutputExtent.height;
+	if (replacement) {
+		_privateFsr = std::make_shared<TemporalUpscaler>(_viewport, _options.privateFsr->runtimeDirectory,
+			TemporalUpscaler::Extent{extent.width, extent.height}, TemporalUpscaler::Extent{frame.width, frame.height});
+		_fsrExtent = extent;
+		_fsrOutputExtent = {frame.width, frame.height};
+		_modelMotionHistory.reset();
+		_modelObjectHistory.reset();
+	}
+	const auto jitter = _privateFsr->beginFrame(replacement);
+	_modelObjectHistory.begin();
+	_fsrModelDrawn = _fsrDeferredModelDrawn = _fsrDeferredResolved = false;
+	_privateFsrRaster = EngineForwardModels::Frame::TemporalRaster{jitter.x / extent.width, jitter.y / extent.height,
+		jitter.lodBias, &_fsrModelDrawn, {}, nullptr, &_modelObjectHistory,
+		_options.privateFsr->observeModelPose ? &_options.privateFsr->observeModelPose : nullptr,
+		_options.privateFsr->observeBatchRow ? &_options.privateFsr->observeBatchRow : nullptr};
+#else
+	(void)clear;
+	throw std::logic_error("Private DX12 FSR SDK adapter unavailable");
+#endif
+}
+
+std::optional<TemporalUpscaler::SampledOutput> EngineFrameBridge::recordPrivateFsr()
+{
+#ifdef FSO_D3D12_FSR_ADAPTER
+	if (!_privateFsr || !_privateFsrRaster || !_fsrModelDrawn || !_sceneTone ||
+		(_options.privateFsr->stockDeferred && (!_fsrDeferredResolved || !_fsrDeferredModelDrawn)) ||
+		!std::holds_alternative<float>(Proj_fov)) {
+		throw std::logic_error("Private DX12 FSR requires at least one real authored model in this HDR scene");
+	}
+	const TemporalUpscaler::SceneParameters info{flRealframetime * 1000.0f, std::get<float>(Proj_fov),
+		1.0f, true, true, true};
+	return _privateFsr->recordScene(*_privateMotionResolve, _modelMotionHistory.constants(), info);
+#else
+	throw std::logic_error("Private DX12 FSR SDK adapter unavailable");
+#endif
+}
+
+void EngineFrameBridge::restoreModelMotionCapture() noexcept
+{
+	if (_previousMotionCapture) {
+		Gr_motion_vectors_active = *_previousMotionCapture;
+		_previousMotionCapture.reset();
+	}
+}
+
+void EngineFrameBridge::settleModelMotion() noexcept
+{
+	bool accepted = _motionSceneTicket && _motionSceneTicket->state == FrameUpload::SubmissionState::Submitted;
+#ifdef FSO_D3D12_FSR_ADAPTER
+	if (_privateFsrRaster) {
+		try {
+			// Settle the SDK even when the scene ticket was rejected, but
+			// neither ticket alone can advance the paired temporal histories.
+			const bool dispatchAccepted = _privateFsr && _privateFsr->finishFrame();
+			accepted = accepted && dispatchAccepted;
+			if (accepted && privateStockFsrMission() && !_privateStockFsrSubmissionLogged) {
+				_privateStockFsrSubmissionLogged = true;
+				mprintf(("DX12 private stock mission FSR: authored scene and SDK dispatch submitted\n"));
+			}
+		} catch (...) {
+			accepted = false;
+		}
+		if (!accepted) {
+			_privateFsr.reset();
+		}
+		_privateFsrRaster.reset();
+		_modelObjectHistory.finish(accepted);
+		_acceptedStaticSky = accepted ? _pendingStaticSky : std::nullopt;
+	} else if (privateStockFsrMission()) {
+		// Native or skipped (e.g. minimized) frames are not temporal
+		// samples. The next acquisition starts a new SDK/object history.
+		_privateFsr.reset();
+		_modelObjectHistory.reset();
+		_acceptedStaticSky.reset();
+	}
+#endif
+	_pendingStaticSky.reset();
+	if (_options.modelMotion) {
+		_modelMotionHistory.finish(accepted);
+		_motionSceneTicket.reset();
 	}
 }
 
@@ -1282,6 +1934,15 @@ void EngineFrameBridge::applySceneBloom()
 		*_copy, static_cast<float>(intensity) / 100.0f);
 }
 
+void EngineFrameBridge::applySceneLightshafts()
+{
+	if (_sceneTone && _lightshafts && _tableEffects) {
+		if (const auto payload = _tableEffects->activeLightshafts()) {
+			_viewport.applyLightshafts(*_lightshafts, payload->stock, payload->sampleCount);
+		}
+	}
+}
+
 void EngineFrameBridge::applySceneTableEffects()
 {
 	if (_tableEffects && Gr_post_processing_enabled && !PostProcessing_override) {
@@ -1289,6 +1950,28 @@ void EngineFrameBridge::applySceneTableEffects()
 			_viewport.applyTablePostEffects(*_tableEffectsPass, *_copy, &*payload);
 		}
 	}
+}
+
+void EngineFrameBridge::applySceneSmaa()
+{
+	if (!Gr_post_processing_enabled || PostProcessing_override) {
+		return;
+	}
+	if (openxr_enabled()) {
+		throw std::logic_error("Private DX12 SMAA validation is mono-only");
+	}
+	const auto target = _viewport.activeComposition().value();
+	if (!_smaa || !_smaa->matchesExtent(target.width, target.height)) {
+		// A drawable extent change already drained the prior viewport
+		// submissions before opening this frame.
+		const auto shaders = privateSmaaShaders(*_options.privateSmaa);
+		if (!shaders) {
+			throw std::logic_error("Missing audited private DX12 SMAA shader package");
+		}
+		_smaa = std::make_unique<StockSmaa>(_viewport.device().gpu.Get(), target.width, target.height,
+			CompositionTarget::Format, *shaders);
+	}
+	_viewport.applySmaa(*_smaa);
 }
 
 void EngineFrameBridge::applySceneFxaa()
@@ -1303,14 +1986,16 @@ void EngineFrameBridge::applySceneFxaa()
 		return std::make_unique<FullscreenPass>(_viewport.device().gpu.Get(), format,
 			constants, shader.vertex, shader.pixel);
 	};
-	if (!_fxaaLuma) {
-		_fxaaLuma = makePass(StockShader::FxaaLuma, ViewportRenderer::FxaaLumaFormat, 0);
+	const bool hdr10 = _viewport.hdr10Active();
+	auto& luma = hdr10 ? _fxaaHdrLuma : _fxaaLuma;
+	if (!luma) {
+		luma = makePass(hdr10 ? StockShader::FxaaLumaHdr : StockShader::FxaaLuma, ViewportRenderer::FxaaLumaFormat, 0);
 	}
 	auto& edges = _fxaaEdges.at(index);
 	if (!edges) {
 		edges = makePass(variants.at(index), CompositionTarget::Format, 4 * sizeof(float));
 	}
-	_viewport.applyFxaa(*_fxaaLuma, *edges);
+	_viewport.applyFxaa(*luma, *edges);
 }
 
 void EngineFrameBridge::beginComposition()
@@ -1350,6 +2035,7 @@ bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<U
 			throw std::logic_error("D3D12 flip cannot close an unfinished game scene");
 		}
 		if (!acquire()) {
+			settleModelMotion();
 			resetFrame();
 			return false;
 		}
@@ -1366,6 +2052,7 @@ bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<U
 		}
 		SwapChain::Screenshot screenshot;
 		const bool presented = _viewport.present(vsync, readback, pixelAt, screenshotName.empty() ? nullptr : &screenshot);
+		settleModelMotion();
 		resetFrame();
 		if (!screenshot.rgba.empty()) {
 			for (std::size_t i = 3; i < screenshot.rgba.size(); i += 4) {
@@ -1566,6 +2253,11 @@ std::optional<ShadowCascades::SampledDepth> EngineFrameBridge::stockShadowDepth(
 
 void EngineFrameBridge::resetFrame() noexcept
 {
+	restoreModelMotionCapture();
+	_privateFsrLensBypass = false;
+	_privateParticlePhase = false;
+	_privateStockScenePlan.reset();
+	_privateStockSpatialScene = false;
 	_shadowWriting = false;
 	_shadowForPreview = _previewShadowReceivable = false;
 	_environmentWorkRecorded = false;
@@ -1581,10 +2273,12 @@ void EngineFrameBridge::resetFrame() noexcept
 		_previousSceneHdr.reset();
 	}
 	_sceneTone.reset();
+	_stockSdrDeferredScene = false;
 	_nativeEntryBubbles.fill(nullptr);
-	_deferredGeometry = _drawingDecals = _fogOverride = false;
+	_deferredGeometry = _drawingDecals = _fogOverride = _msaaDeferredPending = false;
 	Deferred_lighting = false;
 	_deferredLightViews.reset();
+	_preparedRayCasters.reset();
 	_adaptiveBubble = nullptr;
 	_adaptiveReady = false;
 	_entryReady = false;
@@ -1597,6 +2291,9 @@ void EngineFrameBridge::resetFrame() noexcept
 
 void EngineFrameBridge::discardFrame()
 {
+	if (privateStockFsrMission()) {
+		batching_discard_private_temporal_queue();
+	}
 	restoreSharedShadowView();
 	if (_environmentWorkRecorded) {
 		_dispatch.environment_maps_need_retry = true;
@@ -1614,7 +2311,13 @@ void EngineFrameBridge::discardFrame()
 	if (_debugGroups) {
 		_debugGroups->finishList();
 	}
-	_viewport.discardFrame();
+	try {
+		_viewport.discardFrame();
+	} catch (...) {
+		settleModelMotion();
+		throw;
+	}
+	settleModelMotion();
 	if (_savedComposition && _savedComposition->discarded()) {
 		_savedComposition.reset();
 	}
@@ -1736,28 +2439,50 @@ int EngineFrameBridge::setBitmapTarget(int handle, int face)
 	return 1;
 }
 
+float EngineFrameBridge::pathPixelRatio() const noexcept
+{
+	if (!_options.nativeResolutionHud || !_options.fixedSceneExtent || _phase == Phase::Scene || _bitmapTarget) {
+		return 1.0f;
+	}
+	const auto drawable = _viewport.drawableExtent();
+	return drawable ? fixedWorldHudPixelRatio(*_options.fixedSceneExtent, *drawable) : 1.0f;
+}
+
+bool EngineFrameBridge::usesScaledWorld() const noexcept
+{
+	return _phase == Phase::Scene && !_privateStockSpatialScene && (_options.fixedSceneExtent ||
+		(_options.modelMotion && _options.modelMotion->sceneScale.numerator != _options.modelMotion->sceneScale.denominator));
+}
+
+SceneExtent EngineFrameBridge::activeDrawExtent() const
+{
+	if (_bitmapTarget) {
+		return {_bitmapTarget->width, _bitmapTarget->height};
+	}
+	if (usesScaledWorld()) {
+		return _viewport.sceneExtent();
+	}
+	const auto& frame = *_viewport.activeFrame();
+	return {frame.width, frame.height};
+}
+
+LogicalSceneClip EngineFrameBridge::logicalClip() const noexcept
+{
+	const auto x = static_cast<std::int64_t>(_dispatch.offset_x) + _dispatch.clip_left;
+	const auto y = static_cast<std::int64_t>(_dispatch.offset_y) + _dispatch.clip_top;
+	return {x, y, _dispatch.clip_width, _dispatch.clip_height, _dispatch.max_w, _dispatch.max_h};
+}
+
+static D3D12_RECT mappedClip(LogicalSceneClip clip, SceneExtent target)
+{
+	const auto rect = mapSceneClip(clip, target);
+	return {static_cast<LONG>(rect.left), static_cast<LONG>(rect.top),
+		static_cast<LONG>(rect.right), static_cast<LONG>(rect.bottom)};
+}
+
 D3D12_RECT EngineFrameBridge::clip(UINT width, UINT height) const
 {
-	const auto full = D3D12_RECT{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
-	if (_dispatch.max_w <= 0 || _dispatch.max_h <= 0) {
-		return full;
-	}
-	// The engine's UI coordinates may be logical SDL pixels and the target
-	// native pixel dimensions. Scale clipped edges, not just width/height.
-	using Int = std::int64_t;
-	const auto edge = [](Int p, Int source, Int target, bool last) {
-		const Int scaled = std::clamp<Int>(p, 0, source) * target;
-		return static_cast<LONG>((scaled + (last ? source - 1 : 0)) / source);
-	};
-	const Int x = static_cast<Int>(_dispatch.offset_x) + _dispatch.clip_left;
-	const Int y = static_cast<Int>(_dispatch.offset_y) + _dispatch.clip_top;
-	const auto left = edge(x, _dispatch.max_w, width, false);
-	const auto top = edge(y, _dispatch.max_h, height, false);
-	if (_dispatch.clip_width <= 0 || _dispatch.clip_height <= 0) {
-		return {left, top, left, top};
-	}
-	return {left, top, edge(x + _dispatch.clip_width, _dispatch.max_w, width, true),
-		edge(y + _dispatch.clip_height, _dispatch.max_h, height, true)};
+	return mappedClip(logicalClip(), {width, height});
 }
 
 std::optional<D3D12_VIEWPORT> EngineFrameBridge::drawViewport(UINT width, UINT height) const
@@ -1788,18 +2513,28 @@ std::optional<D3D12_VIEWPORT> EngineFrameBridge::drawViewport(UINT width, UINT h
 void EngineFrameBridge::flushClears(const SwapChain::Recording& frame, D3D12_CPU_DESCRIPTOR_HANDLE target)
 {
 	for (const auto& request : _clears) {
-		frame.commands->ClearRenderTargetView(target, request.color.data(), 1, &request.area);
+		const auto area = usesScaledWorld() ? mappedClip(request.logical, _viewport.sceneExtent()) : request.area;
+		if (nonempty(area)) {
+			frame.commands->ClearRenderTargetView(target, request.color.data(), 1, &area);
+		}
 	}
 	_clears.clear();
 }
 
 void EngineFrameBridge::clearColor()
 {
+	if (_msaaDeferredPending) {
+		throw std::logic_error("Private DX12 MSAA forbids direct world color clears after beginning G-buffer geometry");
+	}
 	if (!acquire()) {
 		return;
 	}
+	if (_phase == Phase::Scene && _privateFsrRaster && !_bitmapTarget) {
+		throw std::logic_error("Private DX12 FSR forbids mid-scene color clears");
+	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto area = _bitmapTarget ? clip(_bitmapTarget->width, _bitmapTarget->height) : clip(frame.width, frame.height);
+	const auto [width, height] = activeDrawExtent();
+	const auto area = clip(width, height);
 	if (!nonempty(area)) {
 		return;
 	}
@@ -1809,7 +2544,7 @@ void EngineFrameBridge::clearColor()
 		frame.commands->ClearRenderTargetView(_bitmapTarget->rtv, value, 1, &area);
 		return;
 	}
-	_clears.push_back({{normalized(color.red), normalized(color.green), normalized(color.blue), 1.0f}, area});
+	_clears.push_back({{normalized(color.red), normalized(color.green), normalized(color.blue), 1.0f}, area, logicalClip()});
 	if (_phase == Phase::Scene) {
 		flushClears(frame, _viewport.activeSceneGeometry().value().color);
 	} else if (_phase == Phase::Composition) {
@@ -1821,21 +2556,34 @@ void EngineFrameBridge::flushDepthClears(D3D12_CPU_DESCRIPTOR_HANDLE depth)
 {
 	if (!_depthClears.empty()) {
 		const auto* frame = _viewport.activeFrame();
-		frame->commands->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0,
-			static_cast<UINT>(_depthClears.size()), _depthClears.data());
+		const auto world = usesScaledWorld();
+		const auto extent = world ? _viewport.sceneExtent() : SceneExtent{frame->width, frame->height};
+		for (const auto& request : _depthClears) {
+			const auto area = world ? mappedClip(request.logical, extent) : request.drawableArea;
+			if (nonempty(area)) {
+				frame->commands->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 1, &area);
+			}
+		}
 		_depthClears.clear();
 	}
 }
 
 void EngineFrameBridge::clearDepth(int enable)
 {
+	if (enable && _msaaDeferredPending) {
+		throw std::logic_error("Private DX12 MSAA forbids direct world depth clears after beginning G-buffer geometry");
+	}
 	gr_zbuffering = gr_global_zbuffering = enable != 0;
 	gr_zbuffering_mode = enable ? GR_ZBUFF_FULL : GR_ZBUFF_NONE;
 	if (!enable || !acquire()) {
 		return;
 	}
+	if (_phase == Phase::Scene && _privateFsrRaster && !_bitmapTarget) {
+		throw std::logic_error("Private DX12 FSR forbids mid-scene depth clears");
+	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto area = _bitmapTarget ? clip(_bitmapTarget->width, _bitmapTarget->height) : clip(frame.width, frame.height);
+	const auto [width, height] = activeDrawExtent();
+	const auto area = clip(width, height);
 	if (!nonempty(area)) {
 		return;
 	}
@@ -1845,7 +2593,7 @@ void EngineFrameBridge::clearDepth(int enable)
 		}
 		return;
 	}
-	_depthClears.push_back(area);
+	_depthClears.push_back({area, logicalClip()});
 	if (_phase == Phase::Scene) {
 		flushDepthClears(_deferredGeometry ? _viewport.deferredGeometryViews().depth :
 			_viewport.activeSceneGeometry().value().depth);
@@ -1856,14 +2604,22 @@ void EngineFrameBridge::clearDepth(int enable)
 	// yet. Queue the clear with its original clip and use the chosen target.
 }
 
-std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget(bool needsDepthStencil, bool useFullTarget)
+std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget(bool needsDepthStencil, bool useFullTarget, bool stockStaticBitmap)
 {
+	if (_msaaDeferredPending) {
+		throw std::logic_error("Private DX12 MSAA raster accepts deferred model draws only");
+	}
 	if (!acquire()) {
 		return std::nullopt;
 	}
+	const bool temporalWorldPrimitive = _phase == Phase::Scene && _privateFsrRaster && !_bitmapTarget;
+	const bool skyRaster = temporalWorldPrimitive && privateStockFsrMission() && _pendingStaticSky &&
+		stockStaticBitmap && !needsDepthStencil && _pendingStaticSky == stars_private_temporal_bitmap_revision();
+	if (temporalWorldPrimitive && !skyRaster) {
+		throw std::logic_error("Private DX12 FSR rejects untracked world primitives");
+	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto width = _bitmapTarget ? _bitmapTarget->width : frame.width;
-	const auto height = _bitmapTarget ? _bitmapTarget->height : frame.height;
+	const auto [width, height] = activeDrawExtent();
 	const auto area = useFullTarget ? D3D12_RECT{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)}
 		: clip(width, height);
 	const auto vp = useFullTarget ? std::optional<D3D12_VIEWPORT>{fullViewport(width, height)} : drawViewport(width, height);
@@ -1892,6 +2648,14 @@ std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget(bo
 			depth.ptr ? CompositionTarget::DepthFormat : DXGI_FORMAT_UNKNOWN, *vp, area, false, true,
 			depthConvention, _options.primitiveFrontCounterClockwise};
 	}
+	if (skyRaster) {
+		if (vp->TopLeftX != 0 || vp->TopLeftY != 0 || vp->Width != width || vp->Height != height ||
+			area.left != 0 || area.top != 0 || area.right != static_cast<LONG>(width) ||
+			area.bottom != static_cast<LONG>(height)) {
+			throw std::logic_error("Private DX12 FSR sky needs the same full world viewport as its motion gather");
+		}
+		target.rasterJitterUv = {_privateFsrRaster->jitterU, _privateFsrRaster->jitterV};
+	}
 	return EnginePrimitives::DrawFrame{frame, _viewport.transientUpload(), _viewport.transientDescriptors(),
 		target, _alphaThreshold};
 }
@@ -1901,18 +2665,30 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 	if (!acquire()) {
 		return std::nullopt;
 	}
+	if (_privateParticlePhase && _phase == Phase::Scene && !_bitmapTarget) {
+		try { discardFrame(); } catch (...) {}
+		throw std::logic_error("Private DX12 temporal particles must remain the terminal world pass");
+	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto width = _bitmapTarget ? _bitmapTarget->width : frame.width;
-	const auto height = _bitmapTarget ? _bitmapTarget->height : frame.height;
+	const auto [width, height] = activeDrawExtent();
+	if (_phase == Phase::Scene && _privateFsrRaster && !_bitmapTarget && _viewport.cockpitDepthActive()) {
+		throw std::logic_error("Private DX12 FSR fixture rejects cockpit rendering");
+	}
 	const auto area = clip(width, height);
 	const auto vp = drawViewport(width, height);
 	if (!nonempty(area) || !vp) {
 		return std::nullopt;
 	}
+	if (_phase == Phase::Scene && _privateFsrRaster && !_bitmapTarget &&
+		(vp->TopLeftX != 0 || vp->TopLeftY != 0 || vp->Width != width || vp->Height != height ||
+			area.left != 0 || area.top != 0 || area.right != static_cast<LONG>(width) ||
+			area.bottom != static_cast<LONG>(height))) {
+		throw std::logic_error("Private DX12 FSR fixture requires an unscissored full-scene raster viewport");
+	}
 	if (_phase == Phase::Ready && !_bitmapTarget) {
 		beginComposition();
 	}
-	D3D12_CPU_DESCRIPTOR_HANDLE color{}, depth{};
+	D3D12_CPU_DESCRIPTOR_HANDLE color{}, depth{}, motion{};
 	DXGI_FORMAT colorFormat, depthFormat;
 	if (_bitmapTarget) {
 		color = _bitmapTarget->rtv;
@@ -1923,6 +2699,31 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 		const auto views = _viewport.activeSceneGeometry().value();
 		color = views.color;
 		depth = views.depth;
+		motion = _privateFsrLensBypass ? D3D12_CPU_DESCRIPTOR_HANDLE{} : views.motion;
+		const auto captures = gr_scene_camera_capture_serial() - _motionCaptureSerial;
+		if (_privateFsrRaster && captures != 1) {
+			throw std::logic_error("Private DX12 temporal draw requires exactly one fresh world camera capture");
+		}
+		if (motion.ptr && !captures) {
+			// Model geometry must not read stale camera uniforms from before
+			// this scene. Background rendering uses other callbacks.
+			throw std::logic_error("DX12 forward velocity requires the current scene camera capture");
+		}
+		if (motion.ptr && usesScaledWorld()) {
+			matrix4 current, previous;
+			float captured[4];
+			gr_get_velocity_camera(&current, &previous, captured);
+			const float raster[4]{vp->TopLeftX / width, vp->TopLeftY / height, vp->Width / width, vp->Height / height};
+			for (std::size_t i = 0; i < std::size(captured); ++i) {
+				if (!std::isfinite(captured[i]) || std::abs(captured[i] - raster[i]) > 0.00001f) {
+					throw std::logic_error("Scaled DX12 motion camera and physical raster viewport do not match");
+				}
+			}
+			if (_privateFsrRaster) {
+				std::copy(std::begin(current.a1d), std::end(current.a1d), _privateFsrRaster->capturedWorldClip.begin());
+				_privateFsrRaster->acceptedWorldClip = _modelMotionHistory.acceptedViewProjection();
+			}
+		}
 		colorFormat = SceneTargets::colorFormat(SceneTargets::Color::Scene);
 		depthFormat = SceneTargets::DepthFormat;
 	} else {
@@ -1937,14 +2738,21 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 	// preview receives only the lease published by its own completed caster.
 	const bool allowMissingShadowDepth = _phase == Phase::Composition || _bitmapTarget ||
 		(csm && Static_light.empty());
+	std::optional<ForwardModel::RayScene> forwardRayShadow;
+	if (_options.privateForwardRayReceiver && _phase == Phase::Scene && _preparedRayCasters &&
+		!_bitmapTarget && !_shadowWriting && !_fogOverride && !_viewport.cockpitDepthActive() &&
+		!_deferredGeometry && !_deferredLightViews && !motion.ptr && Lighting_mode == lighting_mode::NORMAL) {
+		forwardRayShadow = _directionalRayShadows->forwardShadow(*_preparedRayCasters);
+	}
 	return EngineForwardModels::Frame{frame, _viewport.transientUpload(),
-		_viewport.transientDescriptors(), {color, depth, *vp, area},
+		_viewport.transientDescriptors(), {color, depth, *vp, area, {}, motion},
 		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise,
 		false, _bitmapTarget.has_value(), _primitives->colorWritesEnabled(), _primitives->stencilMode(),
 		// Scene color remains FP16 with a signed alpha lane even when the
 		// stock material uses SDR encoding and presentation bypasses tone mapping.
 		_directLens && _phase == Phase::Scene && !_bitmapTarget,
-		csm ? stockShadowDepth() : std::nullopt, allowMissingShadowDepth};
+		csm ? stockShadowDepth() : std::nullopt, allowMissingShadowDepth,
+		_phase == Phase::Scene && !_bitmapTarget ? _privateFsrRaster : std::nullopt, forwardRayShadow};
 }
 
 } // namespace graphics::directx12

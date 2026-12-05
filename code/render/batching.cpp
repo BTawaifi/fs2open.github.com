@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <stdexcept>
 #include "render/batching.h"
 #include "globalincs/pstypes.h"
 #include "globalincs/systemvars.h"
@@ -2247,6 +2248,70 @@ void batching_render_all(bool render_distortions)
 	}
 
 	gr_clear_states();
+}
+
+void batching_render_private_temporal_particles()
+{
+	if (!Batching_private_renderer || gr_screen.mode != GraphicsAPI::Direct3D12 || !Gr_motion_vectors_active ||
+		!gr_screen.gf_render_primitives_particle || batching_warp_bubbles_queued() ||
+		Layered_batch_frame == Framecount || gr_scene_depth_has_forward_hulls) {
+		throw std::logic_error("Private temporal terminal batch requires the unlayered native world-motion scene");
+	}
+	for (const auto& item : Batching_primitives) {
+		const auto count = item.second.num_verts();
+		if (!count) {
+			continue;
+		}
+		const auto& info = item.first;
+		if (info.mat_type != batch_info::VOLUME_EMISSIVE || info.prim_type != PRIM_TYPE_TRIS ||
+			info.layer != 0 || info.thruster || count % 3) {
+			throw std::logic_error("Private temporal terminal batch rejected an unsupported soft particle item");
+		}
+		const auto blend = material_determine_blend_mode(info.texture, true);
+		if (blend != ALPHA_BLEND_ALPHA_BLEND_ALPHA && blend != ALPHA_BLEND_ADDITIVE) {
+			throw std::logic_error("Private temporal terminal batch rejected an unsupported soft particle blend");
+		}
+	}
+	// This stock phase now contains only the vetted terminal class; use
+	// its original queue consumption + blend ordering, once.
+	batching_render_all(false);
+	for (const auto& item : Batching_primitives) {
+		if (item.second.num_verts()) {
+			throw std::logic_error("Private temporal terminal batch did not consume its exact validated queue");
+		}
+	}
+}
+
+bool batching_private_temporal_queue_empty() noexcept
+{
+	return Batching_private_renderer && !batching_warp_bubbles_queued() &&
+		std::none_of(Batching_primitives.begin(), Batching_primitives.end(),
+			[](const auto& item) { return item.second.num_verts() != 0; }) &&
+		std::none_of(Batching_buffers.begin(), Batching_buffers.end(),
+			[](const auto& buffer) { return !buffer.second.items.empty(); });
+}
+
+void batching_discard_private_temporal_queue() noexcept
+{
+	if (!Batching_private_renderer || gr_screen.mode != GraphicsAPI::Direct3D12) {
+		return;
+	}
+	// Draw items borrow batches; retire the references before clearing the
+	// pending vertices. GPU-side resources follow the viewport discard.
+	for (auto& buffer : Batching_buffers) {
+		buffer.second.items.clear();
+		buffer.second.desired_buffer_size = 0;
+	}
+	Batching_primitives.clear();
+	Layered_batch_frame = Straddler_batch_frame = Straddler_frame = Entry_owner_frame = -1;
+	Entry_map_ready = false;
+	std::fill_n(Native_entry_map_ready, ENTRY_MAPS, false);
+	Native_entry_candidates.clear();
+	Native_entry_candidate_frame = -1;
+	Batching_split_filter = 0;
+	Warp_bubble_frame = -1;
+	Warp_bubble_used = 0;
+	gr_scene_depth_has_forward_hulls = false;
 }
 
 void batching_shutdown()

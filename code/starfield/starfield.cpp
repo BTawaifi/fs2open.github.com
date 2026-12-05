@@ -130,6 +130,8 @@ typedef struct starfield_bitmap_instance {
 // for drawing cool stuff on the background - comes from a table
 static SCP_vector<starfield_bitmap> Starfield_bitmaps;
 static SCP_vector<starfield_bitmap_instance> Starfield_bitmap_instances;
+static std::uint64_t Starfield_bitmap_revision = 1;
+static bool Drawing_private_temporal_bitmap = false;
 
 // sun bitmaps and sun glow bitmaps
 static SCP_vector<starfield_bitmap> Sun_bitmaps;
@@ -286,6 +288,7 @@ extern void stars_project_2d_onto_sphere( vec3d *pnt, float rho, float phi, floa
 
 static void starfield_create_bitmap_buffer(const size_t si_idx)
 {
+	++Starfield_bitmap_revision;
 	vec3d s_points[MAX_PERSPECTIVE_DIVISIONS+1][MAX_PERSPECTIVE_DIVISIONS+1];
 
 	vertex v[4];
@@ -871,6 +874,7 @@ void stars_clear_instances()
 		sbi.verts = nullptr;
 	}
 
+	++Starfield_bitmap_revision;
 	Starfield_bitmap_instances.clear();
 	Suns.clear();
 }
@@ -1640,6 +1644,39 @@ void stars_draw_sun_glow(int sun_n)
 	//gr_zbuffer_set(zbuff);
 }
 
+namespace {
+bool privateTemporalBitmap(const starfield_bitmap_instance& instance)
+{
+	const auto index = instance.star_bitmap_index;
+	return SCP_vector_inbounds(Starfield_bitmaps, index) && Starfield_bitmaps[index].bitmap_id >= 0 &&
+		Starfield_bitmaps[index].fps == 0 && instance.verts && instance.n_verts > 0;
+}
+
+class PrivateTemporalBitmapScope {
+	bool _previous;
+public:
+	explicit PrivateTemporalBitmapScope(bool permitted) : _previous(Drawing_private_temporal_bitmap)
+	{
+		Drawing_private_temporal_bitmap = permitted;
+	}
+	~PrivateTemporalBitmapScope() { Drawing_private_temporal_bitmap = _previous; }
+};
+} // namespace
+
+bool stars_drawing_private_temporal_bitmap() noexcept
+{
+	return Drawing_private_temporal_bitmap;
+}
+
+std::optional<std::uint64_t> stars_private_temporal_bitmap_revision() noexcept
+{
+	if (Detail.planets_suns && std::any_of(Starfield_bitmap_instances.begin(),
+		Starfield_bitmap_instances.end(), privateTemporalBitmap)) {
+		return Starfield_bitmap_revision;
+	}
+	return std::nullopt;
+}
+
 void stars_draw_bitmaps(int show_bitmaps)
 {
 	GR_DEBUG_SCOPE("Draw Bitmaps");
@@ -1704,6 +1741,9 @@ void stars_draw_bitmaps(int show_bitmaps)
 
 		material material_params;
 		material_set_unlit(&material_params, bitmap_id, alpha, blending, false);
+		const PrivateTemporalBitmapScope temporalScope{Gr_motion_vectors_active &&
+			gr_screen.mode == GraphicsAPI::Direct3D12 && !Rendering_to_env &&
+			privateTemporalBitmap(Starfield_bitmap_instances[idx])};
 		g3_render_primitives_textured(&material_params, Starfield_bitmap_instances[idx].verts, Starfield_bitmap_instances[idx].n_verts, PRIM_TYPE_TRIS, false);
 	}
 	
@@ -2087,6 +2127,59 @@ void stars_draw_motion_debris()
 
 	if (refresh_motion_debris)
 		refresh_motion_debris = false;
+}
+
+bool stars_private_temporal_background_supported()
+{
+	const auto stage = supernova_stage();
+	if (stage != SUPERNOVA_STAGE::NONE || The_mission.flags[Mission::Mission_Flags::Fullneb] ||
+		(Detail.planets_suns && Nmodel_num >= 0) ||
+		(Nmodel_num < 0 && (Game_detail_flags & DETAIL_FLAG_STARS) && Detail.num_stars > 0 &&
+			std::clamp(Num_stars, 0, MAX_STARS) > 0) ||
+		((Game_detail_flags & DETAIL_FLAG_MOTION) && !Fred_running && !Motion_debris_override &&
+			Motion_debris_enabled && !Motion_debris_info.empty())) {
+		return false;
+	}
+	if (Detail.planets_suns) {
+		for (const auto& instance : Starfield_bitmap_instances) {
+			const auto index = instance.star_bitmap_index;
+			if (index < 0) {
+				continue;
+			}
+			if (!SCP_vector_inbounds(Starfield_bitmaps, index) ||
+				(Starfield_bitmaps[index].bitmap_id >= 0 && !privateTemporalBitmap(instance))) {
+				return false;
+			}
+		}
+	}
+	for (std::size_t i = 0; i < Suns.size(); ++i) {
+		const auto index = Suns[i].star_bitmap_index;
+		if (index < 0) {
+			break; // Stock draw returns at this marker.
+		}
+		if (!SCP_vector_inbounds(Sun_bitmaps, index)) {
+			return false;
+		}
+		if (Sun_bitmaps[index].bitmap_id < 0) {
+			continue;
+		}
+		vec3d sunPosition{};
+		stars_get_sun_pos(static_cast<int>(i), &sunPosition);
+		vertex sun{};
+		g3_rotate_faraway_vertex(&sun, &sunPosition);
+		if (sun.codes & (CC_BEHIND | CC_OFF_USER)) {
+			continue;
+		}
+		if (!(sun.flags & PF_PROJECTED)) {
+			g3_project_vertex(&sun);
+		}
+		if (!(sun.flags & PF_OVERFLOW)) {
+			return false;
+		}
+	}
+	// The real call still adds directional lights even when the stock
+	// sun sprite is behind. Do not silently strip any stock draw or light.
+	return true;
 }
 
 void stars_draw(int show_stars, int show_suns, int  /*show_nebulas*/, int show_subspace, int env, bool in_mission)
@@ -2888,6 +2981,7 @@ void stars_mark_instance_unused(int index, bool is_a_sun)
 	if (is_a_sun) {
 		Suns[index].star_bitmap_index =  -1;
 	} else {
+		++Starfield_bitmap_revision;
 		Starfield_bitmap_instances[index].star_bitmap_index = -1;
 	}
 
@@ -3045,6 +3139,7 @@ void stars_delete_entry_FRED(int index, bool is_a_sun)
 	if (is_a_sun) {
 		Suns.erase( Suns.begin() + index );
 	} else {
+		++Starfield_bitmap_revision;
 		Starfield_bitmap_instances.erase( Starfield_bitmap_instances.begin() + index );
 	}
 }

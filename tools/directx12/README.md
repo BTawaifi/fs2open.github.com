@@ -150,18 +150,203 @@ builds at the primary pilot or settings directory.
    with `-opengl` or `-vulkan`. Use SDR, deferred lighting and post-processing;
    leave MSAA, SMAA, FSR, native-resolution HUD and VR off. Do not combine
    renderer or probe flags. Record the adapter and retain any startup rejection.
+   Once the baseline works, repeat a stock and an Alcubierre scene with
+   `-no_post_process`, leaving deferred lighting enabled. Compare with stock
+   OpenGL: the lighting should still be deferred, with no tone mapping.
+   Also test `-no_deferred` with post on and off; forward models should
+   retain their lighting and raster shadows without a G-buffer resolve.
 4. Record startup to the main menu, retail and Alcubierre mission results, and
    normal exit separately. In-mission checks include cockpit and chase cameras,
    overlapping fields, particles crossing the lens, and focus/resize. Use the
    same mission and settings on the reference backend; neither successful PSO
    creation nor a single screenshot establishes gameplay or optical parity.
 
-With an HDR-capable GPU and Windows HDR enabled on the current display,
-`fso_dx12_probe.exe --hdr10-surface` separately tests the native 10-bit
-PQ/BT.2020 swap chain and resize. It does not prove game HDR output,
-paper-white mapping, or HDR capture. The game validation profile is still SDR.
+### Additional hardware-only HDR10 checks
+
+With Windows HDR enabled on the current display, `fso_dx12_probe.exe
+--hdr10-surface` tests the native 10-bit PQ/BT.2020 swap chain and resize.
+`fso_dx12_viewport_probe.exe --hdr10` separately tests extended-range
+composition, HDR presentation and SDR screenshot conversion; add `--debug`
+only if Graphics Tools is installed.
+
+HDR10 game validation is deliberately separate from the default SDR path.
+On a validation build, run `-portable_mode -window -dx12
+-dx12_dev_hdr10 -hdr 200,1000` with post-processing enabled. Start with AA
+off, then repeat with FXAA. Verify paper white, highlights, SDR PNG capture,
+and fallback/recovery when the window moves between HDR and SDR monitors.
+No ordinary HDR menu entry is enabled for DX12.
+
+### Private first-sun DXR validation
+
+Build with the stock shader pack, `FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION=ON`
+and `FSO_D3D12_EMBED_PRIVATE_COMPUTE=ON`. On a hardware adapter with DXR Tier
+1.1 and Shader Model 6.5, run `-portable_mode -window -dx12 -dx12_dev_dxr_sun`.
+Keep stock deferred lighting and shadows on, and leave the ordinary shadow
+method at **Shadow Map**. Compare with the same scene and flags minus
+`-dx12_dev_dxr_sun`. Exercise both world and deferred cockpit lighting.
+
+The private request replaces only the first deferred sun's shadow visibility.
+Other suns and local lights retain their existing lighting; forward shading
+still uses raster shadows. The switch does not add ray-traced forward shadows,
+local-light shadows, or ambient occlusion, and does not enable the normal
+Ray Traced option. WARP and an omitted shader package are not substitutes.
+On hardware, run the separate DXR visibility probe as well, and report
+startup, probe, and game results independently.
+
+For a separate opt-in, use `-dx12_dev_dxr_point` in place of the sun switch.
+This adds deferred visibility for selected eligible point lights within the
+configured local-light budget, capped at four ranked candidates for this
+diagnostic, and includes the first-sun path. Cone and tube lights retain their
+ordinary shading but still count toward the same ranked budget. This switch
+does not add forward ray shadows, AO, or any saved option.
+Use `-dx12_dev_dxr_cone` to additionally trace eligible stock single- and
+dual-cone lights within that same local budget. The point-only flag keeps
+cone lights on the ordinary shading path. Use `-dx12_dev_dxr_tube` to also
+trace the selected stock tube lights; the finite ray ends at the emitter
+point chosen by the stock cylinder calculation.
+Use `-dx12_dev_dxr_ao 1` for private closest-hit ambient occlusion. It
+requires deferred lighting but not a particular shadow method or shadow
+quality. It may be combined with an explicit private shadow flag. The count
+is 1–16, independent of saved AO quality; the current mod lighting profile
+sets radius and strength. Ray AO multiplies baked AO in the ambient/environment
+pass and does not modify the emissive, sun or local-light passes.
+For a native AO-only check, compare an ambient-lit sunless scene with shadow
+quality Off, then repeat in a sunlit scene leaving ordinary Shadow Maps on.
+Treat the isolated ray mask, final ambient color and preservation of ordinary
+raster shadows as separate checks.
+`-dx12_dev_dxr_forward` adds inline queries against the original TLAS for the
+first sun on eligible lit, opaque, full-depth forward models. Cockpit,
+preview, translucent, animated and unsupported draws retain their raster
+path. Demonstrate a real eligible forward draw before calling this tested;
+a normal scene screenshot can exercise only deferred lighting or fallback.
+
+Use a reproducible scene with a point light, receiver and rigid caster; compare
+against the sun-only flag and confirm that lights excluded by the stock local
+budget retain ordinary lighting. The current implementation needs a physical
+Windows DXR run.
+
+The optional CMake path `FSO_D3D12_FSR_SDK_DIR` builds only the isolated
+SDK dispatch adapter against matching local AMD headers. It does not fetch
+runtime DLLs, enable the upscaler, or substitute for engine motion/depth
+integration. The Vulkan-only runtime bundle is not a DX12 runtime.
+
+The optional [local DX12 table-post shader workflow](LOCAL_POST_SHADER.md)
+audits one explicitly selected matching fragment replacement at build time.
+It is not a general runtime mod shader compiler.
+The [staged stock MSAA resolve](STAGED_MSAA.md) jointly selects material,
+color and depth. An optional embedded package and explicit `-dx12 -dx12_dev_msaa 4`
+route cleared, post-enabled deferred world geometry through the matched
+multisample producer and resolve. Cockpit and no-post rendering stay
+single-sampled; projected decals run only after the world targets resolve.
+Stencil writes and direct clears cannot target the unresolved MSAA scope.
+There is no change to the saved MSAA setting.
+
+The opt-in `fso_dx12_motion_probe` checks a real WARP motion/depth
+resolve given `temporal_motion_resolve.hlsl` compiled as `cs_6_0` (entry
+`main`). The linked `fso_dx12_ray_visibility_probe` requires a physical
+DXR 1.1 GPU and `raytracing_visibility.hlsl` compiled as `cs_6_5` (entry
+`main`). Build each by its explicit CMake target and pass the matching
+DXIL file as the first argument. The ray probe accepts `--debug` when
+Graphics Tools is installed. Neither target runs in the routine smoke job.
+Add `--point` to the ray probe in an embedded-compute build for an
+independent finite-emitter test with both world and cockpit masks and
+single/dual cone cutoffs and tube range. The synthetic input validates the
+masks, not stock scene rendering or full local-light shading.
+Use `--ao` to check nearest-hit falloff, finite radius and actual ambient
+attenuation on a separate synthetic fixture.
+Use `--forward` for a real opaque forward draw with an audited inline query,
+blocked/clear TLAS controls and rejection of missing or foreign recording
+leases. This does not prove which materials a real mission routes to forward.
+
+For a private validation build that consumes these shaders directly,
+`FSO_D3D12_EMBED_PRIVATE_COMPUTE=ON` and `FSO_D3D12_PRIVATE_COMPUTE_DXC`
+compile the repo-owned HLSL and verify the profile, thread-group size,
+constant offsets, resource bindings and inline ray-query contract before
+embedding it. This option alone does not enable motion, FSR or ray shadows.
+
+With the pinned AMD DX12 headers configured and a verified AMD DX12 runtime
+directory, the explicit `fso_dx12_fsr_scene_probe` target checks a scaled
+synthetic scene, native motion/depth resolve, accepted and discarded history,
+and the hardware SDK output. Pass the absolute DX12 runtime directory, not the
+Vulkan DLL bundle. The linked viewport probe additionally accepts
+`--fsr-bridge <absolute-runtime-dir> <audited-motion-shader-dir> [--debug]`.
+Use `compile_shader_probe.py --experimental-model-motion --require-all` plus the
+groups `model-forward-dynamic-motion`, `model-forward-dynamic-batched-motion`,
+`model-forward-dynamic-hull-motion`, and
+`model-forward-dynamic-batched-hull-motion`. This exercises one opaque
+stock model draw through the private frame bridge. A declared direct lens
+frame uses the original spatial composition without FSR jitter or history.
+The next clean frame restarts the temporal history. Supported non-batched
+opaque models use their last accepted visible pose, keyed by object and exact
+static geometry. A new or reappearing pose triggers a conservative reset.
+The opt-in batched support stages accepted visible stock submodel rows into
+a private copy of the transform buffer. It does not overwrite the shared stock
+buffer; rotation or offsets from unsupported effects are not inferred.
+The optional terminal straight-alpha or additive soft-particle phase uses
+the same SDK raster jitter and paired, render-resolution reactive and
+composition masks while leaving opaque depth and motion intact. Visible
+additive RGB marks both masks even with zero source alpha. Prepare the opt-in
+`stock-particle-soft-temporal` pair with
+`compile_shader_probe.py --experimental-temporal-particle --require-all`.
+Pass its output directory via `--fsr-particle-shaders` to the existing linked
+`--fsr-bridge` probe. This requires a matching AMD provider that accepts both
+masks. The private test checks the pre-upscale coverage and opaque/final HDR
+pixels. It does not establish subpixel accuracy or final motion/ghosting
+quality in a real mission, enable arbitrary transparency, or change the
+normal Graphics menu. A separate opt-in [controlled stock mission](PRIVATE_FSR_MISSION.md)
+uses the real engine scene lifecycle and can route known cockpit or
+Alcubierre frames to stock full-resolution native rendering before jitter.
+The compatible temporal subset also understands static bitmap sky rotation.
+This is not ordinary game FSR support. See the
+[original prop and FRED fixture recipe](MISSION_PREVIEW_ASSET.md) for a shared
+opaque baseline with the private OpenXR mission preview.
+
+With OpenXR builds, the explicit `fso_dx12_openxr_probe` target checks runtime
+adapter matching, stereo command recording, compositor submission and teardown.
+Use `--debug --frames 60` with Windows Graphics Tools; the separate
+`--stock-packet` mode uses a small controlled stock model queue. See
+[OpenXR probe instructions](OPENXR_PROBE.md) for separate headset visual checks.
+Both probes require real compatible hardware, do not run in ordinary CI, and
+do not validate stock mission gameplay.
+
+The optional `-dx12 -dx12_dev_xr_model_preview` desktop launch is separate
+from `-vr`: in a compatible validation build it previews a supported
+selected briefing ship hull using the same game D3D12 device and queue.
+It requires an available headset/runtime and exact adapter match at startup;
+with this explicit flag a failed check stops launch rather than silently
+substituting another device. Only a supported stock title strip already drawn by the desktop can be
+copied into both eyes. It does not show the full briefing UI, normal mission,
+HUD, cockpit or animated submodels in the headset. The separate
+`-dx12_dev_xr_mission_preview` mode is for one supported real mission prop
+captured from the exact ordinary world queue, and also leaves the rest of
+gameplay, cockpit and HUD desktop-only. A compatible lit prop uses stock
+per-eye forward lighting with ambient and directional lights only, not parity
+with desktop deferred lighting. Test unsupported selections,
+leaving the briefing and headset visibility/focus separately. In this private
+diagnostic, runtime frame pacing executes on the desktop render thread.
+See the dedicated [OpenXR instructions](OPENXR_PROBE.md) for limits.
+
+For ordinary validation in windowed mode, explicit `-render_res` and
+`-window_res` can request a smaller fixed world at the same aspect ratio as
+the initial window. World geometry, bloom and stock lens maps use that fixed
+size; scene tone/copy writes to drawable-sized composition for AA, overlays
+and screenshots. Compatible window resizing (with a one-pixel rounding
+tolerance) preserves the world targets; shrinking can downsample the
+fixed scene. A larger aspect mismatch skips acquisition instead of
+stretching. The linked `--fixed-world` fixture checks this native target
+separation, retained lens allocation, and normalized cockpit-depth
+lightshafts; the standalone clip test separately checks queued-clear remap.
+In this fixed-world mono profile, the native-resolution HUD option supplies
+the current drawable-to-world pixel ratio to the stock vector path renderer;
+world and bitmap-target paths still use 1x, and ImGui keeps its own target
+mapping. This does not implement legacy XR screen layers or logical-region
+readback. It is separate from the private FSR mission's relative half-size
+world and from native OpenXR previews.
 
 ## Release verification matrix
+
+Use the [Windows agent acceptance handoff](WINDOWS_AGENT_ACCEPTANCE.md) after
+the exact implementation candidate is nominated.
 
 Keep results tied to the exact source revision, shader pack, test assets and
 adapter. A later executable or shader pack needs its own evidence.

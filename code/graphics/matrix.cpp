@@ -48,11 +48,13 @@ struct velocity_camera {
 
 struct temporal_view {
 	velocity_camera scene;
+	matrix4 sky_view_proj;
 	velocity_camera cockpit;
 	matrix4 cockpit_last_view_proj;
 	vec3d cockpit_sway = vmd_zero_vector;
 	vec3d cockpit_last_sway = vmd_zero_vector;
 	bool reset_requested = true;
+	std::uint64_t scene_capture_serial = 0;
 };
 
 // In VR, each eye's previous frame is its own, not the other eye's
@@ -86,6 +88,11 @@ void gr_capture_scene_camera()
 {
 	auto& view = current_temporal_view();
 	view.scene.capture();
+	if (Gr_motion_vectors_active && gr_screen.mode == GraphicsAPI::Direct3D12) {
+		auto rotation = gr_view_matrix;
+		rotation.a1d[12] = rotation.a1d[13] = rotation.a1d[14] = 0.0f;
+		vm_matrix4_x_matrix4(&view.sky_view_proj, &gr_projection_matrix, &rotation);
+	}
 	view.cockpit_last_view_proj = view.cockpit.view_proj;
 	view.cockpit_last_sway = view.cockpit_sway;
 	Current_velocity_camera = &view.scene;
@@ -94,6 +101,12 @@ void gr_capture_scene_camera()
 	Scene_viewport_rect[1] = i2fl(gr_screen.offset_y) / i2fl(gr_screen.max_h);
 	Scene_viewport_rect[2] = i2fl(gr_screen.clip_width) / i2fl(gr_screen.max_w);
 	Scene_viewport_rect[3] = i2fl(gr_screen.clip_height) / i2fl(gr_screen.max_h);
+	++view.scene_capture_serial;
+}
+
+std::uint64_t gr_scene_camera_capture_serial()
+{
+	return current_temporal_view().scene_capture_serial;
 }
 
 void gr_begin_cockpit_camera(const matrix* ship_orient, const matrix* ship_last_orient, const vec3d* sway)
@@ -119,6 +132,11 @@ void gr_begin_cockpit_camera(const matrix* ship_orient, const matrix* ship_last_
 void gr_end_cockpit_camera()
 {
 	Current_velocity_camera = &current_temporal_view().scene;
+}
+
+void gr_get_scene_sky_projection(matrix4* view_proj)
+{
+	*view_proj = current_temporal_view().sky_view_proj;
 }
 
 void gr_get_velocity_camera(matrix4* view_proj, matrix4* previous_view_proj, float viewport_rect[4])

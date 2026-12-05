@@ -95,7 +95,7 @@ SwapChain::Event::~Event()
 }
 
 SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height, OutputEncoding encoding)
-	: _device(device.gpu), _queue(device.graphicsQueue), _encoding(encoding), _width(width), _height(height)
+	: _device(device.gpu), _queue(device.graphicsQueue), _window(window), _encoding(encoding), _width(width), _height(height)
 {
 	if (!window || !width || !height) {
 		throw std::invalid_argument("D3D12 swap chain requires a window and nonzero drawable size");
@@ -114,7 +114,10 @@ SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height,
 	check(device.factory->CreateSwapChainForHwnd(_queue.Get(), window, &desc, nullptr, nullptr, chain.GetAddressOf()),
 		"Create DXGI swap chain");
 	check(chain.As(&_chain), "Get DXGI flip-model swap chain");
-	negotiateOutputEncoding();
+	if (_encoding == OutputEncoding::Hdr10) {
+		check(device.factory.As(&_factory), "Get current D3D12 HDR factory");
+		refreshOutputEncoding();
+	}
 	check(device.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "Disable implicit DXGI fullscreen toggle");
 
 	D3D12_DESCRIPTOR_HEAP_DESC views{};
@@ -160,27 +163,61 @@ void SwapChain::checkDevice(HRESULT result, const char* operation) const
 	}
 }
 
-void SwapChain::negotiateOutputEncoding()
+bool SwapChain::monitorSupportsHdr10(IDXGIFactory1& factory, HMONITOR monitor) noexcept
 {
-	if (_encoding == OutputEncoding::Sdr) {
-		return; // Leave the existing SDR swap-chain defaults intact.
+	if (!monitor) {
+		return false;
 	}
+	for (UINT a = 0;; ++a) {
+		Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+		if (FAILED(factory.EnumAdapters1(a, adapter.GetAddressOf()))) {
+			return false;
+		}
+		for (UINT o = 0;; ++o) {
+			Microsoft::WRL::ComPtr<IDXGIOutput> output;
+			if (FAILED(adapter->EnumOutputs(o, output.GetAddressOf()))) {
+				break;
+			}
+			DXGI_OUTPUT_DESC desc{};
+			if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor || !desc.AttachedToDesktop) {
+				continue;
+			}
+			Microsoft::WRL::ComPtr<IDXGIOutput6> advanced;
+			DXGI_OUTPUT_DESC1 advancedDesc{};
+			return SUCCEEDED(output.As(&advanced)) && SUCCEEDED(advanced->GetDesc1(&advancedDesc)) &&
+				advancedDesc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+		}
+	}
+}
+
+void SwapChain::negotiateOutputEncoding(IDXGIFactory1& factory, HWND window)
+{
 	constexpr auto hdr10 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-	Microsoft::WRL::ComPtr<IDXGIOutput> output;
-	checkDevice(_chain->GetContainingOutput(output.GetAddressOf()), "Find D3D12 HDR output");
-	Microsoft::WRL::ComPtr<IDXGIOutput6> advanced;
-	check(output.As(&advanced), "Query D3D12 HDR output descriptor");
-	DXGI_OUTPUT_DESC1 desc{};
-	check(advanced->GetDesc1(&desc), "Read D3D12 HDR output descriptor");
-	if (desc.ColorSpace != hdr10) {
-		throw std::runtime_error("D3D12 HDR10 requires Windows HDR on the current display");
+	if (!monitorSupportsHdr10(factory, MonitorFromWindow(window, MONITOR_DEFAULTTONULL))) {
+		throw HResultError(DXGI_ERROR_UNSUPPORTED, "D3D12 HDR10 requires Windows HDR on the current display");
 	}
 	UINT support = 0;
 	checkDevice(_chain->CheckColorSpaceSupport(hdr10, &support), "Check D3D12 HDR10 swap-chain color space");
 	if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
-		throw std::runtime_error("D3D12 HDR10 color space is unavailable for presentation");
+		throw HResultError(DXGI_ERROR_UNSUPPORTED, "D3D12 HDR10 color space is unavailable for presentation");
 	}
 	checkDevice(_chain->SetColorSpace1(hdr10), "Set D3D12 HDR10 swap-chain color space");
+}
+
+void SwapChain::refreshOutputEncoding()
+{
+	if (_encoding == OutputEncoding::Sdr) {
+		return;
+	}
+	if (_recording) {
+		throw std::logic_error("Cannot refresh D3D12 output color during recording");
+	}
+	if (!_factory->IsCurrent()) {
+		Microsoft::WRL::ComPtr<IDXGIFactory1> current;
+		checkDevice(CreateDXGIFactory1(IID_PPV_ARGS(current.GetAddressOf())), "Refresh D3D12 HDR factory");
+		_factory = std::move(current);
+	}
+	negotiateOutputEncoding(*_factory.Get(), _window);
 }
 
 void SwapChain::bindTargets()
@@ -344,7 +381,7 @@ void SwapChain::resize(UINT width, UINT height)
 		frame.fence = 0;
 	}
 	checkDevice(_chain->ResizeBuffers(BufferCount, width, height, bufferFormat(), 0), "Resize DXGI back buffers");
-	negotiateOutputEncoding();
+	refreshOutputEncoding();
 	bindTargets();
 	_width = width;
 	_height = height;
@@ -528,9 +565,9 @@ SwapChain::Screenshot SwapChain::readbackAndResume(ID3D12Resource* source, UINT 
 }
 
 bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
-	std::array<UINT, 2> pixelAt, Screenshot* screenshot)
+	std::array<UINT, 2> pixelAt, Screenshot* screenshot, Hdr10Pixel* hdr10Validation)
 {
-	return submit(syncInterval, readback, onSubmit, context, pixelAt, screenshot);
+	return submit(syncInterval, readback, onSubmit, context, pixelAt, screenshot, hdr10Validation);
 }
 
 bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback)
@@ -540,11 +577,11 @@ bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::u
 		return false;
 	}
 	recording.commands->ClearRenderTargetView(recording.rtv, color.data(), 0, nullptr);
-	return submit(1, readback, nullptr, nullptr, {}, nullptr);
+	return submit(1, readback, nullptr, nullptr, {}, nullptr, nullptr);
 }
 
 bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
-	std::array<UINT, 2> pixelAt, Screenshot* screenshot)
+	std::array<UINT, 2> pixelAt, Screenshot* screenshot, Hdr10Pixel* hdr10Validation)
 {
 	if (!_recording || _failed || syncInterval > 4) {
 		throw std::logic_error("Cannot submit a D3D12 frame in the current state");
@@ -552,13 +589,16 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 	if ((readback || screenshot) && _encoding != OutputEncoding::Sdr) {
 		throw std::logic_error("D3D12 display readback requires SDR RGBA8; HDR10 is packed PQ");
 	}
-	if (readback && (pixelAt[0] >= _width || pixelAt[1] >= _height)) {
+	if (hdr10Validation && _encoding != OutputEncoding::Hdr10) {
+		throw std::logic_error("Packed PQ validation readback requires an HDR10 backbuffer");
+	}
+	if ((readback || hdr10Validation) && (pixelAt[0] >= _width || pixelAt[1] >= _height)) {
 		throw std::out_of_range("D3D12 readback pixel is outside the drawable");
 	}
 	auto& frame = _frames[_recordingIndex];
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-	footprint.Footprint = {Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
-	UINT64 copyBytes = 4;
+	footprint.Footprint = {bufferFormat(), 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+	UINT64 copyBytes = sizeof(std::uint32_t);
 	size_t packedRowBytes = 0;
 	Screenshot pixels;
 	if (screenshot) {
@@ -576,11 +616,11 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 		pixels.height = _height;
 		pixels.rgba.resize(packedRowBytes * rows);
 	}
-	if (readback || screenshot) {
+	if (readback || screenshot || hdr10Validation) {
 		prepareReadback(screenshot ? copyBytes : D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
 	}
 	_failed = true;
-	if (readback || screenshot) {
+	if (readback || screenshot || hdr10Validation) {
 		transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		D3D12_TEXTURE_COPY_LOCATION source{};
 		source.pResource = frame.target.Get();
@@ -616,7 +656,7 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 	}
 	checkDevice(presented, "Present DXGI frame");
 	_occluded = presented == DXGI_STATUS_OCCLUDED;
-	if (readback || screenshot) {
+	if (readback || screenshot || hdr10Validation) {
 		wait(frame.fence);
 		const D3D12_RANGE readRange{0, static_cast<SIZE_T>(copyBytes)};
 		void* data = nullptr;
@@ -632,6 +672,9 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 			const auto at = screenshot ? static_cast<size_t>(pixelAt[1]) * footprint.Footprint.RowPitch +
 				static_cast<size_t>(pixelAt[0]) * 4 : 0;
 			std::memcpy(readback->data(), rows + at, readback->size());
+		}
+		if (hdr10Validation) {
+			std::memcpy(&hdr10Validation->packed, rows, sizeof(hdr10Validation->packed));
 		}
 		const D3D12_RANGE noWrites{0, 0};
 		_readback->Unmap(0, &noWrites);

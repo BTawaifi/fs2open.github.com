@@ -45,6 +45,9 @@ public:
 	// output PQ/BT.2020 pixels; the game viewport still uses SDR.
 	SwapChain(const Device& device, HWND window, UINT width, UINT height,
 		OutputEncoding encoding = OutputEncoding::Sdr);
+	// Use a current factory: existing swap chains can retain stale output objects.
+	static bool monitorSupportsHdr10(IDXGIFactory1& factory, HMONITOR monitor) noexcept;
+	OutputEncoding outputEncoding() const noexcept { return _encoding; }
 	DXGI_FORMAT bufferFormat() const noexcept
 	{
 		return _encoding == OutputEncoding::Hdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : Format;
@@ -70,12 +73,21 @@ public:
 		UINT width = 0, height = 0;
 		std::vector<std::uint8_t> rgba; // Tight, top-down swap-chain RGBA8.
 	};
+	// Validation-only sample of the actual R10G10B10A2 PQ backbuffer. This
+	// packed value is not an SDR screenshot or a display luminance reading.
+	struct Hdr10Pixel {
+		std::uint32_t packed = 0;
+		constexpr std::uint32_t red() const noexcept { return packed & 1023; }
+		constexpr std::uint32_t green() const noexcept { return (packed >> 10) & 1023; }
+		constexpr std::uint32_t blue() const noexcept { return (packed >> 20) & 1023; }
+		constexpr std::uint32_t alpha() const noexcept { return packed >> 30; }
+	};
 	using Submission = void (*)(void* context) noexcept;
 	// Optional readback waits for this submission; normal presents never
 	// allocate or map the readback resource. Outputs survive later resizes.
 	bool submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback = nullptr,
 		Submission onSubmit = nullptr, void* context = nullptr, std::array<UINT, 2> pixelAt = {},
-		Screenshot* screenshot = nullptr);
+		Screenshot* screenshot = nullptr, Hdr10Pixel* hdr10Validation = nullptr);
 	void discardFrame();
 	bool canRecord() const noexcept { return _recording && !_failed; }
 	// Submit the recorded prefix, synchronously read current same-list
@@ -115,6 +127,9 @@ public:
 	// The caller must stop using this instance after any error.
 	bool renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback = nullptr);
 	void resize(UINT width, UINT height);
+	// Refresh a negotiated HDR color space after a monitor move even if
+	// the drawable size did not change. Call only between recordings.
+	void refreshOutputEncoding();
 	void finish();
 	UINT width() const noexcept { return _width; }
 	UINT height() const noexcept { return _height; }
@@ -134,7 +149,7 @@ private:
 		UINT64 fence = 0;
 	};
 	void bindTargets();
-	void negotiateOutputEncoding();
+	void negotiateOutputEncoding(IDXGIFactory1& factory, HWND window);
 	void wait(UINT64 value);
 	UINT64 signal();
 	void resolveCheckpoint(UINT64 value) noexcept;
@@ -143,8 +158,9 @@ private:
 	void prepareReadback(UINT64 bytes);
 	void checkDevice(HRESULT result, const char* operation) const;
 	bool submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
-		std::array<UINT, 2> pixelAt, Screenshot* screenshot);
+		std::array<UINT, 2> pixelAt, Screenshot* screenshot, Hdr10Pixel* hdr10Validation);
 
+	Microsoft::WRL::ComPtr<IDXGIFactory1> _factory;
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	Microsoft::WRL::ComPtr<ID3D12CommandQueue> _queue;
 	Microsoft::WRL::ComPtr<IDXGISwapChain3> _chain;
@@ -156,6 +172,7 @@ private:
 	Event _event;
 	std::shared_ptr<Checkpoint::FrameTarget> _frameCheckpoint;
 	UINT64 _nextFence = 1;
+	const HWND _window;
 	const OutputEncoding _encoding;
 	UINT _width = 0;
 	UINT _height = 0;

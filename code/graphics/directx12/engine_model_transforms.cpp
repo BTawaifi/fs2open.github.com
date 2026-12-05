@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace graphics::directx12 {
 namespace {
@@ -53,7 +54,7 @@ void EngineModelTransforms::clear() noexcept
 
 FrameUpload::Slice EngineModelTransforms::bind(FrameUpload& upload, const BufferStore& buffers,
 	const indexed_vertex_source& source, const vertex_buffer& mesh, std::size_t group,
-	int matrixOffset, int previousStride)
+	int matrixOffset, int previousStride, TemporalBatch* temporal)
 {
 	if (_bytes.empty() || matrixOffset < 0 || previousStride < 0 ||
 		group >= mesh.tex_buf.size() || !source.Ibuffer_handle.isValid() || !source.Vbuffer_handle.isValid() ||
@@ -64,6 +65,14 @@ FrameUpload::Slice EngineModelTransforms::bind(FrameUpload& upload, const Buffer
 	const auto endOfPrevious = add(static_cast<std::size_t>(matrixOffset), static_cast<std::size_t>(previousStride));
 	if (endOfPrevious >= matrixCount) {
 		throw std::out_of_range("Native batched model transform uniform offset exceeds its uploaded table");
+	}
+	if (temporal && (previousStride <= 0 || previousStride > MaxTemporalSubmodels ||
+		static_cast<std::size_t>(previousStride) > matrixCount - endOfPrevious)) {
+		throw std::out_of_range("Native temporal batch needs complete bounded current/previous stock spans");
+	}
+	std::vector<bool> referenced;
+	if (temporal) {
+		referenced.resize(static_cast<std::size_t>(previousStride));
 	}
 	const auto& ids = modelIdLayout(mesh);
 	const auto& vertices = buffers.data(source.Vbuffer_handle.value());
@@ -102,6 +111,39 @@ FrameUpload::Slice EngineModelTransforms::bind(FrameUpload& upload, const Buffer
 			(previousStride > 0 && static_cast<double>(id) >= previousStride)) {
 			throw std::out_of_range("Native batched model references a submodel outside its transform table");
 		}
+		if (temporal) {
+			referenced[static_cast<std::size_t>(id)] = true;
+		}
+	}
+	if (temporal) {
+		// This draw's base becomes zero. Preserve its full current/previous
+		// block and original ID/stride addressing, without touching _bytes
+		// or any existing shared GPU upload from this command list.
+		const auto bytes = 2 * referenced.size() * MatrixBytes;
+		auto local = upload.allocate(bytes, D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+		std::memcpy(local.cpu, _bytes.data() + static_cast<std::size_t>(matrixOffset) * MatrixBytes, bytes);
+		for (std::size_t id = 0; id < referenced.size(); ++id) {
+			if (!referenced[id]) {
+				continue;
+			}
+			auto key = temporal->geometryKey;
+			static_assert(TemporalObjectHistory::Key{}.size() == 24);
+			key[22] = id + 1; // Zero is reserved for the non-batched pose.
+			key[23] = ids.offset;
+			TemporalMatrix current{}, previous{};
+			auto* const prior = local.cpu + (referenced.size() + id) * MatrixBytes;
+			std::memcpy(current.data(), local.cpu + id * MatrixBytes, MatrixBytes);
+			std::memcpy(previous.data(), prior, MatrixBytes);
+			TemporalBatchRowDiagnostic diagnostic{id, previous};
+			diagnostic.visible = stageAcceptedStockBatchRow(temporal->history, key, current, previous, &diagnostic.usedAccepted);
+			temporal->anyVisible |= diagnostic.visible;
+			std::memcpy(prior, previous.data(), MatrixBytes);
+			if (temporal->observer) {
+				std::memcpy(diagnostic.stagedPrior.data(), prior, MatrixBytes);
+				(*temporal->observer)(diagnostic);
+			}
+		}
+		return local;
 	}
 	if (!_uploaded.resource || !upload.owns(_ticket)) {
 		_uploaded = upload.allocate(_bytes.size(), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
