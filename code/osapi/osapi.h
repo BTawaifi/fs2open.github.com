@@ -407,6 +407,13 @@ namespace os
 	 */
 	void setMainViewPort(Viewport* mainView);
 
+	// Borrow a native main viewport without moving SDL window ownership away
+	// from its renderer. Register/unregister on the main thread, and release
+	// the renderer before shutting down SDL. An existing main is not replaced.
+	bool registerBorrowedMainViewport(Viewport& viewport);
+	void unregisterBorrowedMainViewport(const Viewport& viewport) noexcept;
+	bool hasBorrowedMainViewport() noexcept;
+
 	/**
 	 * @brief Gets the main viewport of the application
 	 * @return The main viewport, can be @c nullptr if it hasn't been set yet

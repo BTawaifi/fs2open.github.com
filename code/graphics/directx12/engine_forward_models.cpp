@@ -53,16 +53,48 @@ void validateMaterial(const model_material& material)
 {
 	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT | MODEL_SDR_FLAG_GLOW;
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
-	const auto depth = material.get_depth_mode();
-	const auto& mask = material.get_color_mask();
 	if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported) || material.get_hull_optics() ||
 		material.uses_thick_outlines() || material.is_shadow_casting() || material.get_animated_effect() >= 0 ||
-		material.get_blend_mode() != ALPHA_BLEND_NONE || material.has_buffer_blend_modes() ||
-		material.get_fill_mode() != GR_FILL_MODE_SOLID || !mask.x || !mask.y || !mask.z || !mask.w ||
-		material.get_depth_bias() || material.is_stencil_enabled() ||
-		(depth != ZBUFFER_TYPE_FULL && depth != ZBUFFER_TYPE_READ)) {
-		throw std::invalid_argument("Material requires a D3D12 model pipeline outside the opaque forward subset");
+		material.has_buffer_blend_modes() || material.get_fill_mode() != GR_FILL_MODE_SOLID ||
+		material.get_depth_bias() || material.is_stencil_enabled()) {
+		throw std::invalid_argument("Material requires a D3D12 model pipeline outside the diffuse forward subset");
 	}
+}
+
+ForwardModel::Blend blendFor(gr_alpha_blend blend)
+{
+	using Blend = ForwardModel::Blend;
+	switch (blend) {
+	case ALPHA_BLEND_NONE: return Blend::Opaque;
+	case ALPHA_BLEND_ADDITIVE: return Blend::Additive;
+	case ALPHA_BLEND_ALPHA_ADDITIVE: return Blend::AlphaAdditive;
+	case ALPHA_BLEND_ALPHA_BLEND_ALPHA: return Blend::StraightAlpha;
+	case ALPHA_BLEND_ALPHA_BLEND_SRC_COLOR: return Blend::SourceColor;
+	case ALPHA_BLEND_PREMULTIPLIED: return Blend::PremultipliedAlpha;
+	default: throw std::invalid_argument("Unknown engine model blend mode");
+	}
+}
+
+ForwardModel::Format formatFor(const model_material& material, const EngineForwardModels::Frame& frame, bool glow)
+{
+	ForwardModel::Format format{frame.colorFormat, frame.depthFormat};
+	format.cull = material.get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
+	format.frontCounterClockwise = frame.frontCounterClockwise;
+	format.glow = glow;
+	switch (material.get_depth_mode()) {
+	case ZBUFFER_TYPE_NONE: format.depthCompare = format.depthWrite = FALSE; break;
+	case ZBUFFER_TYPE_READ: format.depthCompare = TRUE; format.depthWrite = FALSE; break;
+	case ZBUFFER_TYPE_WRITE: format.depthCompare = FALSE; format.depthWrite = TRUE; break;
+	case ZBUFFER_TYPE_FULL: format.depthCompare = format.depthWrite = TRUE; break;
+	default: throw std::invalid_argument("Unknown engine model depth mode");
+	}
+	format.blend = blendFor(material.get_blend_mode());
+	const auto mask = material.get_color_mask();
+	format.colorWriteMask = (mask.x ? D3D12_COLOR_WRITE_ENABLE_RED : 0) |
+		(mask.y ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) | (mask.z ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) |
+		(mask.w ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
+	format.coverageAlpha = frame.coverageAlpha;
+	return format;
 }
 
 bool sameNativeLayout(const vertex_layout& left, const vertex_layout& right)
@@ -133,6 +165,8 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 		const auto& f = entry.format;
 		if (entry.hdr == hdr && entry.lit == lit && f.color == format.color && f.depth == format.depth &&
 			f.depthWrite == format.depthWrite && f.cull == format.cull && f.glow == format.glow &&
+			f.depthCompare == format.depthCompare && f.blend == format.blend &&
+			f.colorWriteMask == format.colorWriteMask && f.coverageAlpha == format.coverageAlpha &&
 			f.frontCounterClockwise == format.frontCounterClockwise && entry.stride == mesh.stride &&
 			sameNativeLayout(entry.layout, mesh.layout)) {
 			return *entry.pipeline;
@@ -179,9 +213,7 @@ void EngineForwardModels::install(screen& dispatch)
 		const auto map = material->get_texture_map(TM_BASE_TYPE);
 		const auto glowMap = material->get_texture_map(TM_GLOW_TYPE);
 		const auto sampler = samplerFor(*material);
-		const ForwardModel::Format format{frame->colorFormat, frame->depthFormat,
-			material->get_cull_mode() ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE, frame->frontCounterClockwise,
-			material->get_depth_mode() == ZBUFFER_TYPE_FULL ? TRUE : FALSE, glowMap >= 0};
+		const auto format = formatFor(*material, *frame, glowMap >= 0);
 		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit());
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
 		// The shared model packer addresses animated frames in a logical bitmap

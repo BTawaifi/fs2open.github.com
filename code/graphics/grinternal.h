@@ -17,6 +17,8 @@
 #include "graphics/font.h"
 #include "graphics/post_processing.h"
 
+#include <functional>
+
 extern ubyte Gr_original_palette[768];		// The palette 
 extern ubyte Gr_current_palette[768];
 
@@ -74,6 +76,12 @@ typedef enum gr_zbuffer_type {
 } gr_zbuffer_type;
 
 namespace graphics {
+
+namespace directx12 {
+// Private bridge to the same screen sizing/color initialization used by gr_init.
+// The returned action restores the previous screen after renderer teardown.
+std::function<void()> initializeDevelopmentScreen(int width, int height, int depth, float centerAspectRatio);
+}
 
 extern std::unique_ptr<PostProcessingManager> Post_processing_manager;
 

@@ -1,9 +1,11 @@
 #include "engine_frame_bridge.h"
 #include "shader_pack.h"
 
+#include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
 
 #include <algorithm>
+#include <exception>
 
 extern float Gr_gamma;
 
@@ -101,12 +103,17 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_bm_create);
 	remember(_dispatch.gf_bm_data);
 	remember(_dispatch.gf_bm_free_data);
+	remember(_dispatch.gf_bm_make_render_target);
+	remember(_dispatch.gf_bm_set_render_target);
+	remember(_dispatch.gf_push_debug_group);
+	remember(_dispatch.gf_pop_debug_group);
 	remember(_dispatch.gf_render_primitives);
 	remember(_dispatch.gf_render_model);
 	remember(_dispatch.gf_setup_frame);
 	remember(_dispatch.gf_flip);
 	remember(_dispatch.gf_scene_texture_begin);
 	remember(_dispatch.gf_scene_texture_end);
+	remember(_dispatch.gf_copy_effect_texture);
 	remember(_dispatch.gf_set_clear_color);
 	remember(_dispatch.gf_clear);
 	remember(_dispatch.gf_zbuffer_clear);
@@ -127,10 +134,21 @@ void EngineFrameBridge::install()
 	High_dynamic_range = false;
 	_primitives->install(_dispatch);
 	_models->install(_dispatch);
+	_dispatch.gf_bm_set_render_target = [this](int handle, int face) { return setBitmapTarget(handle, face); };
+	// Shared debug scopes can span lazy acquisition and multiple native passes.
+	_dispatch.gf_push_debug_group = [](const char*) {};
+	_dispatch.gf_pop_debug_group = [] {};
 	_dispatch.gf_setup_frame = [this] { setupFrame(); };
 	_dispatch.gf_flip = [this] { flip(); };
 	_dispatch.gf_scene_texture_begin = [this] { beginScene(); };
 	_dispatch.gf_scene_texture_end = [this] { endScene(); };
+	// Both modes currently use a single HDR copy. A dedicated lens mip
+	// chain and the warp/effect consumers are not installed by this bridge.
+	_dispatch.gf_copy_effect_texture = [this](EffectSnapshotMode) {
+		if (_phase == Phase::Scene && !_skipped && !_bitmapTarget) {
+			_viewport.captureEffectSnapshot();
+		}
+	};
 	_dispatch.gf_clear = [this] { clearColor(); };
 	_dispatch.gf_set_clear_color = [this](int red, int green, int blue) {
 		auto& color = _dispatch.current_clear_color;
@@ -178,7 +196,7 @@ bool EngineFrameBridge::acquire()
 void EngineFrameBridge::beginScene(bool clear)
 {
 	const bool drawable = acquire();
-	if (_phase != Phase::Ready) {
+	if (_phase != Phase::Ready || _bitmapTarget) {
 		throw std::logic_error("D3D12 scene start follows rendering already routed in this frame");
 	}
 	if (drawable) {
@@ -203,7 +221,7 @@ void EngineFrameBridge::beginScene(bool clear)
 
 void EngineFrameBridge::endScene()
 {
-	if (_phase != Phase::Scene) {
+	if (_phase != Phase::Scene || _bitmapTarget) {
 		throw std::logic_error("D3D12 scene end requires a corresponding scene start");
 	}
 	if (_previousSceneHdr) {
@@ -243,7 +261,7 @@ void EngineFrameBridge::beginComposition()
 bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback)
 {
 	try {
-		if (_phase == Phase::Scene) {
+		if (_phase == Phase::Scene || _bitmapTarget) {
 			throw std::logic_error("D3D12 flip cannot close an unfinished game scene");
 		}
 		if (!acquire()) {
@@ -283,8 +301,36 @@ void EngineFrameBridge::resetFrame() noexcept
 
 void EngineFrameBridge::discardFrame()
 {
+	std::exception_ptr restoreError;
+	if (&_dispatch == &gr_screen && _dispatch.rendering_to_texture >= 0) {
+		// Restore the shared screen dimensions and orthographic projection
+		// before abandoning this command list.
+		try { bm_set_render_target(-1); } catch (...) { restoreError = std::current_exception(); }
+	}
+	_primitives->bitmaps().abandonTarget();
+	_bitmapTarget.reset();
 	resetFrame();
 	_viewport.discardFrame();
+	if (restoreError) {
+		std::rethrow_exception(restoreError);
+	}
+}
+
+int EngineFrameBridge::setBitmapTarget(int handle, int face)
+{
+	auto& bitmaps = _primitives->bitmaps();
+	if (handle >= 0 && (!bitmaps.canRenderTo(handle, face) || !acquire())) {
+		return 0;
+	}
+	if (_bitmapTarget) {
+		bitmaps.endTarget(*_viewport.activeFrame());
+		_bitmapTarget.reset();
+	}
+	_viewportRegion.reset();
+	if (handle >= 0) {
+		_bitmapTarget = bitmaps.beginTarget(handle, *_viewport.activeFrame(), _viewport.transientUpload());
+	}
+	return 1;
 }
 
 D3D12_RECT EngineFrameBridge::clip(UINT width, UINT height) const
@@ -348,11 +394,16 @@ void EngineFrameBridge::clearColor()
 		return;
 	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto area = clip(frame.width, frame.height);
+	const auto area = _bitmapTarget ? clip(_bitmapTarget->width, _bitmapTarget->height) : clip(frame.width, frame.height);
 	if (!nonempty(area)) {
 		return;
 	}
 	const auto& color = _dispatch.current_clear_color;
+	if (_bitmapTarget) {
+		const float value[] = {normalized(color.red), normalized(color.green), normalized(color.blue), 1.0f};
+		frame.commands->ClearRenderTargetView(_bitmapTarget->rtv, value, 1, &area);
+		return;
+	}
 	_clears.push_back({{normalized(color.red), normalized(color.green), normalized(color.blue), 1.0f}, area});
 	if (_phase == Phase::Scene) {
 		flushClears(frame, _viewport.activeSceneGeometry().value().color);
@@ -379,8 +430,14 @@ void EngineFrameBridge::clearDepth(int enable)
 		return;
 	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto area = clip(frame.width, frame.height);
+	const auto area = _bitmapTarget ? clip(_bitmapTarget->width, _bitmapTarget->height) : clip(frame.width, frame.height);
 	if (!nonempty(area)) {
+		return;
+	}
+	if (_bitmapTarget) {
+		if (_bitmapTarget->dsv.ptr) {
+			frame.commands->ClearDepthStencilView(_bitmapTarget->dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 1, &area);
+		}
 		return;
 	}
 	_depthClears.push_back(area);
@@ -399,18 +456,24 @@ std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget()
 		return std::nullopt;
 	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto area = clip(frame.width, frame.height);
-	const auto vp = drawViewport(frame.width, frame.height);
+	const auto width = _bitmapTarget ? _bitmapTarget->width : frame.width;
+	const auto height = _bitmapTarget ? _bitmapTarget->height : frame.height;
+	const auto area = clip(width, height);
+	const auto vp = drawViewport(width, height);
 	if (!nonempty(area) || !vp) {
 		return std::nullopt;
 	}
-	if (_phase == Phase::Ready) {
+	if (_phase == Phase::Ready && !_bitmapTarget) {
 		beginComposition();
 	}
 	const auto depthConvention = _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL
 		? DefaultMaterialPass::ClipDepth::OpenGL : DefaultMaterialPass::ClipDepth::ZeroToOne;
 	DefaultMaterialPass::Target target{};
-	if (_phase == Phase::Scene) {
+	if (_bitmapTarget) {
+		target = {_bitmapTarget->rtv, _bitmapTarget->dsv, _bitmapTarget->format,
+			_bitmapTarget->dsv.ptr ? EngineBitmaps::TargetDepthFormat : DXGI_FORMAT_UNKNOWN,
+			*vp, area, High_dynamic_range, false, depthConvention, _options.primitiveFrontCounterClockwise};
+	} else if (_phase == Phase::Scene) {
 		const auto views = _viewport.activeSceneGeometry().value();
 		target = {views.color, views.depth, SceneTargets::colorFormat(SceneTargets::Color::Scene),
 			SceneTargets::DepthFormat, *vp, area, _sceneTone.has_value(), false,
@@ -432,17 +495,24 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 		return std::nullopt;
 	}
 	const auto& frame = *_viewport.activeFrame();
-	const auto area = clip(frame.width, frame.height);
-	const auto vp = drawViewport(frame.width, frame.height);
+	const auto width = _bitmapTarget ? _bitmapTarget->width : frame.width;
+	const auto height = _bitmapTarget ? _bitmapTarget->height : frame.height;
+	const auto area = clip(width, height);
+	const auto vp = drawViewport(width, height);
 	if (!nonempty(area) || !vp) {
 		return std::nullopt;
 	}
-	if (_phase == Phase::Ready) {
+	if (_phase == Phase::Ready && !_bitmapTarget) {
 		beginComposition();
 	}
 	D3D12_CPU_DESCRIPTOR_HANDLE color{}, depth{};
 	DXGI_FORMAT colorFormat, depthFormat;
-	if (_phase == Phase::Scene) {
+	if (_bitmapTarget) {
+		color = _bitmapTarget->rtv;
+		depth = _bitmapTarget->dsv;
+		colorFormat = _bitmapTarget->format;
+		depthFormat = depth.ptr ? EngineBitmaps::TargetDepthFormat : DXGI_FORMAT_UNKNOWN;
+	} else if (_phase == Phase::Scene) {
 		const auto views = _viewport.activeSceneGeometry().value();
 		color = views.color;
 		depth = views.depth;

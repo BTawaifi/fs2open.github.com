@@ -6,16 +6,20 @@
 namespace graphics::directx12 {
 
 // Private ownership boundary for the Windows development renderer. This
-// is not registered with gr_init's renderer selector. Bootstrap gr_screen
-// with the shared onscreen size/scale state before calling this, and leave
-// the public mode unset (Default). The platform must outlive the owner.
-//
-// The owner keeps its window out of the osapi viewport registry for now:
-// that registry cannot independently unregister an owned main viewport.
-// Use viewport() for consumers with an explicit window lifetime. Shut down
-// shared GPU/font/bitmap consumers before releasing the owner.
+// does not register a renderer option with gr_init and intentionally leaves
+// Gr_inited unset: unfinished game hooks must not be invoked as if ready.
+// The platform and SDL video subsystem must outlive the owner. Release shared
+// bitmap/font consumers first; then the owner drains GPU work before its
+// SDL window is destroyed. The OS only borrows the window as its main viewport.
 class EngineStartup {
 public:
+	// Run the stock gr_init sizing/color path before native window and
+	// renderer setup; restore all bootstrap state on failure and teardown.
+	static std::unique_ptr<EngineStartup> bootstrapGameWindow(os::GraphicsOperations& platform,
+		const os::ViewPortProperties& props, EngineFrameBridge::Options options,
+		int renderWidth, int renderHeight, int depth = 32, float centerAspectRatio = -1.0f);
+
+	// For callers that already set up the global screen size and scale.
 	EngineStartup(os::GraphicsOperations& platform, const os::ViewPortProperties& props,
 		EngineFrameBridge::Options options);
 	~EngineStartup();
@@ -30,6 +34,7 @@ private:
 	std::unique_ptr<os::Viewport> _viewport;
 	std::unique_ptr<EngineFrameBridge> _bridge;
 	std::function<void()> _restoreClip;
+	std::function<void()> _restoreScreen;
 };
 
 } // namespace graphics::directx12

@@ -65,10 +65,13 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
+#include <utility>
 
 #define GR_CAPABILITY_ENTRY(capability) gr_capability_def{ gr_capability::CAPABILITY_##capability, #capability }
 
@@ -2333,11 +2336,9 @@ static void gr_init_function_pointers(GraphicsAPI mode) {
 	}
 }
 
-static bool gr_init_sub(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI mode, int width, int height,
-						int depth, float center_aspect_ratio)
+static void gr_init_screen_layout(GraphicsAPI mode, int width, int height, int depth, float center_aspect_ratio)
 {
 	int res = GR_1024;
-	bool rc = false;
 
 	float aspect_ratio = (float)width / (float)height;
 
@@ -2432,6 +2433,80 @@ static bool gr_init_sub(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, G
 	gr_screen.save_max_h_unscaled_zoomed = gr_screen.max_h_unscaled_zoomed;
 
 	init_colors();
+}
+
+static float gr_default_center_aspect(int width, int height)
+{
+	const auto aspect = static_cast<float>(width) / static_cast<float>(height);
+	return aspect > 3.5f ? aspect * 0.3f : aspect;
+}
+
+std::function<void()> graphics::directx12::initializeDevelopmentScreen(int width, int height, int depth,
+	float centerAspectRatio)
+{
+	if (Gr_inited || gr_screen.mode != GraphicsAPI::Default || bmpman_count_bitmaps() >= 0 ||
+		os::getMainViewport() || Is_standalone || Fred_running || Cmdline_enable_vr) {
+		throw std::logic_error("D3D12 development screen requires an idle desktop game bootstrap");
+	}
+	if (width <= 0 || width > UINT16_MAX || height <= 0 || height > UINT16_MAX ||
+		depth != 32 || !std::isfinite(centerAspectRatio)) {
+		throw std::invalid_argument("Invalid D3D12 development screen dimensions, aspect, or pixel depth");
+	}
+	if (centerAspectRatio <= 0.0f) {
+		centerAspectRatio = gr_default_center_aspect(width, height);
+	}
+	// The center region must round to a positive number on each axis. An
+	// arbitrary extreme requested aspect would leave the menu scale invalid.
+	if (height * centerAspectRatio < 1.0f || width / centerAspectRatio < 1.0f) {
+		throw std::invalid_argument("D3D12 development screen aspect produces an empty center region");
+	}
+
+	static constexpr std::array<float*, 20> scales = {
+		&Gr_full_resize_X, &Gr_full_resize_Y, &Gr_full_center_resize_X, &Gr_full_center_resize_Y,
+		&Gr_resize_X, &Gr_resize_Y, &Gr_menu_offset_X, &Gr_menu_offset_Y,
+		&Gr_menu_zoomed_offset_X, &Gr_menu_zoomed_offset_Y,
+		&Gr_save_full_resize_X, &Gr_save_full_resize_Y, &Gr_save_full_center_resize_X, &Gr_save_full_center_resize_Y,
+		&Gr_save_resize_X, &Gr_save_resize_Y, &Gr_save_menu_offset_X, &Gr_save_menu_offset_Y,
+		&Gr_save_menu_zoomed_offset_X, &Gr_save_menu_zoomed_offset_Y,
+	};
+	static constexpr std::array<color_gun*, 12> colors = {
+		&Gr_red, &Gr_green, &Gr_blue, &Gr_alpha, &Gr_t_red, &Gr_t_green, &Gr_t_blue, &Gr_t_alpha,
+		&Gr_ta_red, &Gr_ta_green, &Gr_ta_blue, &Gr_ta_alpha,
+	};
+	std::array<float, scales.size()> previousScales{};
+	std::array<color_gun, colors.size()> previousColors{};
+	for (size_t i = 0; i < scales.size(); ++i) {
+		previousScales[i] = *scales[i];
+	}
+	for (size_t i = 0; i < colors.size(); ++i) {
+		previousColors[i] = *colors[i];
+	}
+	std::function<void()> restore = [previous = gr_screen, previousScales, previousColors,
+			previousCustom = Save_custom_screen_size]() mutable noexcept {
+		gr_screen = std::move(previous);
+		Save_custom_screen_size = previousCustom;
+		for (size_t i = 0; i < scales.size(); ++i) {
+			*scales[i] = previousScales[i];
+		}
+		for (size_t i = 0; i < colors.size(); ++i) {
+			*colors[i] = previousColors[i];
+		}
+	};
+	try {
+		gr_screen = {};
+		gr_init_screen_layout(GraphicsAPI::Default, width, height, depth, centerAspectRatio);
+	} catch (...) {
+		restore();
+		throw;
+	}
+	return restore;
+}
+
+static bool gr_init_sub(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI mode, int width, int height,
+						int depth, float center_aspect_ratio)
+{
+	gr_init_screen_layout(mode, width, height, depth, center_aspect_ratio);
+	bool rc = false;
 
 	switch (mode) {
 	case GraphicsAPI::OpenGL:
@@ -2508,6 +2583,12 @@ SCP_string gr_capability_to_human_readable_string(gr_capability capability)
 
 bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI d_mode, int d_width, int d_height, int d_depth)
 {
+	// The incomplete native prototype never installs public game dispatch.
+	// Do not overwrite a development owner or silently replace its window.
+	if (os::hasBorrowedMainViewport()) {
+		return false;
+	}
+
 	int width = 1024, height = 768, depth = 32;
 	GraphicsAPI mode = GraphicsAPI::OpenGL;
 	float center_aspect_ratio = -1.0f;
@@ -2778,12 +2859,7 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 #endif
 
 	if (center_aspect_ratio <= 0.0f) {
-		float aspect_ratio = (float)width / (float)height;
-		if (aspect_ratio > 3.5f) {
-			center_aspect_ratio = aspect_ratio * 0.3f;
-		} else {
-			center_aspect_ratio = aspect_ratio;
-		}
+		center_aspect_ratio = gr_default_center_aspect(width, height);
 	}
 
 	// now try to actually init everything...

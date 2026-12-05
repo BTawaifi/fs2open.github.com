@@ -62,6 +62,7 @@ private:
 	void beginComposition();
 	void clearColor();
 	void clearDepth(int enable);
+	int setBitmapTarget(int handle, int face);
 	void flushDepthClears(D3D12_CPU_DESCRIPTOR_HANDLE depth);
 	void flushClears(const SwapChain::Recording& frame, D3D12_CPU_DESCRIPTOR_HANDLE target);
 	std::optional<EnginePrimitives::DrawFrame> primitiveTarget();
@@ -86,6 +87,7 @@ private:
 	// Destroy/drain the viewport before freeing PSOs and buffer/bitmap owners.
 	ViewportRenderer _viewport;
 	std::optional<ToneMapping> _sceneTone;
+	std::optional<EngineBitmaps::RenderTarget> _bitmapTarget;
 	std::optional<bool> _previousSceneHdr;
 	std::vector<Clear> _clears;
 	std::vector<D3D12_RECT> _depthClears;

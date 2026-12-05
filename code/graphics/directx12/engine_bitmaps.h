@@ -18,6 +18,18 @@ public:
 	const TextureUpload& resolve(int bitmap, bool alphaMask, const SwapChain::Recording& frame, FrameUpload& upload);
 	bool stage(int handle, const bitmap& data);
 
+	struct RenderTarget {
+		D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
+		DXGI_FORMAT format;
+		UINT width, height;
+	};
+	bool canRenderTo(int handle, int face) const;
+	RenderTarget beginTarget(int handle, const SwapChain::Recording& frame, FrameUpload& upload);
+	void endTarget(const SwapChain::Recording& frame);
+	void abandonTarget() noexcept;
+
+	static constexpr DXGI_FORMAT TargetDepthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+
 private:
 	struct Level {
 		std::size_t offset, pitch, size;
@@ -30,6 +42,15 @@ private:
 		std::vector<Level> levels;
 		std::unique_ptr<TextureUpload> native;
 	};
+	struct TargetImage {
+		std::unique_ptr<TextureUpload> color;
+		Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsv;
+		std::shared_ptr<const FrameUpload::Ticket> depthInitialized;
+		DXGI_FORMAT format;
+		UINT width, height;
+	};
+	int makeTarget(int handle, int* width, int* height, int* bpp, int* levels, int flags);
 	bool remember(int handle, bool alphaMask, Image image);
 	void stageMask(int handle, const bitmap& data);
 	const TextureUpload& uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload);
@@ -38,6 +59,9 @@ private:
 	// texture, even when the bitmap manager uses the same logical handle.
 	std::array<std::unordered_map<int, Image>, 2> _images;
 	Image _white;
+	std::unordered_map<int, std::shared_ptr<TargetImage>> _targets;
+	// Keep a released-but-current target alive until its write state is closed.
+	std::shared_ptr<TargetImage> _activeTarget;
 };
 
 } // namespace graphics::directx12

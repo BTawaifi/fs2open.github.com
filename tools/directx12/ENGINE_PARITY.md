@@ -118,8 +118,8 @@ multi-channel mask formats still need parity verification.
 
 The private startup owner now combines the actual SDL factory, shared
 clip callbacks, and bitmap-manager initialization and teardown. It refuses
-to replace a live backend. It does not join the game's main viewport
-registry or renderer selector. The development fixture enters through
+to replace a live backend. It borrows the main viewport registry entry
+while active, but remains outside the renderer selector. The development fixture enters through
 this owner, checks duplicate ownership rejection, and exercises tech-room
 style depth-tested model draws without opening a gameplay scene. Same-box
 and disjoint-box depth clear assertions distinguish a clipped clear from
@@ -133,3 +133,19 @@ optional shader pack audits all 24 stages, including the new glow register
 ranges. Fixtures cover RGBA mask coverage and a tinted stock glow pixel.
 Native runs with these changes, actual VFS assets, public startup, the
 remaining material families, and Alcubierre verification are still gates.
+
+The private bootstrap shares the stock screen layout and restores its state
+when the development owner exits. The frame bridge routes dynamic 2D bitmap
+targets through the stock bind, draw, clear and sample hooks, with optional
+depth and retained GPU resources. Static readback, cubemap faces, mips,
+dedicated blits and asymmetric RTT orientation validation are still open.
+The diffuse forward model now uses stock depth and blend modes and color
+write masks; this does not add the missing material families.
+
+The normal game-effect snapshot hook can record an HDR scene copy and then
+restore the active scene attachments without a clear. Lens refresh currently
+uses that same single-level fallback. No mipmapped lens or native warp draw
+consumer is installed. Expanded fixtures cover borrowed viewport lifetime,
+dynamic target sampling, and blend/depth ordering, and exercise capture
+transitions without sampling or proving the snapshot itself. These fixtures
+have not been run in the linked Windows engine at this checkpoint.

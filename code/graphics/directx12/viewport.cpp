@@ -158,6 +158,13 @@ std::optional<SceneTargets::WritableViews> ViewportRenderer::activeSceneGeometry
 	return _scene->sceneGeometryViews(_active->commands);
 }
 
+void ViewportRenderer::captureEffectSnapshot()
+{
+	if (_active && _sceneOpen) {
+		_scene->captureEffectSnapshot(_active->commands);
+	}
+}
+
 void ViewportRenderer::compositeScene(const FullscreenPass& pass, const void* constants)
 {
 	if (!_active || _sceneOpen || !_sceneTouched || !_scene || !_compositionOpen) {

@@ -5,12 +5,13 @@
 
 namespace graphics::directx12 {
 
-// Stock opaque/cutout forward shader family. Other material families must
+// Stock diffuse forward shader family. Other material families must
 // select separately matched PSO and target contracts, not this pipeline as
 // a fallback. The game does not yet select this backend.
 class ForwardModel {
 public:
 	static constexpr UINT ModelDataBytes = 1260;
+	enum class Blend { Opaque, Additive, AlphaAdditive, StraightAlpha, SourceColor, PremultipliedAlpha };
 	struct Format {
 		DXGI_FORMAT color;
 		DXGI_FORMAT depth;
@@ -18,6 +19,10 @@ public:
 		BOOL frontCounterClockwise = FALSE;
 		BOOL depthWrite = TRUE;
 		bool glow = false;
+		BOOL depthCompare = TRUE; // LESS when true, ALWAYS otherwise.
+		Blend blend = Blend::Opaque;
+		UINT8 colorWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		bool coverageAlpha = false;
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -36,6 +41,7 @@ private:
 	ShaderLayout _layout;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> _pipeline;
 	bool _glow;
+	bool _hasDepth;
 };
 
 } // namespace graphics::directx12

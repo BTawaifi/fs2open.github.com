@@ -271,6 +271,15 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	if (!slot || slot->entry.type == BM_TYPE_NONE) {
 		throw std::invalid_argument("No live FreeSpace bitmap slot for Direct3D");
 	}
+	if (slot->entry.type == BM_TYPE_RENDER_TARGET_DYNAMIC ||
+		slot->entry.type == BM_TYPE_RENDER_TARGET_STATIC) {
+		const auto target = _targets.find(handle);
+		if (alphaMask || target == _targets.end()) {
+			throw std::invalid_argument("Cannot resolve a missing D3D12 render target or interpret it as coverage");
+		}
+		target->second->color->prepareSampling(frame.commands, upload);
+		return *target->second->color;
+	}
 	const auto c = compressed(slot->entry.comp_type);
 	if (slot->entry.type == BM_TYPE_3D || isCubemap(slot->entry.comp_type) ||
 		(bm_is_compressed(handle) && (!c.bytesPerBlock || alphaMask)) ||
@@ -314,18 +323,125 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	return uploadImage(found->second, frame, upload);
 }
 
+int EngineBitmaps::makeTarget(int handle, int* width, int* height, int* bpp, int* levels, int flags)
+{
+	// Dynamic 2D targets are GPU-only. Don't silently advertise static
+	// CPU readback, cubemap faces or generated mip chains we do not support.
+	constexpr int supportedFlags = BMP_FLAG_RENDER_TARGET_DYNAMIC | BMP_FLAG_RENDER_TARGET_HDR |
+		BMP_FLAG_RENDER_TARGET_FLOAT32 | BMP_FLAG_RENDER_TARGET_DEPTH_ATTACHMENT;
+	if (handle < 0 || !width || !height || !bpp || !levels || (flags & ~supportedFlags) ||
+		*width <= 0 || *height <= 0 || *width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+		*height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+		return 0;
+	}
+	const auto format = (flags & BMP_FLAG_RENDER_TARGET_FLOAT32) ? DXGI_FORMAT_R32G32B32A32_FLOAT :
+		(flags & BMP_FLAG_RENDER_TARGET_HDR) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+	try {
+		auto target = std::make_shared<TargetImage>();
+		target->width = static_cast<UINT>(*width);
+		target->height = static_cast<UINT>(*height);
+		target->format = format;
+		target->color = std::make_unique<TextureUpload>(_device.Get(), target->width, target->height, 1, 1, format, true);
+		if (flags & BMP_FLAG_RENDER_TARGET_DEPTH_ATTACHMENT) {
+			D3D12_HEAP_PROPERTIES heap{};
+			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+			heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+			D3D12_RESOURCE_DESC depth{};
+			depth.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			depth.Width = target->width;
+			depth.Height = target->height;
+			depth.DepthOrArraySize = depth.MipLevels = 1;
+			depth.Format = TargetDepthFormat;
+			depth.SampleDesc.Count = 1;
+			depth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+			D3D12_CLEAR_VALUE clear{};
+			clear.Format = TargetDepthFormat;
+			clear.DepthStencil.Depth = 1.0f;
+			check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depth, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+				&clear, IID_PPV_ARGS(target->depth.GetAddressOf())), "Create D3D12 bitmap depth target");
+			D3D12_DESCRIPTOR_HEAP_DESC dsv{};
+			dsv.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+			dsv.NumDescriptors = 1;
+			check(_device->CreateDescriptorHeap(&dsv, IID_PPV_ARGS(target->dsv.GetAddressOf())), "Create D3D12 bitmap DSV heap");
+			_device->CreateDepthStencilView(target->depth.Get(), nullptr, target->dsv->GetCPUDescriptorHandleForHeapStart());
+		}
+		_targets.insert_or_assign(handle, std::move(target));
+	} catch (const HResultError&) {
+		return 0;
+	} catch (const std::bad_alloc&) {
+		return 0;
+	}
+	*bpp = format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 128 : format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 64 : 32;
+	*levels = 1;
+	return 1;
+}
+
+bool EngineBitmaps::canRenderTo(int handle, int face) const
+{
+	return (face == -1 || face == 0) && bm_is_valid(handle) &&
+		bm_is_render_target(handle) == BM_TYPE_RENDER_TARGET_DYNAMIC && _targets.find(handle) != _targets.end();
+}
+
+EngineBitmaps::RenderTarget EngineBitmaps::beginTarget(int handle, const SwapChain::Recording& frame, FrameUpload& upload)
+{
+	if (_activeTarget || !canRenderTo(handle, 0)) {
+		throw std::logic_error("D3D12 requires a valid bitmap target and no open bitmap render pass");
+	}
+	const auto& target = _targets.at(handle);
+	const auto dsv = target->dsv ? target->dsv->GetCPUDescriptorHandleForHeapStart() : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	if (target->depthInitialized &&
+		target->depthInitialized->state == FrameUpload::SubmissionState::Recording &&
+		!upload.owns(target->depthInitialized)) {
+		throw std::logic_error("D3D12 bitmap depth initialization is pending on another recording");
+	}
+	const bool initializeDepth = dsv.ptr && (!target->depthInitialized ||
+		target->depthInitialized->state == FrameUpload::SubmissionState::Discarded);
+	const auto depthTicket = initializeDepth ? upload.ticket() : nullptr;
+	if (target->depth) {
+		upload.retain(target->depth.Get());
+	}
+	const auto rtv = target->color->beginRendering(frame.commands, upload);
+	if (initializeDepth) {
+		frame.commands->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+			1.0f, 0, 0, nullptr);
+		target->depthInitialized = depthTicket;
+	}
+	_activeTarget = target;
+	return {rtv, dsv, target->format, target->width, target->height};
+}
+
+void EngineBitmaps::endTarget(const SwapChain::Recording& frame)
+{
+	if (!_activeTarget) {
+		throw std::logic_error("No active D3D12 bitmap render target");
+	}
+	_activeTarget->color->endRendering(frame.commands);
+	_activeTarget.reset();
+}
+
+void EngineBitmaps::abandonTarget() noexcept
+{
+	if (_activeTarget) {
+		_activeTarget->color->abandonRendering();
+		_activeTarget.reset();
+	}
+}
+
 void EngineBitmaps::install(screen& target)
 {
-	// The shared bitmap manager invokes these at slot allocation and when
-	// creating CPU-backed bitmaps. Native images here are created only on
-	// first resolve; no per-slot graphics data is required.
+	// CPU-backed images are created only on first resolve. Render targets
+	// allocate eagerly to report unsupported formats through bmpman.
 	target.gf_bm_init = [](bitmap_slot*) {};
 	target.gf_bm_create = [](bitmap_slot*) {};
 	target.gf_bm_data = [this](int handle, bitmap* data) { return data && stage(handle, *data); };
+	target.gf_bm_make_render_target = [this](int handle, int* width, int* height, int* bpp, int* levels, int flags) {
+		return makeTarget(handle, width, height, bpp, levels, flags);
+	};
 	target.gf_bm_free_data = [this](bitmap_slot* slot, bool) {
 		if (slot) {
 			// Shared bitmap-manager animations call this once per slot.
 			if (slot->entry.type != BM_TYPE_NONE) {
+				_targets.erase(slot->entry.handle);
 				for (auto& variants : _images) {
 					variants.erase(slot->entry.handle);
 				}

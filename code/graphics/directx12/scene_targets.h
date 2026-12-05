@@ -2,6 +2,8 @@
 
 #include "device.h"
 
+#include <optional>
+
 namespace graphics::directx12 {
 
 // Native scene attachments in the engine's G-buffer order. An instance may
@@ -22,7 +24,7 @@ public:
 	// End with balanced transitions; sampled depth/color are now available.
 	void endGeometry(ID3D12GraphicsCommandList* list);
 	// Only if the calling command list was discarded and never submitted.
-	void abandonGeometry() noexcept { _active = nullptr; }
+	void abandonGeometry() noexcept { _active = nullptr; _effectReady = false; }
 
 	struct WritableViews {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -35,6 +37,12 @@ public:
 		ID3D12Resource* image;
 		D3D12_SHADER_RESOURCE_VIEW_DESC view;
 	};
+	// Capture the current HDR scene mid-pass, without clearing or changing
+	// other attachments. Until the separate mipmapped lens source exists,
+	// LensRefresh also uses this ordinary-effect fallback, as Vulkan does.
+	// Both the capture and a later shader read must use the active recording.
+	void captureEffectSnapshot(ID3D12GraphicsCommandList* list);
+	std::optional<SampledColor> sampledEffectSnapshot(ID3D12GraphicsCommandList* list) const;
 	SampledColor sampledColor(Color color) const;
 	void colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
 	void depthView(D3D12_CPU_DESCRIPTOR_HANDLE slot) const;
@@ -45,11 +53,13 @@ public:
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, ColorCount> _colors;
+	Microsoft::WRL::ComPtr<ID3D12Resource> _effect;
 	Microsoft::WRL::ComPtr<ID3D12Resource> _depth;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _rtvs, _dsv;
 	std::array<D3D12_CPU_DESCRIPTOR_HANDLE, ColorCount> _colorHandles{};
 	D3D12_CPU_DESCRIPTOR_HANDLE _depthHandle{};
 	ID3D12GraphicsCommandList* _active = nullptr;
+	bool _effectReady = false;
 	UINT _width, _height;
 };
 

@@ -187,7 +187,8 @@ std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRend
 		dx::EngineForwardModels::ClipDepth::ZeroToOne, FALSE};
 }
 
-void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1)
+void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1,
+	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE)
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
@@ -220,6 +221,7 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 		channel = 1;
 	}
 	data.effect_num = -1;
+	data.blend_alpha = blend == ALPHA_BLEND_PREMULTIPLIED ? 1 : blend == ALPHA_BLEND_ADDITIVE ? 2 : 0;
 	data.sBasemapIndex = bm_get_array_index(bitmap);
 	data.sGlowmapIndex = glow < 0 ? -1 : bm_get_array_index(glow);
 	// Exact ambient-only lighting makes lit and unlit output distinguishable
@@ -231,8 +233,8 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelData, 0, sizeof(data), uniform);
 	model_material state;
 	state.set_cull_mode(false);
-	state.set_depth_mode(ZBUFFER_TYPE_FULL);
-	state.set_blend_mode(ALPHA_BLEND_NONE);
+	state.set_depth_mode(depth);
+	state.set_blend_mode(blend);
 	state.set_lighting(lit);
 	state.set_texture_map(TM_BASE_TYPE, bitmap);
 	if (glow >= 0) {
@@ -294,9 +296,13 @@ void runFrameBridge()
 		dx::EngineFrameBridge::Options options{};
 		options.warp = true;
 		options.gamma = [] { return 1.0f; };
-		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}; // BGRA
-		dx::EngineStartup startup(platform, props, options);
-		auto& bridge = startup.frameBridge();
+		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}, translucentBlue{255, 0, 0, 128}; // BGRA
+		auto startup = dx::EngineStartup::bootstrapGameWindow(platform, props, options,
+			static_cast<int>(props.width), static_cast<int>(props.height));
+		auto& bridge = startup->frameBridge();
+		require(os::getMainViewport() == &startup->viewport() &&
+			os::getSDLMainWindow() == startup->viewport().toSDLWindow(),
+			"Private startup did not register its live SDL main viewport");
 		bool rejectedDuplicate = false;
 		try {
 			dx::EngineStartup duplicate(platform, props, options);
@@ -306,7 +312,9 @@ void runFrameBridge()
 		require(rejectedDuplicate, "Startup allowed a second owner of global bitmap manager state");
 		const auto greenBitmap = bm_create(32, 1, 1, green.data(), BMP_TEX_XPARENT);
 		const auto blueBitmap = bm_create(32, 1, 1, blue.data(), BMP_TEX_XPARENT);
-		require(greenBitmap >= 0 && blueBitmap >= 0, "Startup did not make stock bitmap manager available");
+		const auto translucentBitmap = bm_create(32, 1, 1, translucentBlue.data(), BMP_TEX_XPARENT);
+		require(greenBitmap >= 0 && blueBitmap >= 0 && translucentBitmap >= 0,
+			"Startup did not make stock bitmap manager available");
 		vm_matrix4_set_identity(&gr_projection_matrix);
 		vm_matrix4_set_identity(&gr_model_view_matrix);
 		dispatch.gf_setup_frame();
@@ -316,6 +324,27 @@ void runFrameBridge()
 		require(bridge.flip(&pixel), "Stock menu frame did not present through the bridge");
 		checkPixel(pixel, {255, 0, 0, 255});
 
+		const auto rt = bm_make_render_target(4, 4,
+			BMP_FLAG_RENDER_TARGET_DYNAMIC | BMP_FLAG_RENDER_TARGET_DEPTH_ATTACHMENT);
+		require(rt >= 0 && !bm_set_render_target(rt, 3) && dispatch.rendering_to_texture == -1,
+			"Unsupported bitmap face changed the render target");
+		require(bm_set_render_target(rt), "Could not bind a stock dynamic bitmap target");
+		dispatch.gf_set_clear_color(0, 255, 0);
+		dispatch.gf_clear();
+		require(bm_set_render_target(-1), "Could not close a stock dynamic bitmap target");
+		vm_matrix4_set_identity(&gr_projection_matrix);
+		drawStockBitmap(dispatch, rt, false);
+		bm_release(rt, 1);
+		require(bridge.flip(&pixel), "Bitmap target did not sample through the stock primitive path");
+		checkPixel(pixel, {0, 255, 0, 255});
+
+		dispatch.gf_zbuffer_clear(TRUE);
+		drawStockModel(dispatch, greenBitmap, false, -0.5f);
+		drawStockModel(dispatch, blueBitmap, false, 0.5f, -1, ZBUFFER_TYPE_READ);
+		drawStockModel(dispatch, translucentBitmap, false, 0.5f, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_PREMULTIPLIED);
+		require(bridge.flip(&pixel), "Stock forward model depth/blend fixture did not present");
+		checkPixel(pixel, {0, 127, 128, 255});
+
 		// The real gameplay call order clears before it declares a scene.
 		// That clear must not open a menu pass that blocks scene geometry.
 		dispatch.gf_setup_frame();
@@ -323,6 +352,8 @@ void runFrameBridge()
 		dispatch.gf_clear();
 		dispatch.gf_zbuffer_clear(TRUE);
 		dispatch.gf_scene_texture_begin();
+		dispatch.gf_copy_effect_texture(EffectSnapshotMode::Scene);
+		dispatch.gf_copy_effect_texture(EffectSnapshotMode::LensRefresh);
 		dispatch.gf_scene_texture_end();
 		drawStockOverlay(dispatch, {0, 255, 0, 128}, true, -0.5f);
 		require(bridge.flip(&pixel), "Stock scene and HUD did not present through the bridge");
@@ -366,7 +397,14 @@ void runFrameBridge()
 			require(bridge.flip(&pixel), "Boxed menu preview did not present");
 			checkPixel(pixel, clear == PreviewClear::Same ? Pixel{0, 0, 255, 255} : Pixel{0, 255, 0, 255});
 		}
+		const auto abandoned = bm_make_render_target(4, 4, BMP_FLAG_RENDER_TARGET_DYNAMIC);
+		require(abandoned >= 0 && bm_set_render_target(abandoned), "Could not prepare target for owner teardown");
 	}
+	require(!os::getMainViewport() && !os::getSDLMainWindow(),
+		"Private startup left stale OS viewport registration");
+	require(dispatch.rendering_to_texture == -1 &&
+		dispatch.max_w == static_cast<int>(props.width) && dispatch.max_h == static_cast<int>(props.height),
+		"Private startup did not restore shared screen state with a target still bound");
 	dispatch.gf_setup_frame();
 	require(restored == 1, "Bridge did not restore the previous shared callback on teardown");
 }

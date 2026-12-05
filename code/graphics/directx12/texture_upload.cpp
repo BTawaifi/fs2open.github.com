@@ -7,6 +7,8 @@
 namespace graphics::directx12 {
 namespace {
 
+constexpr float TransparentBlack[4]{};
+
 constexpr auto ReadState = static_cast<D3D12_RESOURCE_STATES>(
 	D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -46,16 +48,21 @@ void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* image, D3D12_RE
 
 } // namespace
 
-TextureUpload::TextureUpload(ID3D12Device* device, UINT width, UINT height, UINT16 layers, UINT16 levels, DXGI_FORMAT format)
+TextureUpload::TextureUpload(ID3D12Device* device, UINT width, UINT height, UINT16 layers, UINT16 levels, DXGI_FORMAT format,
+	bool renderTarget)
 	: _device(device)
 {
-	if (!device || !width || !height || !layers || !levels || !supported(format)) {
+	if (!device || !width || !height || !layers || !levels ||
+		(renderTarget ? (layers != 1 || levels != 1 ||
+			(format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT &&
+				format != DXGI_FORMAT_R32G32B32A32_FLOAT)) : !supported(format))) {
 		throw std::invalid_argument("Unsupported or invalid D3D12 texture dimensions/format");
 	}
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
 	check(_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport, sizeof(formatSupport)),
 		"Query D3D12 bitmap format support");
-	const auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+	const auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+		(renderTarget ? D3D12_FORMAT_SUPPORT1_RENDER_TARGET : D3D12_FORMAT_SUPPORT1_NONE);
 	if ((formatSupport.Support1 & required) != required) {
 		throw HResultError(DXGI_ERROR_UNSUPPORTED, "Use D3D12 bitmap format as a sampled texture");
 	}
@@ -71,13 +78,26 @@ TextureUpload::TextureUpload(ID3D12Device* device, UINT width, UINT height, UINT
 	_desc.MipLevels = levels;
 	_desc.Format = format;
 	_desc.SampleDesc.Count = 1;
-	check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+	D3D12_CLEAR_VALUE clear{};
+	if (renderTarget) {
+		_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		clear.Format = format;
+	}
+	check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &_desc,
+		renderTarget ? ReadState : D3D12_RESOURCE_STATE_COPY_DEST, renderTarget ? &clear : nullptr,
 		IID_PPV_ARGS(_texture.GetAddressOf())), "Create native D3D12 bitmap texture");
+	if (renderTarget) {
+		D3D12_DESCRIPTOR_HEAP_DESC rtv{};
+		rtv.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		rtv.NumDescriptors = 1;
+		check(_device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(_rtvHeap.GetAddressOf())), "Create D3D12 bitmap RTV heap");
+		_device->CreateRenderTargetView(_texture.Get(), nullptr, _rtvHeap->GetCPUDescriptorHandleForHeapStart());
+	}
 }
 
 void TextureUpload::recordUpload(ID3D12GraphicsCommandList* list, FrameUpload& upload, const Source* sources, UINT count)
 {
-	if (!list || !sources || count != static_cast<UINT>(_desc.DepthOrArraySize) * _desc.MipLevels) {
+	if (_rtvHeap || !list || !sources || count != static_cast<UINT>(_desc.DepthOrArraySize) * _desc.MipLevels) {
 		throw std::invalid_argument("D3D12 texture upload must provide each subresource in mip/layer order");
 	}
 	std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
@@ -144,6 +164,53 @@ bool TextureUpload::available(const FrameUpload& upload) const noexcept
 		return upload.owns(_lastUpload);
 	}
 	return _previouslySubmitted || (_lastUpload && _lastUpload->state == FrameUpload::SubmissionState::Submitted);
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE TextureUpload::beginRendering(ID3D12GraphicsCommandList* list, FrameUpload& upload)
+{
+	if (!_rtvHeap || !list || _rendering ||
+		(_lastUpload && _lastUpload->state == FrameUpload::SubmissionState::Recording && !upload.owns(_lastUpload))) {
+		throw std::logic_error("Invalid D3D12 bitmap render-target recording");
+	}
+	const auto initialize = !available(upload);
+	const auto ticket = initialize ? upload.ticket() : nullptr;
+	upload.retain(_texture.Get());
+	const auto rtv = _rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	transition(list, _texture.Get(), ReadState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	if (initialize) {
+		list->ClearRenderTargetView(rtv, TransparentBlack, 0, nullptr);
+		_lastUpload = ticket;
+	}
+	_rendering = list;
+	return rtv;
+}
+
+void TextureUpload::endRendering(ID3D12GraphicsCommandList* list)
+{
+	if (!list || _rendering != list) {
+		throw std::logic_error("D3D12 bitmap render target requires its active command list");
+	}
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	transition(list, _texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, ReadState);
+	_rendering = nullptr;
+}
+
+void TextureUpload::prepareSampling(ID3D12GraphicsCommandList* list, FrameUpload& upload)
+{
+	if (!_rtvHeap || !list || _rendering ||
+		(_lastUpload && _lastUpload->state == FrameUpload::SubmissionState::Recording && !upload.owns(_lastUpload))) {
+		throw std::logic_error("Cannot sample a bound or differently recorded D3D12 bitmap render target");
+	}
+	upload.retain(_texture.Get());
+	if (!available(upload)) {
+		// A target may be sampled before its first paint. Initialize to
+		// transparent black, and retry if this command list is abandoned.
+		const auto ticket = upload.ticket();
+		transition(list, _texture.Get(), ReadState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		list->ClearRenderTargetView(_rtvHeap->GetCPUDescriptorHandleForHeapStart(), TransparentBlack, 0, nullptr);
+		transition(list, _texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, ReadState);
+		_lastUpload = ticket;
+	}
 }
 
 void TextureUpload::createArrayView(D3D12_CPU_DESCRIPTOR_HANDLE destination) const

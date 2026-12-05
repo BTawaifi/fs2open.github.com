@@ -1,6 +1,7 @@
 #include "engine_startup.h"
 
 #include "bmpman/bmpman.h"
+#include "graphics/grinternal.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -9,7 +10,7 @@
 namespace graphics::directx12 {
 namespace {
 
-// The same onscreen, clip-relative fields consumed by the shared UI. The
+// The same clip-relative fields consumed by the shared UI. The
 // bridge uses these fields to emit a top-left native scissor at draw time.
 constexpr int screen::* ClipCoordinates[] = {
 	&screen::offset_x, &screen::offset_y, &screen::clip_left, &screen::clip_top,
@@ -63,37 +64,36 @@ void storeClip(int x, int y, int width, int height, int unscaledX, int unscaledY
 	state.clip_center_y = state.clip_bottom * 0.5f;
 }
 
-void requireOnscreenClip()
-{
-	if (gr_screen.rendering_to_texture != -1) {
-		throw std::logic_error("D3D12 development startup does not support render-to-texture clipping");
-	}
-}
-
 void setClip(int x, int y, int width, int height, int resizeMode)
 {
-	requireOnscreenClip();
 	if (resizeMode < GR_RESIZE_NONE || resizeMode > GR_RESIZE_REPLACE) {
 		throw std::invalid_argument("Invalid D3D12 development clip resize mode");
 	}
 	const auto& state = gr_screen;
-	const bool resize = state.custom_size && resizeMode != GR_RESIZE_NONE && resizeMode != GR_RESIZE_REPLACE;
+	const bool offscreen = state.rendering_to_texture != -1;
+	const bool resize = (state.custom_size || offscreen) && resizeMode != GR_RESIZE_NONE &&
+		resizeMode != GR_RESIZE_REPLACE;
 	x = std::max(0, x);
 	y = std::max(0, y);
 	width = std::max(0, width);
 	height = std::max(0, height);
 	if (resizeMode != GR_RESIZE_REPLACE) {
-		const int limitX = resize ? state.max_w_unscaled : state.max_w;
-		const int limitY = resize ? state.max_h_unscaled : state.max_h;
-		x = std::min(x, limitX - 1);
-		y = std::min(y, limitY - 1);
-		width = std::min(width, limitX - x);
-		height = std::min(height, limitY - y);
+		int limitX = resize ? state.max_w_unscaled : state.max_w;
+		int limitY = resize ? state.max_h_unscaled : state.max_h;
+		// The stock bitmap manager stores the raw target dimensions in
+		// max_*_unscaled on target entry. Convert those bounds only here.
+		if (resize && offscreen) {
+			gr_unsize_screen_pos(&limitX, &limitY);
+		}
+		x = std::min(x, std::max(0, limitX - 1));
+		y = std::min(y, std::max(0, limitY - 1));
+		width = std::min(width, std::max(0, limitX - x));
+		height = std::min(height, std::max(0, limitY - y));
 	}
 	int ux = x, uy = y, uw = width, uh = height, ur = width - 1, ub = height - 1;
 	if (resize) {
 		gr_resize_screen_pos(&x, &y, &width, &height, resizeMode);
-	} else if (state.custom_size) {
+	} else if (state.custom_size || offscreen) {
 		// Keep the stock full-screen unscale convention for bounds consumed
 		// by bitmap/text code even when the input was already sized.
 		gr_unsize_screen_pos(&ux, &uy);
@@ -105,7 +105,6 @@ void setClip(int x, int y, int width, int height, int resizeMode)
 
 void resetClip()
 {
-	requireOnscreenClip();
 	int width = gr_screen.max_w;
 	int height = gr_screen.max_h;
 	int right = width - 1;
@@ -119,10 +118,25 @@ void resetClip()
 
 } // namespace
 
+std::unique_ptr<EngineStartup> EngineStartup::bootstrapGameWindow(os::GraphicsOperations& platform,
+	const os::ViewPortProperties& props, EngineFrameBridge::Options options,
+	int renderWidth, int renderHeight, int depth, float centerAspectRatio)
+{
+	auto restore = initializeDevelopmentScreen(renderWidth, renderHeight, depth, centerAspectRatio);
+	try {
+		auto startup = std::make_unique<EngineStartup>(platform, props, std::move(options));
+		startup->_restoreScreen = std::move(restore);
+		return startup;
+	} catch (...) {
+		restore();
+		throw;
+	}
+}
+
 EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPortProperties& props,
 	EngineFrameBridge::Options options)
 {
-	if (Gr_inited || gr_screen.mode != GraphicsAPI::Default || bmpman_count_bitmaps() >= 0) {
+	if (Gr_inited || gr_screen.mode != GraphicsAPI::Default || bmpman_count_bitmaps() >= 0 || os::getMainViewport()) {
 		throw std::logic_error("Cannot start the D3D12 development renderer over an active graphics backend");
 	}
 	if (gr_screen.max_w <= 0 || gr_screen.max_h <= 0 || gr_screen.rendering_to_texture != -1 ||
@@ -144,24 +158,44 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		restoreClipValues(coordinates, ClipCoordinates);
 		restoreClipValues(measures, ClipMeasures);
 	};
+	if (!os::registerBorrowedMainViewport(*_viewport)) {
+		throw std::logic_error("Could not register the D3D12 development main viewport");
+	}
+	bool initializingBitmaps = false;
 	try {
 		gr_screen.gf_set_clip = setClip;
 		gr_screen.gf_reset_clip = resetClip;
 		gr_screen.gf_reset_clip();
+		initializingBitmaps = true;
 		bm_init();
 	} catch (...) {
-		bm_close();
+		if (initializingBitmaps) {
+			bm_close();
+		}
 		_restoreClip();
+		os::unregisterBorrowedMainViewport(*_viewport);
 		throw;
 	}
 }
 
 EngineStartup::~EngineStartup()
 {
+	// Discard restores stock render-target state. It can still need the
+	// active bitmap and clip dispatch, so do this before either is closed.
+	try {
+		_bridge->discardFrame();
+	} catch (...) {
+		// The bridge still drains the graphics queue during destruction.
+	}
 	// bm_close still needs the renderer's live free-data callbacks.
 	bm_close();
 	_restoreClip();
-	// Then member destruction drains the bridge before releasing the window.
+	_bridge.reset();
+	os::unregisterBorrowedMainViewport(*_viewport);
+	_viewport.reset();
+	if (_restoreScreen) {
+		_restoreScreen();
+	}
 }
 
 } // namespace graphics::directx12

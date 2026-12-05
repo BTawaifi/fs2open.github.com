@@ -1,5 +1,6 @@
 #include "scene_targets.h"
 
+#include <iterator>
 
 namespace graphics::directx12 {
 namespace {
@@ -108,6 +109,7 @@ void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear)
 		list->ClearDepthStencilView(_depthHandle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
 	}
 	_active = list;
+	_effectReady = false;
 }
 
 void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
@@ -123,6 +125,55 @@ void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
 	barriers.back() = transition(_depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 	_active = nullptr;
+	_effectReady = false;
+}
+
+void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list)
+{
+	if (!list || list != _active) {
+		throw std::logic_error("D3D12 effect snapshots require the active scene command list");
+	}
+	if (!_effect) {
+		D3D12_HEAP_PROPERTIES heap{};
+		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heap.CreationNodeMask = 1;
+		heap.VisibleNodeMask = 1;
+		const auto desc = texture(_width, _height, Hdr, D3D12_RESOURCE_FLAG_NONE);
+		check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, SamplingState, nullptr,
+			IID_PPV_ARGS(_effect.GetAddressOf())), "Allocate D3D12 HDR scene effect snapshot");
+	}
+
+	// The scene color is still bound for writes when the engine requests
+	// this copy. Order those writes and any reads of the previous snapshot
+	// before copying; afterwards restore the HDR attachments without clears.
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	auto* scene = _colors[static_cast<UINT>(Color::Scene)].Get();
+	const D3D12_RESOURCE_BARRIER before[]{
+		transition(scene, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+		transition(_effect.Get(), SamplingState, D3D12_RESOURCE_STATE_COPY_DEST),
+	};
+	list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
+	list->CopyResource(_effect.Get(), scene);
+	const D3D12_RESOURCE_BARRIER after[]{
+		transition(scene, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+		transition(_effect.Get(), D3D12_RESOURCE_STATE_COPY_DEST, SamplingState),
+	};
+	list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
+	list->OMSetRenderTargets(ColorCount, _colorHandles.data(), FALSE, &_depthHandle);
+	_effectReady = true;
+}
+
+std::optional<SceneTargets::SampledColor> SceneTargets::sampledEffectSnapshot(ID3D12GraphicsCommandList* list) const
+{
+	if (!list || list != _active || !_effectReady) {
+		return std::nullopt;
+	}
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	view.Format = Hdr;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	view.Texture2D.MipLevels = 1;
+	return SampledColor{_effect.Get(), view};
 }
 
 DXGI_FORMAT SceneTargets::colorFormat(Color color)

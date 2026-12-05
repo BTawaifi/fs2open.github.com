@@ -18,6 +18,7 @@
 #include "tracing/tracing.h"
 
 #include <fcntl.h>
+#include <fstream>
 #include <utf8.h>
 
 #include "imgui.h"
@@ -55,6 +56,7 @@ namespace
 
 	SCP_vector<std::unique_ptr<os::Viewport>> viewports;
 	os::Viewport* mainViewPort = nullptr;
+	os::Viewport* borrowedMainViewport = nullptr;
 	SDL_Window* mainSDLWindow = nullptr;
 
 	SCP_string getPreferencesPath()
@@ -143,8 +145,8 @@ namespace
 	bool fAppActive = false;
 	bool window_event_handler(const SDL_Event& e)
 	{
-		Assertion(mainSDLWindow != nullptr, "This function may only be called with a valid SDL Window.");
-		if (os::events::isWindowEvent(e, mainSDLWindow)) {
+		// A destroyed or unregistered viewport can leave queued SDL events.
+		if (mainSDLWindow && os::events::isWindowEvent(e, mainSDLWindow)) {
 			switch (e.type) {
 				case SDL_EVENT_WINDOW_MINIMIZED:
 				case SDL_EVENT_WINDOW_FOCUS_LOST: {
@@ -686,7 +688,26 @@ namespace os
 	}
 	void setMainViewPort(Viewport* mainView) {
 		mainViewPort = mainView;
-		mainSDLWindow = mainView->toSDLWindow();
+		mainSDLWindow = mainView ? mainView->toSDLWindow() : nullptr;
+	}
+	bool registerBorrowedMainViewport(Viewport& viewport) {
+		if (mainViewPort || !viewport.toSDLWindow()) {
+			return false;
+		}
+		setMainViewPort(&viewport);
+		borrowedMainViewport = &viewport;
+		return true;
+	}
+	void unregisterBorrowedMainViewport(const Viewport& viewport) noexcept {
+		if (borrowedMainViewport == &viewport) {
+			borrowedMainViewport = nullptr;
+			if (mainViewPort == &viewport) {
+				setMainViewPort(nullptr);
+			}
+		}
+	}
+	bool hasBorrowedMainViewport() noexcept {
+		return borrowedMainViewport != nullptr;
 	}
 	SDL_Window* getSDLMainWindow() {
 		return mainSDLWindow;
@@ -695,6 +716,8 @@ namespace os
 		return mainViewPort;
 	}
 	void closeAllViewports() {
+		borrowedMainViewport = nullptr;
+		setMainViewPort(nullptr);
 		viewports.clear();
 	}
 

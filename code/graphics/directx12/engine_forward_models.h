@@ -23,6 +23,7 @@ public:
 		DXGI_FORMAT depthFormat;
 		ClipDepth sourceClipDepth;
 		BOOL frontCounterClockwise;
+		bool coverageAlpha = false;
 	};
 	using ActiveFrame = std::function<std::optional<Frame>()>;
 

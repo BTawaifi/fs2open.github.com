@@ -29,16 +29,47 @@ D3D12_SHADER_RESOURCE_VIEW_DESC nullTexture(D3D12_SRV_DIMENSION dimension)
 	return desc;
 }
 
+D3D12_RENDER_TARGET_BLEND_DESC blendState(const ForwardModel::Format& format)
+{
+	using Blend = ForwardModel::Blend;
+	D3D12_RENDER_TARGET_BLEND_DESC color{};
+	color.BlendEnable = format.blend != Blend::Opaque;
+	switch (format.blend) {
+	case Blend::Opaque: color.SrcBlend = D3D12_BLEND_ONE; color.DestBlend = D3D12_BLEND_ZERO; break;
+	case Blend::Additive: color.SrcBlend = color.DestBlend = D3D12_BLEND_ONE; break;
+	case Blend::AlphaAdditive: color.SrcBlend = D3D12_BLEND_SRC_ALPHA; color.DestBlend = D3D12_BLEND_ONE; break;
+	case Blend::StraightAlpha: color.SrcBlend = D3D12_BLEND_SRC_ALPHA; color.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; break;
+	case Blend::SourceColor: color.SrcBlend = D3D12_BLEND_SRC_COLOR; color.DestBlend = D3D12_BLEND_INV_SRC_COLOR; break;
+	case Blend::PremultipliedAlpha: color.SrcBlend = D3D12_BLEND_ONE; color.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; break;
+	default: throw std::invalid_argument("Unknown native model blend mode");
+	}
+	if (format.coverageAlpha && color.BlendEnable) {
+		// UI composition alpha is coverage; additive draws do not increase it.
+		const bool additive = format.blend == Blend::Additive || format.blend == Blend::AlphaAdditive;
+		color.SrcBlendAlpha = additive ? D3D12_BLEND_ZERO : D3D12_BLEND_ONE;
+		color.DestBlendAlpha = additive ? D3D12_BLEND_ONE : D3D12_BLEND_INV_SRC_ALPHA;
+	} else {
+		// D3D12's alpha slots disallow color factors; use their alpha component.
+		color.SrcBlendAlpha = color.SrcBlend == D3D12_BLEND_SRC_COLOR ? D3D12_BLEND_SRC_ALPHA : color.SrcBlend;
+		color.DestBlendAlpha = color.DestBlend == D3D12_BLEND_INV_SRC_COLOR ? D3D12_BLEND_INV_SRC_ALPHA : color.DestBlend;
+	}
+	color.BlendOp = color.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+	color.LogicOp = D3D12_LOGIC_OP_NOOP;
+	color.RenderTargetWriteMask = format.colorWriteMask;
+	return color;
+}
+
 } // namespace
 
 ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
 	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
-	: _device(device), _layout(device, Registers, std::size(Registers)), _glow(format.glow)
+	: _device(device), _layout(device, Registers, std::size(Registers)), _glow(format.glow),
+	  _hasDepth(format.depth != DXGI_FORMAT_UNKNOWN)
 {
 	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
-		format.depth == DXGI_FORMAT_UNKNOWN) {
-		throw std::invalid_argument("Stock model pipeline requires shaders, vertex input, color and depth");
+		((format.depthCompare || format.depthWrite) && !_hasDepth)) {
+		throw std::invalid_argument("Stock model pipeline requires shaders, vertex input, color and any enabled depth");
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
 	pso.pRootSignature = _layout.signature();
@@ -50,18 +81,13 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	pso.RasterizerState.CullMode = format.cull;
 	pso.RasterizerState.FrontCounterClockwise = format.frontCounterClockwise;
 	pso.RasterizerState.DepthClipEnable = TRUE;
-	pso.DepthStencilState.DepthEnable = TRUE;
+	pso.DepthStencilState.DepthEnable = format.depthCompare || format.depthWrite;
 	pso.DepthStencilState.DepthWriteMask = format.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+	pso.DepthStencilState.DepthFunc = format.depthCompare ? D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_ALWAYS;
 	pso.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
 		D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
 	pso.DepthStencilState.BackFace = pso.DepthStencilState.FrontFace;
-	auto& color = pso.BlendState.RenderTarget[0];
-	color.SrcBlend = color.SrcBlendAlpha = D3D12_BLEND_ONE;
-	color.DestBlend = color.DestBlendAlpha = D3D12_BLEND_ZERO;
-	color.BlendOp = color.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-	color.LogicOp = D3D12_LOGIC_OP_NOOP;
-	color.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pso.BlendState.RenderTarget[0] = blendState(format);
 	pso.SampleMask = UINT_MAX;
 	pso.SampleDesc.Count = 1;
 	pso.NumRenderTargets = 1;
@@ -77,7 +103,7 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 {
 	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
-	if (!list || !target.color.ptr || !target.depth.ptr || target.viewport.Width <= 0 ||
+	if (!list || !target.color.ptr || _hasDepth != (target.depth.ptr != 0) || target.viewport.Width <= 0 ||
 		target.viewport.Height <= 0 || target.scissor.left >= target.scissor.right ||
 		target.scissor.top >= target.scissor.bottom || !constants.resource || !constants.gpu ||
 		constants.gpu % alignment || constants.size < paddedSize || !diffuse.available(upload) ||
@@ -112,7 +138,7 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 	_device->CreateSampler(&sampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, SceneRegister));
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(_pipeline.Get());
-	list->OMSetRenderTargets(1, &target.color, FALSE, &target.depth);
+	list->OMSetRenderTargets(1, &target.color, FALSE, _hasDepth ? &target.depth : nullptr);
 	list->RSSetViewports(1, &target.viewport);
 	list->RSSetScissorRects(1, &target.scissor);
 }
