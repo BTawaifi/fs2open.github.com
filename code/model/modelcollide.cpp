@@ -13,7 +13,7 @@
 #define MODEL_LIB
 
 #include "cmdline/cmdline.h"
-#include "globalincs/systemvars.h"
+
 #include "graphics/tmapper.h"
 #include "math/fvi.h"
 #include "math/vecmat.h"
@@ -965,8 +965,11 @@ void mc_check_subobj( int mn )
 	}
 
 	if (Mc_pm->detail[0] == mn)	{
-		// Quickly bail if we aren't inside the full model bbox
-		if (!mc_ray_boundingbox( &Mc_pm->mins, &Mc_pm->maxs, &Mc_p0, &Mc_direction, NULL))	{
+		// An authored animated proxy may move outside the rest-pose model box.
+		// Retain the per-submodel boxes below, and keep the original shield path.
+		const bool animated_hull = Mc_pmi && (Mc_pm->flags & PM_FLAG_SKIN_COLLISION)
+			&& !(Mc->flags & MC_CHECK_SHIELD);
+		if (!animated_hull && !mc_ray_boundingbox(&Mc_pm->mins, &Mc_pm->maxs, &Mc_p0, &Mc_direction, nullptr)) {
 			return;
 		}
 
@@ -1084,20 +1087,17 @@ NoHit:
 float model_instance_collision_radius(const polymodel* pm, const polymodel_instance* pmi)
 {
 	float radius = pm->rad;
-	if (pmi == nullptr || !(pm->flags & PM_FLAG_SKINNED)) {
+	if (pmi == nullptr || !(pm->flags & PM_FLAG_SKIN_COLLISION)) {
 		return radius;
 	}
 
-	// model_collide() calls this on every broad-phase check against a skinned model (per shot,
-	// per beam segment, per ship pair, per turret line-of-fire...), so cache per instance per frame
-	// rather than re-walking every submodel's parent chain on each call.
-	if (pmi->collision_radius_frame == Framecount) {
-		return pmi->collision_radius;
-	}
+	// This may run on multiple collision workers, or from a same-frame script after
+	// a pose change. Never write shared model-instance state or return a stale pose.
 
 	for (int i = 0; i < pm->n_models; ++i) {
 		const auto& submodel = pm->submodel[i];
 		if (pmi->submodel[i].blown_off || submodel.flags[Model::Submodel_flags::No_collisions]
+			|| submodel.flags[Model::Submodel_flags::Nocollide_this_only]
 			|| !submodel.flags[Model::Submodel_flags::Collide_invisible]) {
 			continue;
 		}
@@ -1105,10 +1105,9 @@ float model_instance_collision_radius(const polymodel* pm, const polymodel_insta
 		vec3d center;
 		model_instance_local_to_global_point(&center, &vmd_zero_vector, pm, pmi, i);
 		radius = std::max(radius, vm_vec_mag(&center) + submodel.rad);
+		model_instance_local_to_global_point(&center, &vmd_zero_vector, pm, pmi, i, nullptr, nullptr, true);
+		radius = std::max(radius, vm_vec_mag(&center) + submodel.rad);
 	}
-
-	pmi->collision_radius = radius;
-	pmi->collision_radius_frame = Framecount;
 	return radius;
 }
 

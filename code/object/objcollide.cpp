@@ -21,6 +21,7 @@
 #include "tracing/Monitor.h"
 #include "utils/threading.h"
 
+#include <array>
 #include <limits>
 
 
@@ -640,9 +641,40 @@ void obj_collide_obj_cache_stale(object* objp)
 	Collision_cache_stale_objects.insert(objp);
 }
 
+extern float model_instance_collision_radius(const polymodel* pm, const polymodel_instance* pmi);
+
+// Collision-only radius for model proxies. Do not mutate object::radius: it is
+// also used by game logic, AI, and scripting outside collision detection.
+float obj_get_collision_radius(const object* obj, bool* animated_proxy)
+{
+	if (animated_proxy != nullptr) {
+		*animated_proxy = false;
+	}
+	if (obj->type == OBJ_SHIP && obj->instance >= 0) {
+		const int model_instance = Ships[obj->instance].model_instance_num;
+		if (model_instance >= 0) {
+			const auto* pmi = model_get_instance(model_instance);
+			if (pmi != nullptr) {
+				const auto* pm = model_get(pmi->model_num);
+				if (pm != nullptr && (pm->flags & PM_FLAG_SKIN_COLLISION)) {
+					if (animated_proxy != nullptr) {
+						*animated_proxy = true;
+					}
+					return std::max(obj->radius, model_instance_collision_radius(pm, pmi));
+				}
+			}
+		}
+	}
+	return obj->radius;
+}
+
 //local helper functions only used in objcollide.cpp
 namespace
 {
+
+// Fresh per collision pass; only the main-thread sweep reads this array. A
+// positive value means a skinned ship exceeded its ordinary object radius.
+std::array<float, MAX_OBJECTS> proxy_endpoint_radius;
 
 float obj_get_collider_endpoint(int obj_num, int axis, bool min)
 {
@@ -682,11 +714,13 @@ float obj_get_collider_endpoint(int obj_num, int axis, bool min)
         }
     } else {
         vec3d *pos = &Objects[obj_num].pos;
+        const float radius = proxy_endpoint_radius[obj_num] > 0.0f
+            ? proxy_endpoint_radius[obj_num] : Objects[obj_num].radius;
 
         if ( min ) {
-            return pos->a1d[axis] - Objects[obj_num].radius;
+            return pos->a1d[axis] - radius;
         } else {
-            return pos->a1d[axis] + Objects[obj_num].radius;
+            return pos->a1d[axis] + radius;
         }
     }
 }
@@ -1262,6 +1296,14 @@ void obj_sort_and_collide(SCP_vector<int>* Collision_list)
 	// nothing is defined.
 	if (Collision_list == nullptr) {
 		Collision_list = &Collision_sort_list;
+	}
+
+	// Intrinsic/scripted motion has already been applied to this pose. Compute
+	// extension once, not on every comparison of the X/Y/Z sweep.
+	for (const int objnum : *Collision_list) {
+		const auto* obj = &Objects[objnum];
+		const float radius = obj_get_collision_radius(obj, nullptr);
+		proxy_endpoint_radius[objnum] = radius > obj->radius ? radius : 0.0f;
 	}
 
 	sort_list_y.clear();

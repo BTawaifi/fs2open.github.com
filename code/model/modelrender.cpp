@@ -458,8 +458,13 @@ static SCP_vector<matrix4> model_build_skin_pose(const polymodel* pm,
 	bool previous)
 {
 	SCP_vector<matrix4> transforms(pm->n_models);
-	SCP_vector<bool> ready(pm->n_models, false);
-	SCP_vector<int> pending;
+	// This walk calls no code that can re-enter it. Keep scratch per worker
+	// and reset logical contents for each pose; the returned palette owns its
+	// storage and stays valid while a previous/current/other model is built.
+	thread_local SCP_vector<bool> ready;
+	thread_local SCP_vector<int> pending;
+	ready.assign(pm->n_models, false);
+	pending.clear();
 
 	for (int i = 0; i < pm->n_models; ++i) {
 		for (int node = i; node >= 0 && !ready[node]; node = pm->submodel[node].parent) {
@@ -554,12 +559,15 @@ bool model_batch_buffer::set_num_models(int n_models, bool skinned, bool motion_
 	}
 
 	const bool previous = motion_history && Gr_motion_vectors_active;
-	const auto rigid_count = static_cast<size_t>(n_models) * (previous ? 2 : 1);
-	const auto required_count = rigid_count * (skinned ? 2 : 1);
-	if (required_count > Matrix_limit - Submodel_matrices.size()) {
-		// Don't commit any offsets; caller takes the whole-instance fallback.
+	const size_t rigid_palettes = previous ? 2 : 1;
+	const size_t palette_count = rigid_palettes * (skinned ? 2 : 1);
+	const auto models = static_cast<size_t>(n_models);
+	// Check before multiplying, including on 32-bit builds. Don't commit any
+	// offsets on failure; caller takes the whole-instance fallback.
+	if (Submodel_matrices.size() > Matrix_limit || models > (Matrix_limit - Submodel_matrices.size()) / palette_count) {
 		return false;
 	}
+	const auto rigid_count = models * rigid_palettes;
 
 	matrix4 init_mat;
 	vm_matrix4_set_identity(&init_mat);

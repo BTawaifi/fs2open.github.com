@@ -51,6 +51,56 @@ TEST(SkinningPose, BuildsIndependentPreviousPaletteInVertexBindSpace)
 	EXPECT_NEAR(actual_previous.xyzw.z, 5.0f, 1e-4f);
 }
 
+TEST(SkinningPose, ReusesScratchAcrossReversedAndSmallerHierarchies)
+{
+	auto set_chain = [](polymodel& model, int bones) {
+		model.n_models = bones;
+		model.submodel = make_shared<bsp_info[]>(bones);
+		for (int i = 0; i < bones; ++i) {
+			model.submodel[i].parent = (i + 1 < bones) ? i + 1 : -1;
+			model.submodel[i].offset = vec3d{{{1.0f, 0.0f, 0.0f}}};
+		}
+		model_init_skin_bind_transforms(&model);
+	};
+
+	polymodel deep, small;
+	set_chain(deep, 257);
+	set_chain(small, 2);
+
+	matrix4 root;
+	const vec3d shift{{{2.0f, 3.0f, 4.0f}}};
+	vm_matrix4_set_transform(&root, &vmd_identity_matrix, &shift);
+	const auto deep_palette = model_build_skin_matrices(&deep, nullptr, root, SCALE_IDENTITY_VECTOR);
+	const auto small_palette = model_build_skin_matrices(&small, nullptr, root, SCALE_IDENTITY_VECTOR);
+	SCP_vector<submodel_instance> deep_instances(deep.n_models);
+	deep_instances.back().canonical_prev_offset = vec3d{{{1.0f, -2.0f, 0.5f}}};
+	polymodel_instance instance{};
+	instance.submodel = deep_instances.data();
+	const auto deep_previous = model_build_skin_matrices(&deep, &instance, root, SCALE_IDENTITY_VECTOR, true);
+	const auto deep_again = model_build_skin_matrices(&deep, &instance, root, SCALE_IDENTITY_VECTOR);
+	ASSERT_EQ(deep_palette.size(), 257u);
+	ASSERT_EQ(small_palette.size(), 2u);
+	ASSERT_EQ(deep_again.size(), deep_palette.size());
+	const vec4 point{{{1.0f, 2.0f, 3.0f, 1.0f}}};
+	for (const auto* palette : {&deep_palette, &small_palette, &deep_again}) {
+		for (const auto& transform : *palette) {
+			vec4 result{};
+			vm_vec_transform(&result, &point, &transform);
+			EXPECT_NEAR(result.xyzw.x, 3.0f, 1e-4f);
+			EXPECT_NEAR(result.xyzw.y, 5.0f, 1e-4f);
+			EXPECT_NEAR(result.xyzw.z, 7.0f, 1e-4f);
+		}
+	}
+	ASSERT_EQ(deep_previous.size(), deep_palette.size());
+	for (const auto& transform : deep_previous) {
+		vec4 result{};
+		vm_vec_transform(&result, &point, &transform);
+		EXPECT_NEAR(result.xyzw.x, 4.0f, 1e-4f);
+		EXPECT_NEAR(result.xyzw.y, 3.0f, 1e-4f);
+		EXPECT_NEAR(result.xyzw.z, 7.5f, 1e-4f);
+	}
+}
+
 class SkinningBatch : public testing::Test {
 protected:
 	void TearDown() override
@@ -88,6 +138,7 @@ TEST_F(SkinningBatch, RejectsWholeOverflowingInstanceWithoutTruncatingEarlierPal
 	EXPECT_EQ(buffer.get_prev_skin_matrix_base(), 3);
 
 	EXPECT_FALSE(buffer.set_num_models(1, true, true)); // four more would exceed capacity
+	EXPECT_FALSE(buffer.set_num_models(1 << 30, true, true)); // would overflow a 32-bit matrix product
 	EXPECT_EQ(buffer.get_buffer_offset(), 0u);
 	EXPECT_EQ(buffer.get_prev_skin_matrix_base(), 3);
 

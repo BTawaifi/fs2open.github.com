@@ -248,7 +248,12 @@ void main()
 	vertex = skin * vertex;
 	shadowVertex = vertex;
 	skinnedNormal = getSkinningNormal(mat3(skin), skinnedNormal);
-	skinnedTangent = mat3(skin) * skinnedTangent;
+	// Opposing bone rotations can collapse a blended tangent. Match the
+	// normal's bind-space fallback rather than normalizing a zero vector.
+	vec3 blendedTangent = mat3(skin) * skinnedTangent;
+	if (dot(blendedTangent, blendedTangent) > 1e-16) {
+		skinnedTangent = blendedTangent;
+	}
 	orient = mat4(1.0);
 #ifdef VULKAN
 	// Palettes already include the model's root transform, unlike rigid batch history.

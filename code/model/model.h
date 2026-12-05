@@ -801,7 +801,8 @@ typedef struct insignia {
 #define PM_FLAG_TRANS_BUFFER			(1<<2)					// render transparency buffer
 #define PM_FLAG_BATCHED					(1<<3)					// this model can be batch rendered
 #define PM_FLAG_HAS_INTRINSIC_MOTION	(1<<4)					// whether this model has an intrinsic rotation or translation submodel somewhere
-#define PM_FLAG_SKINNED					(1<<5)					// model has valid SKIN chunk data (GPU skinning)
+#define PM_FLAG_SKINNED					(1<<5)                    // active GPU skinning vertex layout
+#define PM_FLAG_SKIN_COLLISION           (1<<6)                    // validated SKIN asset uses animated rigid collision proxies
 
 // Goober5000
 class texture_info

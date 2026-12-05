@@ -1490,7 +1490,11 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 	if (planet_collision)
 		return { false, planet_collision_data, &mcp_1 };
 
-	if ( dist < A->radius + B->radius )	{
+	extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
+	bool animated_a, animated_b;
+	const float radius_a = obj_get_collision_radius(A, &animated_a);
+	const float radius_b = obj_get_collision_radius(B, &animated_b);
+	if ( dist < radius_a + radius_b ) {
 		int		hit;
 
 		object	*HeavyOne, *LightOne;
@@ -1567,10 +1571,10 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 		shipB_max_speed = MAX(shipB_max_speed, vm_vec_mag(&B->phys_info.vel));
 		shipB_max_speed = MAX(shipB_max_speed, 10.0f);
 
-		time = 1000.0f * (dist - A->radius - B->radius) / (shipA_max_speed + shipB_max_speed);
+		time = 1000.0f * (dist - radius_a - radius_b) / (shipA_max_speed + shipB_max_speed);
 		time -= 200.0f;		// allow one frame slow frame at ~5 fps
 
-		if (time > 0) {
+		if (time > 0 && !animated_a && !animated_b) {
 			pair->next_check_time = timestamp( fl2i(time) );
 		} else {
 			pair->next_check_time = timestamp(0);	// check next time

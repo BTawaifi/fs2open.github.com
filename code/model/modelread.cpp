@@ -1788,6 +1788,16 @@ bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& s
 	}
 
 	pm->flags |= PM_FLAG_SKINNED;
+	// Only opt into dynamic collision when a validated asset actually authors
+	// a collision proxy. Visual-only skinning must keep the stock collision path.
+	for (int i = 0; i < pm->n_models; ++i) {
+		const auto& flags = pm->submodel[i].flags;
+		if (flags[Model::Submodel_flags::Collide_invisible] &&
+			flags.none_of(Model::Submodel_flags::No_collisions, Model::Submodel_flags::Nocollide_this_only)) {
+			pm->flags |= PM_FLAG_SKIN_COLLISION;
+			break;
+		}
+	}
 	return true;
 }
 
@@ -3259,8 +3269,8 @@ modelread_status read_model_file_no_subsys(polymodel * pm, const char* filename,
 
 	// Now that we've processed all the chunks, resolve the submodel indexes if we have any...
 
-	// PM_FLAG_SKINNED is engine-managed; never trust it from the POF header obj_flags
-	pm->flags &= ~PM_FLAG_SKINNED;
+	// SKIN-derived flags are engine-managed; never trust them from the POF header obj_flags
+	pm->flags &= ~(PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION);
 	if (!skin_invalid) {
 		model_attach_skin_sections(pm, skin_sections);
 	}
@@ -3814,24 +3824,23 @@ int model_load(const  char* filename, ship_info* sip, ErrorType error_type, bool
 		// four matrices (current/previous rigid and skin) per submodel, each four
 		// RGBA texels. Motion vectors can be enabled after a model is loaded.
 		if (!gr_is_capable(gr_capability::CAPABILITY_GPU_SKINNING)) {
-			Warning(LOCATION,
-				"Dropping SKIN data from model %s: GPU skinning is not supported by the active graphics backend.",
-				pm->filename);
+			mprintf(("WARNING: Dropping SKIN data from model %s: GPU skinning is not supported by the active graphics backend.\n",
+				pm->filename));
 			drop_skin = true;
 		} else {
 			const auto required_texels = static_cast<uint64_t>(pm->n_models) * 16u;
 			if (!gr_get_property(gr_property::MAX_TEXTURE_BUFFER_TEXELS, &max_texture_buffer_texels) ||
 				max_texture_buffer_texels <= 0 || required_texels > static_cast<uint64_t>(max_texture_buffer_texels)) {
-				Warning(LOCATION,
-					"Dropping SKIN data from model %s: %llu transform-buffer texels required, %d available.",
+				mprintf(("WARNING: Dropping SKIN data from model %s: %llu transform-buffer texels required, %d available.\n",
 					pm->filename,
 					static_cast<unsigned long long>(required_texels),
-					max_texture_buffer_texels);
+					max_texture_buffer_texels));
 				drop_skin = true;
 			}
 		}
 
 		if (drop_skin) {
+			// Animated collision proxies remain active regardless of the vertex layout.
 			pm->flags &= ~PM_FLAG_SKINNED;
 			for (i = 0; i < pm->n_models; ++i) {
 				pm->submodel[i].skin_vertices.reset();
