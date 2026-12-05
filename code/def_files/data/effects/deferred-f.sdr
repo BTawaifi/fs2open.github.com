@@ -22,7 +22,7 @@ layout(location = 5) out vec4 fragOut0; //COLOR_ATTACHMENTn is on location n in 
 #ifdef VULKAN
 #ifdef FSO_D3D12_DEFERRED_AMBIENT
 layout(set = 1, binding = 1) uniform sampler2D sTextures[3];
-#elif defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL) || defined(FSO_D3D12_DEFERRED_CONE)
+#elif defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL) || defined(FSO_D3D12_DEFERRED_CONE) || defined(FSO_D3D12_DEFERRED_TUBE)
 layout(set = 1, binding = 1) uniform sampler2D sTextures[4];
 #else
 layout(set = 1, binding = 1) uniform sampler2D sTextures[16];
@@ -141,7 +141,7 @@ void GetLightInfo(vec3 position, in float alpha, in vec3 reflectDir, out vec3 li
 	area_normalisation = 1.0;
 	lightDist = RT_SHADOW_MAX_DISTANCE;
 #else
-#if defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL) || defined(FSO_D3D12_DEFERRED_CONE)
+#if defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL) || defined(FSO_D3D12_DEFERRED_CONE) || defined(FSO_D3D12_DEFERRED_TUBE)
 	if (false) {
 #else
 	if (lightType == LT_DIRECTIONAL) {
@@ -153,7 +153,7 @@ void GetLightInfo(vec3 position, in float alpha, in vec3 reflectDir, out vec3 li
 	} else {
 		vec3 lightPosition = modelViewMatrix[3].xyz;
 		// Positional light source
-#ifndef FSO_D3D12_DEFERRED_CONE
+#if !defined(FSO_D3D12_DEFERRED_CONE) && !defined(FSO_D3D12_DEFERRED_TUBE)
 #ifdef FSO_D3D12_DEFERRED_POINT
 		if (true) {
 #else
@@ -180,7 +180,13 @@ void GetLightInfo(vec3 position, in float alpha, in vec3 reflectDir, out vec3 li
 			}
 			attenuation = 1.0 - clamp(sqrt(dist / lightRadius), 0.0, 1.0);
 		}
+#endif
+#ifndef FSO_D3D12_DEFERRED_CONE
+#ifdef FSO_D3D12_DEFERRED_TUBE
+		{
+#else
 		else if (lightType == LT_TUBE) {  // Tube light
+#endif
 			vec3 beamVec = vec3(modelViewMatrix * vec4(0.0, 0.0, -scale.z, 0.0));
 			vec3 beamDir = normalize(beamVec);
 			//The actual 'lighting element' is shorter than the light volume cylinder
@@ -222,9 +228,12 @@ void GetLightInfo(vec3 position, in float alpha, in vec3 reflectDir, out vec3 li
 			}
 			attenuation = 1.0 - clamp(sqrt(dist / lightRadius), 0.0, 1.0);
 		}
-		else if (lightType == LT_CONE) {
-#else
+#endif
+#ifndef FSO_D3D12_DEFERRED_TUBE
+#ifdef FSO_D3D12_DEFERRED_CONE
 		{
+#else
+		else if (lightType == LT_CONE) {
 #endif
 			lightDirOut = lightPosition - position.xyz;
 			float coneDot = dot(normalize(-lightDirOut), coneDir);
@@ -247,6 +256,7 @@ void GetLightInfo(vec3 position, in float alpha, in vec3 reflectDir, out vec3 li
 				}
 			}
 		}
+#endif
 		attenuation *= attenuation;
 		lightDirOut = normalize(lightDirOut);
 	}
@@ -326,7 +336,7 @@ void main()
 
 	vec4 fragmentColor = vec4(1.0);
 
-#if defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL) || defined(FSO_D3D12_DEFERRED_CONE)
+#if defined(FSO_D3D12_DEFERRED_POINT) || defined(FSO_D3D12_DEFERRED_DIRECTIONAL) || defined(FSO_D3D12_DEFERRED_CONE) || defined(FSO_D3D12_DEFERRED_TUBE)
 	if (false) {
 #else
 	if (lightType == LT_AMBIENT) {
@@ -361,7 +371,7 @@ void main()
 		float lightDist;
 		GetLightInfo(position, alpha, reflectDir, lightDir, attenuation, area_normalisation, lightDist);
 
-#if !defined(FSO_D3D12_DEFERRED_POINT) && !defined(FSO_D3D12_DEFERRED_DIRECTIONAL) && !defined(FSO_D3D12_DEFERRED_CONE)
+#if !defined(FSO_D3D12_DEFERRED_POINT) && !defined(FSO_D3D12_DEFERRED_DIRECTIONAL) && !defined(FSO_D3D12_DEFERRED_CONE) && !defined(FSO_D3D12_DEFERRED_TUBE)
 		if (enable_shadows != 0) {
 #ifdef RT_SHADOWS
 			// Ray origin in TLAS-relative space; see deferred_global_data (uniform_structs.h).

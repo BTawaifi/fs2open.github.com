@@ -1,4 +1,5 @@
 #include "engine_frame_bridge.h"
+#include "engine_debug_groups.h"
 #include "engine_batched_sprites.h"
 #include "engine_direct_lens.h"
 #include "engine_adaptive_lens_map.h"
@@ -105,7 +106,7 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		_deferredModels = std::make_unique<EngineDeferredModels>(device, _primitives->buffers(),
 			_primitives->uniforms(), _primitives->bitmaps(), *_modelTransforms);
 		_deferredAmbient = std::make_unique<DeferredAmbientPass>(device);
-		if (_options.deferredPointLights || _options.deferredConeLights) {
+		if (_options.deferredPointLights || _options.deferredConeLights || _options.deferredTubeLights) {
 			_deferredPoint = std::make_unique<DeferredPointPass>(device);
 		}
 		if (_options.deferredDirectionalLights) {
@@ -298,8 +299,14 @@ void EngineFrameBridge::install()
 	_dispatch.gf_sync_delete = [this](gr_sync token) { _syncs.erase(token); };
 	_dispatch.gf_bm_set_render_target = [this](int handle, int face) { return setBitmapTarget(handle, face); };
 	// Shared debug scopes can span lazy acquisition and multiple native passes.
-	_dispatch.gf_push_debug_group = [](const char*) {};
-	_dispatch.gf_pop_debug_group = [] {};
+	if (_options.debug) {
+		_debugGroups = std::make_unique<EngineDebugGroups>();
+		_dispatch.gf_push_debug_group = [this](const char* name) noexcept { _debugGroups->push(name); };
+		_dispatch.gf_pop_debug_group = [this]() noexcept { _debugGroups->pop(); };
+	} else {
+		_dispatch.gf_push_debug_group = [](const char*) {};
+		_dispatch.gf_pop_debug_group = [] {};
+	}
 	_dispatch.gf_setup_frame = [this] { setupFrame(); };
 	_dispatch.gf_flip = [this] { flip(); };
 	_dispatch.gf_save_screen = [this] {
@@ -581,6 +588,16 @@ void EngineFrameBridge::installDeferred()
 					_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL);
 			}
 		}
+		if (_deferredPoint && _options.deferredTubeLights) {
+			for (const auto& light : _options.deferredTubeLights()) {
+				const auto& volume = light.volume;
+				const graphics::matrix_uniforms matrices{volume.modelView, volume.projection};
+				_deferredPoint->drawTube(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
+					_viewport.transientUpload(), *_deferredLightViews, matrices, volume.diffuse, volume.radius,
+					volume.sourceRadius, light.segmentLength, gr_near_plane,
+					_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL);
+			}
+		}
 		_viewport.finishDeferredLighting();
 		_deferredLightViews.reset();
 	};
@@ -613,8 +630,11 @@ bool EngineFrameBridge::acquire()
 {
 	if (_phase == Phase::Idle) {
 		_primitives->bitmaps().flushPreloadBeforeRender();
-		SwapChain::Recording unused{};
-		_skipped = !_viewport.beginFrame(unused);
+		SwapChain::Recording recording{};
+		_skipped = !_viewport.beginFrame(recording);
+		if (!_skipped && _debugGroups) {
+			_debugGroups->startList(recording.commands);
+		}
 		_phase = Phase::Ready;
 	}
 	return !_skipped;
@@ -710,6 +730,9 @@ bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<U
 		const float gamma = _options.gamma ? _options.gamma() : Gr_gamma;
 		const bool vsync = _options.vsync ? _options.vsync() : !Cmdline_no_vsync;
 		_viewport.endComposition(gamma);
+		if (_debugGroups) {
+			_debugGroups->finishList();
+		}
 		SwapChain::Screenshot screenshot;
 		const bool presented = _viewport.present(vsync, readback, pixelAt, screenshotName.empty() ? nullptr : &screenshot);
 		resetFrame();
@@ -768,6 +791,9 @@ void EngineFrameBridge::discardFrame()
 	_primitives->bitmaps().abandonTarget();
 	_bitmapTarget.reset();
 	resetFrame();
+	if (_debugGroups) {
+		_debugGroups->finishList();
+	}
 	_viewport.discardFrame();
 	if (_savedComposition && _savedComposition->discarded()) {
 		_savedComposition.reset();

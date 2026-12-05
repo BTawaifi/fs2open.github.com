@@ -269,3 +269,17 @@ channel; green modulates diffuse/specular before lighting. Model PSOs
 apply solid/wire state and OpenGL-compatible filled-face depth bias.
 These are separate exact shader/PSO subsets, not global graphics
 capability claims.
+
+The private stock light providers can also submit the unshadowed tube
+cylinder, using the stock attenuation and material response. The exact
+normal/specular/AO/glow variant writes glow to the emissive G-buffer,
+which seeds the composite before all light additions. Stock light
+collection and shadowed, environment and post-processing paths still
+need integration and runtime verification.
+
+The entry-depth pass now has its own native float target and recording
+lease. It writes stock view-axis entry depth and validity, not hardware
+Z. No layering consumer is connected yet; any consumer must use matching
+full-resolution entry coordinates. The optional debug device emits native
+command-list scope markers without adding dependencies or balance changes
+to normal rendering.

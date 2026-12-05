@@ -91,6 +91,12 @@ PRESENTATION_STAGES = (
     ("deferred-cone", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_CONE",)),
     ("alcubierre-lens-resolve", "effect-distort-v.sdr", "effect-distort-f.sdr",
         ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS", "FSO_D3D12_LENS_RESOLVE")),
+    ("alcubierre-entry-map", "effect-distort-v.sdr", "effect-distort-f.sdr",
+        ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS", "FSO_D3D12_LENS_MAP", "FSO_D3D12_ENTRY_MAP")),
+    ("deferred-tube", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_TUBE",)),
+    ("model-deferred-diffuse-hdr-normal-spec-ambient-glow", "main-v.sdr", "main-f.sdr",
+        ("FSO_D3D12_GBUFFER", "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR",
+         "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_NORMAL", "MODEL_SDR_FLAG_SPEC", "MODEL_SDR_FLAG_AMBIENT", "MODEL_SDR_FLAG_GLOW")),
     ("model-deferred-diffuse-hdr-batched", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER",
         "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_TRANSFORM")),
 )
@@ -578,8 +584,9 @@ def main():
                     verify_forward_model_constants(reflection, dump, hull=group.endswith("-hull"), fragment=name == "f")
                     verify_forward_model_resources(actual, fragment=name == "f", hull=group.endswith("-hull"),
                                                    batched=group.endswith("-batched"))
-                if group in ("alcubierre-direct", "alcubierre-lens-map", "alcubierre-lens-resolve"):
-                    verify_direct_lens(reflection, dump, fragment=name == "f", map_only=group == "alcubierre-lens-map",
+                if group in ("alcubierre-direct", "alcubierre-lens-map", "alcubierre-entry-map", "alcubierre-lens-resolve"):
+                    verify_direct_lens(reflection, dump, fragment=name == "f",
+                                       map_only=group in ("alcubierre-lens-map", "alcubierre-entry-map"),
                                        resolve=group == "alcubierre-lens-resolve")
                 signature = dxil_signatures(dump)
                 if group.startswith("model-deferred-diffuse-hdr") and name == "f" and set(signature["out"]) != {
@@ -591,7 +598,7 @@ def main():
                     expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("t", 32, 1): count, ("s", 32, 1): count} if name == "f" else {}
                     if actual != expected:
                         raise RuntimeError("D3D12 deferred ambient resources disagree with native root layout")
-                if group in ("deferred-point", "deferred-cone"):
+                if group in ("deferred-point", "deferred-cone", "deferred-tube"):
                     expected = {("b", 0, 0): 1, ("b", 1, 2): 1}
                     if name == "f":
                         expected.update({("b", 1, 0): 1, ("t", 32, 1): 4, ("s", 32, 1): 4})
@@ -612,7 +619,7 @@ def main():
                         raise RuntimeError("DXIL direct lens vertex input must be stock TEX_COORD4")
                     if name == "f" and "sv_depth0" not in signature["out"]:
                         raise RuntimeError("DXIL direct lens fragment shader must write entry depth")
-                if group == "alcubierre-lens-map":
+                if group in ("alcubierre-lens-map", "alcubierre-entry-map"):
                     if name == "v" and set(signature["in"]) != {"texcoord2"}:
                         raise RuntimeError("DXIL lens-map vertex input must be stock TEX_COORD4")
                     if name == "f" and set(signature["out"]) != {"sv_target0"}:

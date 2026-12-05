@@ -37,12 +37,13 @@ void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPT
 
 } // namespace
 
-EngineAdaptiveLensMap::EngineAdaptiveLensMap(ID3D12Device* device, BufferStore& buffers)
+EngineAdaptiveLensMap::EngineAdaptiveLensMap(ID3D12Device* device, BufferStore& buffers, Kind kind)
 	: _device(device), _buffers(buffers), _layout(device, Registers, std::size(Registers)),
-	  _shader(embeddedStockShader(StockShader::AlcubierreLensMap))
+	  _kind(kind), _shader(embeddedStockShader(kind == Kind::EntryDepth
+			? StockShader::AlcubierreEntryMap : StockShader::AlcubierreLensMap))
 {
 	if (!_shader) {
-		throw std::runtime_error("D3D12 lens map requires the audited stock ray-map shader");
+		throw std::runtime_error("D3D12 Alcubierre map requires its audited stock map shader");
 	}
 }
 
@@ -123,7 +124,7 @@ void EngineAdaptiveLensMap::write(const SwapChain::Recording& recording, FrameUp
 	const auto mask = material.get_color_mask();
 	const auto width = material.get_lens_map_width();
 	const auto height = material.get_lens_map_height();
-	if (!recording.commands || !bubble || material.get_lens_pass() != 1 ||
+	if (!recording.commands || !bubble || material.get_lens_pass() != (_kind == Kind::EntryDepth ? 3 : 1) ||
 		material.get_thruster_rendering() || material.get_cull_mode() || material.get_depth_mode() != ZBUFFER_TYPE_NONE ||
 		material.get_fill_mode() != GR_FILL_MODE_SOLID || material.get_depth_bias() || material.is_stencil_enabled() ||
 		material.has_buffer_blend_modes() || material.get_blend_mode() != ALPHA_BLEND_NONE ||
@@ -201,7 +202,8 @@ std::optional<SceneTargets::SampledColor> EngineAdaptiveLensMap::sampled(const S
 	if (!_ready || !recording.commands || recording.commands != _readyList || !upload.owns(_ready)) {
 		return std::nullopt;
 	}
-	if (forResolve && (forResolve->get_warp_bubble() != _readyBubble || forResolve->get_lens_effort() != _readyEffort)) {
+	if (forResolve && (_kind != Kind::Transport || forResolve->get_warp_bubble() != _readyBubble ||
+		forResolve->get_lens_effort() != _readyEffort)) {
 		return std::nullopt;
 	}
 	upload.retain(_map.Get());

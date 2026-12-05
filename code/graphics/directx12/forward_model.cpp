@@ -117,11 +117,14 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 			[](DXGI_FORMAT value) { return value == DXGI_FORMAT_UNKNOWN; }))) {
 		throw std::invalid_argument("Stock G-buffer model pipeline requires opaque MRT writes and depth");
 	}
-	if (_normalSpec && (!_hasGBuffer || _batchedTransforms || _hullOptics || _glow)) {
+	if (_normalSpec && (!_hasGBuffer || _batchedTransforms || _hullOptics)) {
 		throw std::invalid_argument("Native normal/specular model requires an unmixed G-buffer pipeline");
 	}
 	if (_ambient && !_normalSpec) {
 		throw std::invalid_argument("Native model AO requires its stock normal/specular permutation");
+	}
+	if (_hasGBuffer && _glow && !_ambient) {
+		throw std::invalid_argument("Native G-buffer glow requires the mapped stock AO permutation");
 	}
 	if (_batchedTransforms && (!_hasGBuffer || _hullOptics)) {
 		throw std::invalid_argument("Native transform-buffer permutation is limited to private G-buffer geometry");
@@ -178,7 +181,7 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 		(specular && (!specular->available(upload) || specular->layerCount() != 1)) ||
 		(normal && (!normal->available(upload) || normal->layerCount() != 1)) ||
 		_ambient != (ambient != nullptr) || (ambient && (!ambient->available(upload) || ambient->layerCount() != 1)) ||
-		_glow != (glow != nullptr) || (glow && !glow->available(upload)) ||
+		_glow != (glow != nullptr) || (glow && (!glow->available(upload) || (_hasGBuffer && glow->layerCount() != 1))) ||
 		_hullOptics != (warp != nullptr) || (warp &&
 			(!warp->resource || !warp->gpu || warp->gpu % alignment || warp->size < warpPaddedSize))) {
 		throw std::invalid_argument("Invalid stock model draw resources or targets");

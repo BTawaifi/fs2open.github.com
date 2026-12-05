@@ -20,6 +20,7 @@ class EngineOrdinaryDistortion;
 class EngineImGui;
 class EngineParticles;
 class EngineDeferredModels;
+class EngineDebugGroups;
 class EngineAdaptiveLensMap;
 class DeferredAmbientPass;
 class DeferredPointPass;
@@ -62,6 +63,10 @@ public:
 			float innerAngle = 0;
 			bool dual = false;
 		};
+		struct TubeLight {
+			PointLight volume;
+			float segmentLength = 0;
+		};
 		bool warp = false;
 		bool debug = false;
 		EngineForwardModels::ClipDepth sourceClipDepth = EngineForwardModels::ClipDepth::OpenGL;
@@ -85,6 +90,7 @@ public:
 		std::function<std::vector<PointLight>()> deferredPointLights;
 		std::function<std::vector<DirectionalLight>()> deferredDirectionalLights;
 		std::function<std::vector<ConeLight>()> deferredConeLights;
+		std::function<std::vector<TubeLight>()> deferredTubeLights;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -155,6 +161,7 @@ private:
 	std::unordered_map<gr_sync, std::unique_ptr<SwapChain::Checkpoint>> _syncs;
 	// Destroy/drain the viewport before freeing PSOs and buffer/bitmap owners.
 	ViewportRenderer _viewport;
+	std::unique_ptr<EngineDebugGroups> _debugGroups;
 	std::optional<ToneMapping> _sceneTone;
 	std::optional<SceneTargets::DeferredLightingViews> _deferredLightViews;
 	bool _deferredGeometry = false;

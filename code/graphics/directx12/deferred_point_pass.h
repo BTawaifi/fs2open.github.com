@@ -13,7 +13,7 @@ struct deferred_light_data;
 
 namespace graphics::directx12 {
 
-// Stock unshadowed point and cone volumes share the stock indexed sphere.
+// Stock unshadowed local light volumes use the stock indexed sphere or cylinder.
 // Each type uses its own scoped stock shader pipeline.
 class DeferredPointPass {
 public:
@@ -27,17 +27,29 @@ public:
 		const vec3d& diffuseColor, float radius, const vec3d& coneDir, float coneAngle, float coneInnerAngle,
 		bool dualCone, float nearPlane, bool openGlClipDepth);
 
+	// lightMatrices places the cylinder at the extended origin using the stock tube orientation.
+	void drawTube(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+		const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+		const vec3d& diffuseColor, float radius, float sourceRadius, float segmentLength,
+		float nearPlane, bool openGlClipDepth);
+
 private:
+	struct VolumeMesh {
+		int vertexBuffer;
+		int indexBuffer;
+		UINT indexCount;
+	};
+
 	void drawVolume(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 		const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
-		deferred_light_data light, float nearPlane, bool openGlClipDepth, ID3D12PipelineState* pipeline);
+		deferred_light_data light, float nearPlane, bool openGlClipDepth,
+		ID3D12PipelineState* pipeline, const VolumeMesh& mesh);
 
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore _geometry;
 	ShaderLayout _layout;
-	Microsoft::WRL::ComPtr<ID3D12PipelineState> _pointPipeline, _conePipeline;
-	int _vertexBuffer, _indexBuffer;
-	UINT _indexCount;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> _pointPipeline, _conePipeline, _tubePipeline;
+	VolumeMesh _sphere, _cylinder;
 };
 
 } // namespace graphics::directx12

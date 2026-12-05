@@ -30,7 +30,8 @@ static_assert(sizeof(deferred_light_data) == 80 && offsetof(deferred_light_data,
 	offsetof(deferred_light_data, scale) == 48 && offsetof(deferred_light_data, lightRadius) == 60 &&
 	offsetof(deferred_light_data, sourceRadius) == 72);
 static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, projMatrix) == 64);
-static_assert(static_cast<int>(Light_Type::Point) == 1 && static_cast<int>(Light_Type::Cone) == 3);
+static_assert(static_cast<int>(Light_Type::Point) == 1 && static_cast<int>(Light_Type::Tube) == 2 &&
+	static_cast<int>(Light_Type::Cone) == 3);
 static_assert(sizeof(deferred_global_data) == 112 && offsetof(deferred_global_data, invScreenWidth) == 64 &&
 	offsetof(deferred_global_data, invScreenHeight) == 68 && offsetof(deferred_global_data, nearPlane) == 72);
 
@@ -85,12 +86,17 @@ DeferredPointPass::DeferredPointPass(ID3D12Device* device)
 	makePipeline(StockShader::DeferredPoint, _pointPipeline, "Create stock D3D12 deferred point light pipeline");
 	makePipeline(StockShader::DeferredCone, _conePipeline, "Create stock D3D12 deferred cone light pipeline");
 
-	const auto sphere = graphics::util::generate_sphere_mesh(16, 16);
-	_vertexBuffer = _geometry.create(BufferStore::Usage::Static);
-	_indexBuffer = _geometry.create(BufferStore::Usage::Static);
-	_geometry.replace(_vertexBuffer, sphere.vertices.size() * sizeof(float), sphere.vertices.data());
-	_geometry.replace(_indexBuffer, sphere.indices.size() * sizeof(std::uint16_t), sphere.indices.data());
-	_indexCount = static_cast<UINT>(sphere.indices.size());
+	makePipeline(StockShader::DeferredTube, _tubePipeline, "Create stock D3D12 deferred tube light pipeline");
+
+	const auto uploadMesh = [&](const graphics::util::generated_mesh& mesh) {
+		const int vertexBuffer = _geometry.create(BufferStore::Usage::Static);
+		const int indexBuffer = _geometry.create(BufferStore::Usage::Static);
+		_geometry.replace(vertexBuffer, mesh.vertices.size() * sizeof(float), mesh.vertices.data());
+		_geometry.replace(indexBuffer, mesh.indices.size() * sizeof(std::uint16_t), mesh.indices.data());
+		return VolumeMesh{vertexBuffer, indexBuffer, static_cast<UINT>(mesh.indices.size())};
+	};
+	_sphere = uploadMesh(graphics::util::generate_sphere_mesh(16, 16));
+	_cylinder = uploadMesh(graphics::util::generate_cylinder_mesh(16));
 }
 
 void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
@@ -106,7 +112,7 @@ void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 	light.lightRadius = radius;
 	light.sourceRadius = sourceRadius;
 	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
-		_pointPipeline.Get());
+		_pointPipeline.Get(), _sphere);
 }
 
 void DeferredPointPass::drawCone(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
@@ -127,12 +133,31 @@ void DeferredPointPass::drawCone(ID3D12GraphicsCommandList* list, FrameDescripto
 	light.coneInnerAngle = coneInnerAngle;
 	light.dualCone = dualCone ? 1 : 0;
 	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
-		_conePipeline.Get());
+		_conePipeline.Get(), _sphere);
+}
+
+void DeferredPointPass::drawTube(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+	const vec3d& diffuseColor, float radius, float sourceRadius, float segmentLength, float nearPlane, bool openGlClipDepth)
+{
+	const auto extendedLength = segmentLength + 2.0f * radius;
+	if (!std::isfinite(sourceRadius) || sourceRadius < 0 || !std::isfinite(extendedLength) || segmentLength < 0) {
+		throw std::invalid_argument("Invalid D3D12 deferred tube light source radius or length");
+	}
+	deferred_light_data light{};
+	light.diffuseLightColor = diffuseColor;
+	light.lightType = static_cast<int>(Light_Type::Tube);
+	light.lightRadius = radius;
+	light.sourceRadius = sourceRadius;
+	light.scale.xyz.z = extendedLength;
+	drawVolume(list, descriptors, upload, target, lightMatrices, light, nearPlane, openGlClipDepth,
+		_tubePipeline.Get(), _cylinder);
 }
 
 void DeferredPointPass::drawVolume(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
-	deferred_light_data light, float nearPlane, bool openGlClipDepth, ID3D12PipelineState* pipeline)
+	deferred_light_data light, float nearPlane, bool openGlClipDepth,
+	ID3D12PipelineState* pipeline, const VolumeMesh& mesh)
 {
 	const auto& diffuseColor = light.diffuseLightColor;
 	const auto radius = light.lightRadius;
@@ -168,7 +193,10 @@ void DeferredPointPass::drawVolume(ID3D12GraphicsCommandList* list, FrameDescrip
 		}
 	}
 
-	light.scale.xyz.x = light.scale.xyz.y = light.scale.xyz.z = radius * 1.05f;
+	light.scale.xyz.x = light.scale.xyz.y = radius * 1.05f;
+	if (light.lightType != static_cast<int>(Light_Type::Tube)) {
+		light.scale.xyz.z = light.scale.xyz.x;
+	}
 	matrix_uniforms matrices = lightMatrices;
 	if (openGlClipDepth) {
 		for (std::size_t column = 0; column < 4; ++column) {
@@ -208,13 +236,13 @@ void DeferredPointPass::drawVolume(ID3D12GraphicsCommandList* list, FrameDescrip
 	list->RSSetScissorRects(1, &rect);
 	list->SetPipelineState(pipeline);
 	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	const auto vertices = _geometry.bind(_vertexBuffer, list, upload);
-	const auto indices = _geometry.bind(_indexBuffer, list, upload);
+	const auto vertices = _geometry.bind(mesh.vertexBuffer, list, upload);
+	const auto indices = _geometry.bind(mesh.indexBuffer, list, upload);
 	const D3D12_VERTEX_BUFFER_VIEW vb{vertices.address, static_cast<UINT>(vertices.bytes), 3 * sizeof(float)};
 	const D3D12_INDEX_BUFFER_VIEW ib{indices.address, static_cast<UINT>(indices.bytes), DXGI_FORMAT_R16_UINT};
 	list->IASetVertexBuffers(0, 1, &vb);
 	list->IASetIndexBuffer(&ib);
-	list->DrawIndexedInstanced(_indexCount, 1, 0, 0, 0);
+	list->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
 }
 
 } // namespace graphics::directx12

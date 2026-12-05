@@ -538,6 +538,7 @@ void runFrameBridge()
 		bool pointFixture = false;
 		bool directionalFixture = false;
 		bool coneFixture = false;
+		bool tubeFixture = false;
 		options.warp = true;
 		options.directLens = true;
 		options.adaptiveLensMapDivisor = 3;
@@ -587,6 +588,28 @@ void runFrameBridge()
 				light.direction.xyz.z = -1;
 				light.outerAngle = 0.5f;
 				light.innerAngle = 0.8f;
+				lights.push_back(light);
+			}
+			return lights;
+		};
+		options.deferredTubeLights = [&] {
+			std::vector<dx::EngineFrameBridge::Options::TubeLight> lights;
+			if (tubeFixture) {
+				dx::EngineFrameBridge::Options::TubeLight light{};
+				light.volume.modelView = {};
+				light.volume.modelView.a1d[1] = 1;
+				light.volume.modelView.a1d[6] = 1;
+				light.volume.modelView.a1d[8] = 1;
+				light.volume.modelView.a1d[12] = -1.9f;
+				light.volume.modelView.a1d[13] = 1;
+				light.volume.modelView.a1d[14] = -0.15f;
+				light.volume.modelView.a1d[15] = 1;
+				vm_matrix4_set_identity(&light.volume.projection);
+				light.volume.projection.a1d[10] = 0.1f;
+				light.volume.radius = 0.8f;
+				light.volume.sourceRadius = 0.05f;
+				light.volume.diffuse.xyz.y = 2.0f;
+				light.segmentLength = 0.75f;
 				lights.push_back(light);
 			}
 			return lights;
@@ -680,16 +703,20 @@ void runFrameBridge()
 			Pixel normalPixels{255, 128, 0, 128};
 			Pixel specPixels{96, 96, 96, 128};
 			Pixel aoPixels{0, 255, 128, 255};
+			Pixel emissivePixels{0, 0, 128, 255};
 			const int normal = bm_create(32, 1, 1, normalPixels.data(), BMP_TEX_XPARENT);
 			const int spec = bm_create(32, 1, 1, specPixels.data(), BMP_TEX_XPARENT);
 			const int ao = bm_create(32, 1, 1, aoPixels.data(), BMP_TEX_XPARENT);
-			require(normal >= 0 && spec >= 0 && ao >= 0, "Could not create deferred model maps");
-			for (int pass = 0; pass < 7; ++pass) {
+			const int emissive = bm_create(32, 1, 1, emissivePixels.data(), BMP_TEX_XPARENT);
+			require(normal >= 0 && spec >= 0 && ao >= 0 && emissive >= 0, "Could not create deferred model maps");
+			for (int pass = 0; pass < 9; ++pass) {
 				const bool batched = pass == 1;
 				pointFixture = pass == 2;
 				directionalFixture = pass == 3;
 				coneFixture = pass == 4;
-				const bool aoFixture = pass >= 5;
+				const bool emissiveFixture = pass == 7;
+				tubeFixture = pass == 8;
+				const bool aoFixture = pass >= 5 && pass <= 7;
 				const bool mapped = directionalFixture || aoFixture;
 				if (pass == 6) {
 					aoPixels = {0, 128, 255, 255}; // Green reduces albedo, red leaves ambient visibility.
@@ -704,7 +731,8 @@ void runFrameBridge()
 					transform.a1d[15] = 0; // Stock batch visibility marker.
 					dispatch.gf_update_transform_buffer(&transform, sizeof(transform));
 				}
-				drawStockModel(dispatch, greenBitmap, true, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+				drawStockModel(dispatch, greenBitmap, true, -0.5f, emissiveFixture ? emissive : -1,
+					ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
 					[](model_material& material) {
 						material.set_high_dynamic_range(true);
 						material.set_deferred_lighting(true);
@@ -713,8 +741,11 @@ void runFrameBridge()
 				dispatch.gf_deferred_lighting_finish();
 				dispatch.gf_scene_texture_end();
 				require(bridge.flip(&pixel), "Private G-buffer and stock lighting did not present");
-				if (pointFixture || directionalFixture || coneFixture) {
+				if (pointFixture || directionalFixture || coneFixture || tubeFixture) {
 					require(!pixel[0] && pixel[1] > 190 && !pixel[2], "Stock light did not add to the ambient pixel");
+				} else if (emissiveFixture) {
+					require(pixel[0] > 100 && pixel[1] > 125 && !pixel[2],
+						"Deferred glow was not preserved when the emissive target seeded lighting");
 				} else {
 					checkPixel(pixel, batched ? Pixel{0, 0, 0, 255} :
 						aoFixture ? Pixel{0, 136, 0, 255} : Pixel{0, 186, 0, 255});
@@ -723,9 +754,11 @@ void runFrameBridge()
 			bm_release(normal);
 			bm_release(spec);
 			bm_release(ao);
+			bm_release(emissive);
 			pointFixture = false;
 			directionalFixture = false;
 			coneFixture = false;
+			tubeFixture = false;
 			deferredFixture = false;
 		}
 
@@ -1174,6 +1207,7 @@ void run()
 	std::unique_ptr<dx::EnginePrimitives> primitives;
 	std::unique_ptr<dx::EngineForwardModels> models;
 	std::unique_ptr<dx::EngineAdaptiveLensMap> adaptive;
+	std::unique_ptr<dx::EngineAdaptiveLensMap> entry;
 	dx::ViewportRenderer viewport(window, true);
 	tone = std::make_unique<dx::FullscreenPass>(viewport.device().gpu.Get(), dx::CompositionTarget::Format,
 		sizeof(ToneMapping), shader.vertex, shader.pixel);
@@ -1250,6 +1284,14 @@ void run()
 		require(sampled && sampled->view.Format == DXGI_FORMAT_R32G32B32A32_FLOAT &&
 			sampled->image->GetDesc().Width == 16 && sampled->image->GetDesc().Height == 8,
 			"Stock lens map did not publish its ready independent float32 resource");
+		entry = std::make_unique<dx::EngineAdaptiveLensMap>(viewport.device().gpu.Get(), primitives->buffers(),
+			dx::EngineAdaptiveLensMap::Kind::EntryDepth);
+		map.set_lens_pass(3, 16, 8);
+		entry->write(frame, viewport.transientUpload(), viewport.transientDescriptors(), true, map,
+			PRIM_TYPE_TRIS, layout, 0, 6, buffer);
+		const auto entryView = entry->sampled(frame, viewport.transientUpload());
+		require(entryView && entryView->image != sampled->image && adaptive->sampled(frame, viewport.transientUpload()),
+			"Stock entry map did not retain its distinct native resource");
 		dispatch.gf_delete_buffer(buffer);
 		vm_matrix4_set_identity(&gr_projection_matrix);
 	}
@@ -1283,6 +1325,8 @@ void run()
 	require(viewport.beginFrame(frame), "Could not acquire bitmap discard frame");
 	require(!adaptive->sampled(frame, viewport.transientUpload()),
 		"Prior lens map escaped its command-list recording ticket");
+	require(!entry->sampled(frame, viewport.transientUpload()),
+		"Prior entry map escaped its command-list recording ticket");
 	viewport.beginComposition();
 	drawStockBitmap(dispatch, color, false);
 	viewport.discardFrame();
