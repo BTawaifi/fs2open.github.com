@@ -337,9 +337,9 @@ void SwapChain::transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES befor
 	_commands->ResourceBarrier(1, &barrier);
 }
 
-void SwapChain::prepareReadback()
+void SwapChain::prepareReadback(UINT64 bytes)
 {
-	if (_readback) {
+	if (_readback && _readback->GetDesc().Width >= bytes) {
 		return;
 	}
 	D3D12_HEAP_PROPERTIES heap{};
@@ -348,14 +348,16 @@ void SwapChain::prepareReadback()
 	heap.VisibleNodeMask = 1;
 	D3D12_RESOURCE_DESC desc{};
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	desc.Width = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+	desc.Width = bytes;
 	desc.Height = 1;
 	desc.DepthOrArraySize = 1;
 	desc.MipLevels = 1;
 	desc.SampleDesc.Count = 1;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
 	checkDevice(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
-		nullptr, IID_PPV_ARGS(_readback.GetAddressOf())), "Create D3D12 pixel readback buffer");
+		nullptr, IID_PPV_ARGS(buffer.GetAddressOf())), "Create D3D12 framebuffer readback buffer");
+	_readback = std::move(buffer);
 }
 
 bool SwapChain::beginFrame(Recording& recording)
@@ -405,9 +407,9 @@ void SwapChain::discardFrame()
 }
 
 bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
-	std::array<UINT, 2> pixelAt)
+	std::array<UINT, 2> pixelAt, Screenshot* screenshot)
 {
-	return submit(syncInterval, readback, onSubmit, context, pixelAt);
+	return submit(syncInterval, readback, onSubmit, context, pixelAt, screenshot);
 }
 
 bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback)
@@ -417,11 +419,11 @@ bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::u
 		return false;
 	}
 	recording.commands->ClearRenderTargetView(recording.rtv, color.data(), 0, nullptr);
-	return submit(1, readback, nullptr, nullptr, {});
+	return submit(1, readback, nullptr, nullptr, {}, nullptr);
 }
 
 bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
-	std::array<UINT, 2> pixelAt)
+	std::array<UINT, 2> pixelAt, Screenshot* screenshot)
 {
 	if (!_recording || _failed || syncInterval > 4) {
 		throw std::logic_error("Cannot submit a D3D12 frame in the current state");
@@ -429,12 +431,32 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 	if (readback && (pixelAt[0] >= _width || pixelAt[1] >= _height)) {
 		throw std::out_of_range("D3D12 readback pixel is outside the drawable");
 	}
-	_failed = true;
 	auto& frame = _frames[_recordingIndex];
-	if (readback) {
-		prepareReadback();
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	footprint.Footprint = {Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+	UINT64 copyBytes = 4;
+	size_t packedRowBytes = 0;
+	Screenshot pixels;
+	if (screenshot) {
+		const auto desc = frame.target->GetDesc();
+		UINT rows = 0;
+		UINT64 rowBytes = 0;
+		_device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &rowBytes, &copyBytes);
+		if (rows != _height || rowBytes != UINT64{_width} * 4 ||
+			copyBytes < rowBytes || copyBytes > std::numeric_limits<SIZE_T>::max() ||
+			!rows || rowBytes > pixels.rgba.max_size() / rows) {
+			throw std::runtime_error("Invalid D3D12 screenshot footprint");
+		}
+		packedRowBytes = static_cast<size_t>(rowBytes);
+		pixels.width = _width;
+		pixels.height = _height;
+		pixels.rgba.resize(packedRowBytes * rows);
 	}
-	if (readback) {
+	if (readback || screenshot) {
+		prepareReadback(screenshot ? copyBytes : D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+	}
+	_failed = true;
+	if (readback || screenshot) {
 		transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		D3D12_TEXTURE_COPY_LOCATION source{};
 		source.pResource = frame.target.Get();
@@ -442,9 +464,9 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 		D3D12_TEXTURE_COPY_LOCATION dest{};
 		dest.pResource = _readback.Get();
 		dest.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-		dest.PlacedFootprint.Footprint = {Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+		dest.PlacedFootprint = footprint;
 		const D3D12_BOX region{pixelAt[0], pixelAt[1], 0, pixelAt[0] + 1, pixelAt[1] + 1, 1};
-		_commands->CopyTextureRegion(&dest, 0, 0, 0, &source, &region);
+		_commands->CopyTextureRegion(&dest, 0, 0, 0, &source, screenshot ? nullptr : &region);
 		transition(frame.target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
 	} else {
 		transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
@@ -470,14 +492,28 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 	}
 	checkDevice(presented, "Present DXGI frame");
 	_occluded = presented == DXGI_STATUS_OCCLUDED;
-	if (readback) {
+	if (readback || screenshot) {
 		wait(frame.fence);
-		const D3D12_RANGE readRange{0, readback->size()};
+		const D3D12_RANGE readRange{0, static_cast<SIZE_T>(copyBytes)};
 		void* data = nullptr;
-		checkDevice(_readback->Map(0, &readRange, &data), "Map D3D12 pixel readback");
-		std::memcpy(readback->data(), data, readback->size());
+		checkDevice(_readback->Map(0, &readRange, &data), "Map D3D12 framebuffer readback");
+		const auto* rows = static_cast<const std::uint8_t*>(data) + footprint.Offset;
+		if (screenshot) {
+			for (UINT y = 0; y < _height; ++y) {
+				std::memcpy(pixels.rgba.data() + static_cast<size_t>(y) * packedRowBytes,
+					rows + static_cast<size_t>(y) * footprint.Footprint.RowPitch, packedRowBytes);
+			}
+		}
+		if (readback) {
+			const auto at = screenshot ? static_cast<size_t>(pixelAt[1]) * footprint.Footprint.RowPitch +
+				static_cast<size_t>(pixelAt[0]) * 4 : 0;
+			std::memcpy(readback->data(), rows + at, readback->size());
+		}
 		const D3D12_RANGE noWrites{0, 0};
 		_readback->Unmap(0, &noWrites);
+		if (screenshot) {
+			*screenshot = std::move(pixels);
+		}
 	}
 	_failed = false;
 	return !_occluded;

@@ -15,7 +15,9 @@ layout(location = 0) out vec4 fragOut0;
 #ifndef FSO_D3D12_DIRECT_LENS
 layout(location = 0) in vec4 fragTexCoord;
 layout(location = 1) in vec4 fragColor;
+#ifndef FSO_D3D12_ORDINARY_DISTORTION
 layout(location = 2) in float fragOffset;
+#endif
 #endif
 #ifdef FLAG_ALCUBIERRE
 layout(location = 3) in vec3 warpViewRay;
@@ -435,7 +437,13 @@ void main()
 #endif
 #ifndef FSO_D3D12_DIRECT_LENS
 	vec4 fragmentColor = texture(baseMap, fragTexCoord.xyz) * fragColor.a;
+#ifdef FSO_D3D12_ORDINARY_DISTORTION
+	// The stock Vulkan path binds its white fallback when this is not
+	// a thruster. This variant does not activate the animated noise pass.
+	vec2 distortion = vec2(1.0);
+#else
 	vec2 distortion = texture(distMap, fragTexCoord.xy+vec2(0.0, fragOffset)).rg;
+#endif
 	float alpha = clamp(dot(fragmentColor.rgb,vec3(0.3333))*10.0,0.0,1.0);
 	distortion = ((distortion - 0.5) * 0.01) * alpha;
 	fragOut0 = texture(frameBuffer,depthCoord+distortion);

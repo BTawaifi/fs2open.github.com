@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace graphics::directx12 {
 
@@ -57,9 +58,16 @@ public:
 	// to RENDER_TARGET. The caller must leave it in that state when submitting.
 	// All returned pointers expire at submit/discard/resize.
 	bool beginFrame(Recording& recording);
+	struct Screenshot {
+		UINT width = 0, height = 0;
+		std::vector<std::uint8_t> rgba; // Tight, top-down swap-chain RGBA8.
+	};
 	using Submission = void (*)(void* context) noexcept;
+	// Optional readback waits for this submission; normal presents never
+	// allocate or map the readback resource. Outputs survive later resizes.
 	bool submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback = nullptr,
-		Submission onSubmit = nullptr, void* context = nullptr, std::array<UINT, 2> pixelAt = {});
+		Submission onSubmit = nullptr, void* context = nullptr, std::array<UINT, 2> pixelAt = {},
+		Screenshot* screenshot = nullptr);
 	void discardFrame();
 
 	// A graphics-queue checkpoint. Requesting one while a frame is being
@@ -116,10 +124,10 @@ private:
 	void resolveCheckpoint(UINT64 value) noexcept;
 	void failCheckpoint() noexcept;
 	void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
-	void prepareReadback();
+	void prepareReadback(UINT64 bytes);
 	void checkDevice(HRESULT result, const char* operation) const;
 	bool submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
-		std::array<UINT, 2> pixelAt);
+		std::array<UINT, 2> pixelAt, Screenshot* screenshot);
 
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	Microsoft::WRL::ComPtr<ID3D12CommandQueue> _queue;

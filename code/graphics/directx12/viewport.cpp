@@ -74,7 +74,8 @@ SwapChain::Checkpoint ViewportRenderer::synchronizationPoint()
 	return _swapChain ? _swapChain->checkpoint() : SwapChain::Checkpoint{};
 }
 
-bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback, std::array<UINT, 2> pixelAt)
+bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback, std::array<UINT, 2> pixelAt,
+	SwapChain::Screenshot* screenshot)
 {
 	if (!_active) {
 		throw std::logic_error("Cannot present before acquiring the D3D12 drawable");
@@ -91,7 +92,7 @@ bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback
 		viewport._uploads.finish(true);
 		viewport._sceneInitialized |= viewport._sceneTouched;
 		viewport._sceneTouched = false;
-	}, this, pixelAt);
+	}, this, pixelAt, screenshot);
 }
 
 void ViewportRenderer::discardFrame()
@@ -166,6 +167,11 @@ std::optional<SceneTargets::WritableViews> ViewportRenderer::activeSceneGeometry
 std::optional<SceneTargets::SampledColor> ViewportRenderer::sampledLensSnapshot() const
 {
 	return _active && _sceneOpen ? _scene->sampledLensSnapshot(_active->commands) : std::nullopt;
+}
+
+std::optional<SceneTargets::SampledColor> ViewportRenderer::sampledEffectSnapshot() const
+{
+	return _active && _sceneOpen ? _scene->sampledEffectSnapshot(_active->commands) : std::nullopt;
 }
 
 void ViewportRenderer::captureEffectSnapshot(bool wantLens, bool lensRefresh)

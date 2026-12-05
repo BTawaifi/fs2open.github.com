@@ -272,11 +272,33 @@ int main(int argc, char* argv[])
 			if (chain.renderClear(green)) {
 				throw std::runtime_error("Minimized swap chain submitted a frame");
 			}
-			chain.resize(720, 400);
-			if (chain.width() != 720 || chain.height() != 400) {
+			chain.resize(719, 400);
+			if (chain.width() != 719 || chain.height() != 400) {
 				throw std::runtime_error("Swap-chain resize was not applied");
 			}
 			checkClear(chain, green, {0, 255, 0, 255});
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("No acquired D3D12 frame for the screenshot test");
+			}
+			// 719x4 is not a legal D3D footprint pitch. A green band only
+			// below the first row distinguishes strip-padding from flipping.
+			const D3D12_RECT band{0, 1, 719, 400};
+			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
+			frame.commands->ClearRenderTargetView(frame.rtv, green.data(), 1, &band);
+			dx::SwapChain::Screenshot shot;
+			if (!chain.submitFrame(1, &drawn, nullptr, nullptr, {718, 399}, &shot) ||
+				shot.width != 719 || shot.height != 400 || shot.rgba.size() != 719 * 400 * 4u || drawn != greenPx) {
+				throw std::runtime_error("D3D12 full screenshot and simultaneous point readback did not agree");
+			}
+			const auto matches = [&](size_t x, size_t y, const std::array<std::uint8_t, 4>& expected) {
+				return std::memcmp(shot.rgba.data() + (y * shot.width + x) * 4, expected.data(), expected.size()) == 0;
+			};
+			constexpr std::array<std::uint8_t, 4> RedPixel{255, 0, 0, 255};
+			if (!matches(0, 0, RedPixel) || !matches(718, 0, RedPixel) ||
+				!matches(0, 1, greenPx) || !matches(718, 399, greenPx)) {
+				throw std::runtime_error("D3D12 screenshot row padding, order or channel conversion failed");
+			}
+			std::puts("PASS: full screenshot RGBA readback and unaligned-width row packing");
 			chain.finish();
 		}
 		if (diagnostics) {

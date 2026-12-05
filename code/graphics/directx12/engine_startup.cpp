@@ -56,6 +56,7 @@ constexpr AuditedVariant RocketUI{StockShader::RocketUI, "Rocket UI"};
 constexpr AuditedVariant NanoVG{StockShader::NanoVG, "NanoVG edge anti-alias"};
 constexpr AuditedVariant MovieYuv{StockShader::MovieYuv, "movie YUV"};
 constexpr AuditedVariant DirectLens{StockShader::AlcubierreDirect, "private Alcubierre direct lens"};
+constexpr AuditedVariant OrdinaryDistortion{StockShader::OrdinaryDistortion, "private ordinary distortion"};
 
 bool hasAuditedPair(StockShader shader)
 {
@@ -67,7 +68,7 @@ bool hasAuditedPair(StockShader shader)
 	return valid(pair.vertex) && valid(pair.pixel);
 }
 
-void requireAuditedPack(bool directLens)
+void requireAuditedPack(bool directLens, bool ordinaryDistortion)
 {
 	const auto require = [](const AuditedVariant& variant) {
 		if (!hasAuditedPair(variant.shader)) {
@@ -84,9 +85,12 @@ void requireAuditedPack(bool directLens)
 	if (directLens) {
 		require(DirectLens);
 	}
+	if (ordinaryDistortion) {
+		require(OrdinaryDistortion);
+	}
 }
 
-std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool directLens)
+std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool directLens, bool ordinaryDistortion)
 {
 	switch (type) {
 	case SDR_TYPE_DEFAULT_MATERIAL:
@@ -106,6 +110,9 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool 
 	case SDR_TYPE_VIDEO_PROCESS:
 		return flags == 0 ? std::optional{MovieYuv.shader} : std::nullopt;
 	case SDR_TYPE_EFFECT_DISTORTION:
+		if (ordinaryDistortion && flags == 0) {
+			return OrdinaryDistortion.shader;
+		}
 		return directLens && flags == SDR_FLAG_DISTORT_ALCUBIERRE ?
 			std::optional{DirectLens.shader} : std::nullopt;
 	case SDR_TYPE_MODEL: {
@@ -124,9 +131,9 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool 
 	}
 }
 
-int maybeWarmStockShader(shader_type type, unsigned flags, bool directLens)
+int maybeWarmStockShader(shader_type type, unsigned flags, bool directLens, bool ordinaryDistortion)
 {
-	const auto kind = warmupVariant(type, flags, directLens);
+	const auto kind = warmupVariant(type, flags, directLens, ordinaryDistortion);
 	// This ID names an exact embedded pair, not an eagerly created D3D12
 	// PSO. PSOs still depend on input layout, blend/depth, and target format.
 	return kind && hasAuditedPair(*kind) ? static_cast<int>(*kind) : -1;
@@ -312,7 +319,8 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		throw std::invalid_argument("D3D12 development startup requires a sized native viewport and a display");
 	}
 	const bool directLens = options.directLens;
-	requireAuditedPack(directLens);
+	const bool ordinaryDistortion = options.ordinaryDistortion;
+	requireAuditedPack(directLens, ordinaryDistortion);
 	_viewport = platform.createDirect3D12DevelopmentViewport(props);
 	if (!_viewport || !_viewport->toSDLWindow()) {
 		throw std::runtime_error("Could not create a Windows D3D12 development viewport");
@@ -340,8 +348,8 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		gr_screen.gf_reset_clip = resetClip;
 		gr_screen.gf_get_property = getProperty;
 		gr_screen.gf_is_capable = hasCapability;
-		gr_screen.gf_maybe_create_shader = [directLens](shader_type type, unsigned flags) {
-			return maybeWarmStockShader(type, flags, directLens);
+		gr_screen.gf_maybe_create_shader = [directLens, ordinaryDistortion](shader_type type, unsigned flags) {
+			return maybeWarmStockShader(type, flags, directLens, ordinaryDistortion);
 		};
 		gr_screen.gf_reset_clip();
 		initializingBitmaps = true;

@@ -197,3 +197,18 @@ sampling a frozen red HDR snapshot against a blue no-lens control at
 the interior pixel. This can detect a no-op or unbound scene source
 once run. It is not a moving-field optics comparison. These added
 linked fixtures have not run on Windows at this checkpoint.
+
+The private composition path can now run the stock SDL3/DX12 ImGui
+overlay with its own font atlas descriptors and submission-retired
+draw slots. External texture IDs and callbacks are deliberately
+unsupported. Homogeneous color ANI and decoded 32-bit APNG assets can
+use native bitmap arrays; the fixture distinguishes two APNG frames.
+The ordinary non-thruster distortion draw uses the stock shader and
+an independent pre-distortion scene source, but generic distortion
+capability remains off pending thrusters and wider game acceptance.
+
+The screenshot hook queues one opaque PNG from the final SDR drawable
+on explicit request. Native readback supports a full top-down RGBA8
+buffer with D3D row padding stripped, and it does not add a readback
+or CPU wait to routine present calls. This does not implement the
+offscreen icon/readback, HDR or scripting blob paths.

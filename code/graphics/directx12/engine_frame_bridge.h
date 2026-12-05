@@ -14,6 +14,8 @@ class EngineBatchedSprites;
 class EngineRocketUI;
 class EngineNanoVG;
 class EngineMovies;
+class EngineOrdinaryDistortion;
+class EngineImGui;
 
 // Private development bridge for the game's shared draw dispatch. This is
 // deliberately not a selectable renderer. The screen and SDL_Window must
@@ -46,6 +48,8 @@ public:
 		// Private probe gate only. Do not advertise full distortion,
 		// adaptive lens map or environment-cubemap support.
 		bool directLens = false;
+		bool ordinaryDistortion = false;
+		bool imgui = false;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -98,6 +102,8 @@ private:
 	std::unique_ptr<EngineMovies> _movies;
 	std::unique_ptr<EngineForwardModels> _models;
 	std::unique_ptr<EngineDirectLens> _directLens;
+	std::unique_ptr<EngineOrdinaryDistortion> _ordinaryDistortion;
+	std::unique_ptr<EngineImGui> _imgui;
 	std::unique_ptr<FullscreenPass> _copy, _tone;
 	std::unordered_map<gr_sync, std::unique_ptr<SwapChain::Checkpoint>> _syncs;
 	// Destroy/drain the viewport before freeing PSOs and buffer/bitmap owners.
@@ -108,6 +114,7 @@ private:
 	std::vector<Clear> _clears;
 	std::vector<D3D12_RECT> _depthClears;
 	std::optional<std::array<int, 4>> _viewportRegion;
+	std::string _pendingScreenshot;
 	Phase _phase = Phase::Idle;
 	bool _skipped = false;
 	bool _clearStencil = false;

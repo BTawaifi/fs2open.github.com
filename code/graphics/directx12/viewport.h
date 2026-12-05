@@ -25,7 +25,8 @@ public:
 	bool beginFrame(SwapChain::Recording& recording);
 	SwapChain::Checkpoint synchronizationPoint();
 	// Optional top-left pixel readback waits for the submitted frame.
-	bool present(bool vsync, std::array<std::uint8_t, 4>* readback = nullptr, std::array<UINT, 2> pixelAt = {});
+	bool present(bool vsync, std::array<std::uint8_t, 4>* readback = nullptr, std::array<UINT, 2> pixelAt = {},
+		SwapChain::Screenshot* screenshot = nullptr);
 	void discardFrame();
 	void drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
 	void drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
@@ -41,6 +42,7 @@ public:
 	const SwapChain::Recording* activeFrame() const noexcept { return _active ? &*_active : nullptr; }
 	std::optional<SceneTargets::WritableViews> activeSceneGeometry() const;
 	std::optional<SceneTargets::SampledColor> sampledLensSnapshot() const;
+	std::optional<SceneTargets::SampledColor> sampledEffectSnapshot() const;
 	void captureEffectSnapshot(bool wantLens = false, bool lensRefresh = false);
 	// Tone-map/copy into the active composition before HUD drawing. The
 	// caller must keep the supplied pass alive through frame retirement.

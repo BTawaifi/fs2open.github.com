@@ -26,6 +26,7 @@ FAMILIES = {
     "RocketUI": "stock-rocket_ui",
     "NanoVG": "stock-nanovg",
     "MovieYuv": "stock-video-yuv",
+    "OrdinaryDistortion": "distortion-ordinary",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"

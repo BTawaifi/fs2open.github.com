@@ -19,6 +19,7 @@
 #include "render/batching.h"
 
 #include <SDL3/SDL.h>
+#include "imgui.h"
 
 #include <algorithm>
 #include <array>
@@ -460,6 +461,15 @@ void checkVfsBitmaps(dx::EngineFrameBridge& bridge, screen& dispatch)
 		require(bridge.flip(&actual), "Stock animated array frame did not present");
 		checkPixel(actual, layer == 0 ? Pixel{0, 255, 0, 255} : Pixel{0, 0, 255, 255});
 	}
+	const auto apng = bm_load_animation("dx12_vfs_apng", &frames, nullptr, nullptr, nullptr, false, CF_TYPE_HUD);
+	require(apng >= 0 && frames == 2 && bm_is_texture_array(apng), "VFS fixture did not load the stock APNG array");
+	for (int layer = 0; layer < frames; ++layer) {
+		drawStockSprite(dispatch, apng, static_cast<float>(layer));
+		Pixel actual{};
+		require(bridge.flip(&actual), "Stock APNG array frame did not present");
+		checkPixel(actual, layer == 0 ? Pixel{255, 0, 0, 255} : Pixel{0, 0, 255, 255});
+	}
+	bm_release(apng);
 }
 
 void runFrameBridge()
@@ -481,10 +491,19 @@ void runFrameBridge()
 	dispatch.clip_bottom = dispatch.max_h - 1;
 	unsigned restored = 0;
 	dispatch.gf_setup_frame = [&restored] { ++restored; };
+	struct PrivateImGui {
+		ImGuiContext* previous = ImGui::GetCurrentContext();
+		ImGuiContext* context = ImGui::CreateContext();
+		~PrivateImGui() { ImGui::DestroyContext(context); ImGui::SetCurrentContext(previous); }
+	} imgui;
+	ImGui::SetCurrentContext(imgui.context);
+	ImGui::GetIO().IniFilename = nullptr;
 	{
 		dx::EngineFrameBridge::Options options{};
 		options.warp = true;
 		options.directLens = true;
+		options.ordinaryDistortion = true;
+		options.imgui = true;
 		options.gamma = [] { return 1.0f; };
 		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}, translucentBlue{255, 0, 0, 128}; // BGRA
 		auto startup = dx::EngineStartup::bootstrapGameWindow(std::make_unique<SDLGraphicsOperations>(), props, options,
@@ -663,6 +682,13 @@ void runFrameBridge()
 			checkPixel(pixel, includeOrigin ? Pixel{0, 255, 0, 255} : Pixel{255, 0, 0, 255});
 		}
 		dispatch.gf_reset_clip();
+		dispatch.gf_set_clear_color(255, 0, 0);
+		dispatch.gf_clear();
+		gr_imgui_begin_frame();
+		ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2(48, 48), IM_COL32(0, 255, 0, 255));
+		gr_imgui_end_frame();
+		require(bridge.flip(&pixel, {4, 4}), "Native ImGui overlay did not present");
+		checkPixel(pixel, {0, 255, 0, 255});
 		checkStreamedMovie(bridge, dispatch);
 
 		// The real shared path renderer submits a concave stencil fill.
@@ -699,6 +725,38 @@ void runFrameBridge()
 		drawStockOverlay(dispatch, {0, 255, 0, 128}, true, -0.5f);
 		require(bridge.flip(&pixel), "Stock scene and HUD did not present through the bridge");
 		checkPixel(pixel, {0, 128, 127, 255});
+
+		// Ordinary distortion samples its own pre-distortion scene, not
+		// the current writable target or the separate Alcubierre lens source.
+		dispatch.gf_scene_texture_begin();
+		dispatch.gf_set_clear_color(0, 0, 255);
+		dispatch.gf_clear();
+		dispatch.gf_copy_effect_texture(EffectSnapshotMode::Scene);
+		dispatch.gf_set_clear_color(255, 0, 0);
+		dispatch.gf_clear();
+		Pixel white{255, 255, 255, 255};
+		const auto distortionBitmap = bm_create(32, 1, 1, white.data(), BMP_TEX_XPARENT);
+		require(distortionBitmap >= 0, "Could not create the stock distortion texture");
+		struct DistortionVertex { float xyz[3]; std::uint8_t rgba[4]; float uv[4]; };
+		const DistortionVertex distortionVertices[] = {
+			{{-1,1,0}, {255,255,255,255}, {0.5f,0.5f,0,1}},
+			{{0,1,0}, {255,255,255,255}, {0.5f,0.5f,0,1}},
+			{{-1,0,0}, {255,255,255,255}, {0.5f,0.5f,0,1}},
+		};
+		vertex_layout distortionLayout;
+		distortionLayout.add_vertex_component(vertex_format_data::POSITION3, sizeof(DistortionVertex), offsetof(DistortionVertex, xyz));
+		distortionLayout.add_vertex_component(vertex_format_data::COLOR4, sizeof(DistortionVertex), offsetof(DistortionVertex, rgba));
+		distortionLayout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(DistortionVertex), offsetof(DistortionVertex, uv));
+		const auto distortionBuffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+		dispatch.gf_update_buffer_data(distortionBuffer, sizeof(distortionVertices), distortionVertices);
+		distortion_material ordinary;
+		material_set_distortion(&ordinary, distortionBitmap, false);
+		dispatch.gf_render_primitives_distortion(&ordinary, PRIM_TYPE_TRIS, &distortionLayout, 0, 3, distortionBuffer);
+		dispatch.gf_delete_buffer(distortionBuffer);
+		bm_release(distortionBitmap);
+		dispatch.gf_scene_texture_end();
+		require(bridge.flip(&pixel), "Native ordinary distortion fixture did not present");
+		checkPixel(pixel, {0, 0, 255, 255});
 
 		// Exercise the opt-in production pass-0 shader and its stock
 		// geometry/descriptor path without claiming an optical pixel test.

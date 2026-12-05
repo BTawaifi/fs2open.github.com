@@ -1,18 +1,23 @@
 #include "engine_frame_bridge.h"
 #include "engine_batched_sprites.h"
 #include "engine_direct_lens.h"
+#include "engine_imgui.h"
 #include "engine_movies.h"
 #include "engine_nanovg.h"
+#include "engine_ordinary_distortion.h"
 #include "engine_rocket_ui.h"
 #include "shader_pack.h"
 
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
 #include "graphics/matrix.h"
+#include "osapi/osapi.h"
+#include "pngutils/pngutils.h"
 #include "render/batching.h"
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 
 extern float Gr_gamma;
 
@@ -71,6 +76,12 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		[this] { return modelTarget(); });
 	if (_options.directLens) {
 		_directLens = std::make_unique<EngineDirectLens>(device, _primitives->buffers());
+	}
+	if (_options.ordinaryDistortion) {
+		_ordinaryDistortion = std::make_unique<EngineOrdinaryDistortion>(device, _primitives->buffers(), _primitives->bitmaps());
+	}
+	if (_options.imgui) {
+		_imgui = std::make_unique<EngineImGui>(_viewport.device(), window);
 	}
 	const auto copy = requireShader(StockShader::SceneCopy);
 	const auto tone = requireShader(StockShader::ToneMap);
@@ -132,8 +143,11 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_render_movie);
 	remember(_dispatch.gf_render_model);
 	remember(_dispatch.gf_render_primitives_distortion);
+	remember(_dispatch.gf_imgui_new_frame);
+	remember(_dispatch.gf_imgui_render_draw_data);
 	remember(_dispatch.gf_setup_frame);
 	remember(_dispatch.gf_flip);
+	remember(_dispatch.gf_print_screen);
 	remember(_dispatch.gf_scene_texture_begin);
 	remember(_dispatch.gf_scene_texture_end);
 	remember(_dispatch.gf_copy_effect_texture);
@@ -240,6 +254,12 @@ void EngineFrameBridge::install()
 	_dispatch.gf_pop_debug_group = [] {};
 	_dispatch.gf_setup_frame = [this] { setupFrame(); };
 	_dispatch.gf_flip = [this] { flip(); };
+	_dispatch.gf_print_screen = [this](const char* name) {
+		if (!name || !*name || name[0] == '.' || std::string_view(name).find_first_of("/\\:") != std::string_view::npos) {
+			throw std::invalid_argument("D3D12 screenshot requires a plain filename");
+		}
+		_pendingScreenshot = name;
+	};
 	_dispatch.gf_scene_texture_begin = [this] { beginScene(); };
 	_dispatch.gf_scene_texture_end = [this] { endScene(); };
 	// Capture the ordinary scene even when there is no lens. Dedicated
@@ -253,7 +273,7 @@ void EngineFrameBridge::install()
 		return _directLens && _phase == Phase::Scene && !_skipped && !_bitmapTarget
 			? AlcubierreLensSupport::DirectOnly : AlcubierreLensSupport::Unavailable;
 	};
-	if (_directLens) {
+	if (_directLens || _ordinaryDistortion) {
 		_dispatch.gf_render_primitives_distortion = [this](distortion_material* material, primitive_type type,
 			vertex_layout* layout, int first, int count, gr_buffer_handle buffer) {
 			if (_phase != Phase::Scene || _bitmapTarget || !material || !layout) {
@@ -263,16 +283,36 @@ void EngineFrameBridge::install()
 				return;
 			}
 			const auto views = _viewport.activeSceneGeometry();
-			const auto snapshot = _viewport.sampledLensSnapshot();
+			const auto snapshot = material->get_warp_bubble()
+				? _viewport.sampledLensSnapshot() : _viewport.sampledEffectSnapshot();
 			const std::array<int, 4> full{0, 0, _dispatch.max_w, _dispatch.max_h};
 			if (!snapshot || !views || (_viewportRegion && *_viewportRegion != full) ||
 				_primitives->stencilMode() != GR_STENCIL_NONE || !_primitives->colorWritesEnabled()) {
 				throw std::logic_error("D3D12 development direct lens requires a captured full scene");
 			}
-			_directLens->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
-				*views, clip(views->width, views->height),
-				_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL, *snapshot,
-				*material, type, *layout, first, count, buffer);
+			const auto scissor = clip(views->width, views->height);
+			const bool glClip = _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL;
+			if (material->get_warp_bubble() && _directLens) {
+				_directLens->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+					*views, scissor, glClip, *snapshot, *material, type, *layout, first, count, buffer);
+			} else if (!material->get_warp_bubble() && _ordinaryDistortion) {
+				_ordinaryDistortion->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+					*views, scissor, glClip, *snapshot, *material, type, *layout, first, count, buffer);
+			} else {
+				throw std::logic_error("This stock distortion draw is not enabled in the D3D12 private renderer");
+			}
+		};
+	}
+	if (_imgui) {
+		_dispatch.gf_imgui_new_frame = [this] { _imgui->newFrame(); };
+		_dispatch.gf_imgui_render_draw_data = [this] {
+			if (_bitmapTarget || _phase == Phase::Scene || !acquire()) {
+				return;
+			}
+			if (_phase == Phase::Ready) {
+				beginComposition();
+			}
+			_imgui->draw(_viewport.activeComposition().value(), _viewport.synchronizationPoint());
 		};
 	}
 	_dispatch.gf_clear = [this] { clearColor(); };
@@ -424,6 +464,7 @@ void EngineFrameBridge::beginComposition()
 bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<UINT, 2> pixelAt)
 {
 	try {
+		auto screenshotName = std::exchange(_pendingScreenshot, {});
 		if (_phase == Phase::Scene || _bitmapTarget) {
 			throw std::logic_error("D3D12 flip cannot close an unfinished game scene");
 		}
@@ -437,8 +478,21 @@ bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<U
 		const float gamma = _options.gamma ? _options.gamma() : Gr_gamma;
 		const bool vsync = _options.vsync ? _options.vsync() : !Cmdline_no_vsync;
 		_viewport.endComposition(gamma);
-		const bool presented = _viewport.present(vsync, readback, pixelAt);
+		SwapChain::Screenshot screenshot;
+		const bool presented = _viewport.present(vsync, readback, pixelAt, screenshotName.empty() ? nullptr : &screenshot);
 		resetFrame();
+		if (!screenshot.rgba.empty()) {
+			for (std::size_t i = 3; i < screenshot.rgba.size(); i += 4) {
+				screenshot.rgba[i] = 255;
+			}
+			std::error_code error;
+			std::filesystem::create_directories(os_get_config_path("screenshots").c_str(), error);
+			const auto relative = "screenshots/" + screenshotName + ".png";
+			const auto path = os_get_config_path(relative.c_str());
+			if (error || !png_write_bitmap(path.c_str(), screenshot.width, screenshot.height, false, screenshot.rgba.data())) {
+				ReleaseWarning(LOCATION, "Failed to write screenshot to \"%s\".", path.c_str());
+			}
+		}
 		return presented;
 	} catch (...) {
 		// A failing close/present must not leave the logical phase active.
@@ -465,6 +519,7 @@ void EngineFrameBridge::resetFrame() noexcept
 
 void EngineFrameBridge::discardFrame()
 {
+	_pendingScreenshot.clear();
 	std::exception_ptr restoreError;
 	if (&_dispatch == &gr_screen && _dispatch.rendering_to_texture >= 0) {
 		// Restore the shared screen dimensions and orthographic projection

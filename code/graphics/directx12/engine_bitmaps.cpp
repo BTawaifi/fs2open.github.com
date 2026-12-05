@@ -50,13 +50,34 @@ bool isStillPng(const bitmap_entry& entry)
 			!entry.info.ani.apng.is_apng);
 }
 
+bool isAnimatedPng(const bitmap_entry& entry)
+{
+	return entry.type == BM_TYPE_PNG && entry.info.ani.apng.is_apng;
+}
+
+bool canArray(const bitmap_entry& entry)
+{
+	return entry.type == BM_TYPE_EFF || entry.type == BM_TYPE_ANI ||
+		(isAnimatedPng(entry) && entry.bm.true_bpp == 32);
+}
+
 std::size_t decodedBytes(const bitmap_entry& entry, const bitmap& data, std::size_t pixels)
 {
 	// bm_lock_png allocates four bytes per source pixel, even when the
 	// transformed libpng rows contain fewer channels. mem_taken comes from
 	// the file header and can be smaller than the transformed palette data.
 	// Only the real decoder-owned bitmap gets that allocation guarantee.
-	return &data == &entry.bm && isStillPng(entry) ? pixels * 4 : entry.mem_taken;
+	if (&data == &entry.bm) {
+		if (isStillPng(entry)) {
+			return pixels * 4;
+		}
+		// bm_lock_ani allocates w*h*(decoded bpp/8) for each frame, but
+		// updates mem_taken only for the one slot that triggered the bulk decode.
+		if (entry.type == BM_TYPE_ANI && (data.bpp == 8 || data.bpp == 16 || data.bpp == 32)) {
+			return pixels * (data.bpp / 8);
+		}
+	}
+	return entry.mem_taken;
 }
 
 void expand1555(const std::uint8_t* pixels, std::uint8_t* result, std::size_t count)
@@ -100,7 +121,7 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		data.w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || data.h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
 		return false;
 	}
-	// Once an explicit region update supplants bm_create's borrowed CPU
+	// Once an explicit update supplants bm_create's borrowed CPU
 	// pointer, a later bm_lock must not re-stage that stale backing store.
 	for (const auto& variants : _images) {
 		const auto previous = variants.find(handle);
@@ -426,8 +447,10 @@ EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
 		}
 		const bool multichannelUserMask = alphaMask && entry.type == BM_TYPE_USER && entry.info.user.bpp > 8;
 		const bool lockCoverage = alphaMask && !multichannelUserMask;
+		// Reduced ANI frames use the shared decoder's 16-bit color resize
+		// loop. Keep that bulk decode at its supported output depth.
 		const int depth = c.bytesPerBlock ? c.bpp : lockCoverage ? 8 :
-			multichannelUserMask ? entry.info.user.bpp : 32;
+			multichannelUserMask ? entry.info.user.bpp : entry.type == BM_TYPE_ANI ? 16 : 32;
 		const UINT flags = c.bytesPerBlock ? c.lockFlags : lockCoverage ? BMP_AABITMAP :
 			multichannelUserMask ? BMP_TEX_OTHER : BMP_TEX_XPARENT;
 		auto* image = bm_lock(handle, depth, flags);
@@ -464,10 +487,10 @@ UINT EngineBitmaps::arrayLayerCount(int handle) const
 		handle > std::numeric_limits<int>::max() - (layers - 1)) {
 		throw std::invalid_argument("D3D12 animated bitmap requires a valid base frame and layer count");
 	}
-	// EFF provides independently decodable true-color frames. Legacy ANI
-	// and APNG have bulk-load and shared cursor semantics not verified here.
-	if (layers > 1 && bm_get_type(handle) != BM_TYPE_EFF) {
-		throw std::invalid_argument("D3D12 bitmap arrays currently require stock EFF frames");
+	const auto* slot = bm_get_slot(handle, true);
+	if (!slot || slot->entry.type == BM_TYPE_NONE ||
+		(layers > 1 && (!bm_is_texture_array(handle) || !canArray(slot->entry)))) {
+		throw std::invalid_argument("D3D12 bitmap arrays require homogeneous stock animation frames");
 	}
 	return static_cast<UINT>(layers);
 }
@@ -482,27 +505,56 @@ const TextureUpload& EngineBitmaps::resolveArray(int handle, const SwapChain::Re
 	std::vector<std::uint64_t> revisions;
 	images.reserve(layers);
 	revisions.reserve(layers);
-	for (UINT i = 0; i < layers; ++i) {
-		const int member = handle + static_cast<int>(i);
-		if (!bm_is_valid(member) || bm_get_type(member) != BM_TYPE_EFF ||
-			bm_get_base_frame(member) != handle || bm_get_array_index(member) != static_cast<int>(i)) {
-			throw std::invalid_argument("D3D12 EFF bitmap array is missing a contiguous member");
+	const auto type = bm_get_type(handle);
+	const auto memberSlot = [handle, type](int member, UINT layer) {
+		const auto* slot = bm_is_valid(member) ? bm_get_slot(member, true) : nullptr;
+		if (!slot || !canArray(slot->entry) || slot->entry.type != type ||
+			bm_get_base_frame(member) != handle || bm_get_array_index(member) != static_cast<int>(layer)) {
+			throw std::invalid_argument("D3D12 bitmap array is missing a contiguous animation member");
 		}
-		const auto& image = decodedImage(member, false);
-		if (images.empty() && (image.levels.empty() || image.levels.size() > D3D12_REQ_MIP_LEVELS)) {
-			throw std::runtime_error("Invalid D3D12 EFF mip chain");
+		return slot;
+	};
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		images.clear();
+		// A later ANI/APNG cache miss can bulk-decode all CPU frames, and
+		// bump earlier slot signatures. Do not keep cache references while
+		// invoking locks. Gather only after the whole family was touched.
+		for (UINT i = 0; i < layers; ++i) {
+			const int member = handle + static_cast<int>(i);
+			memberSlot(member, i);
+			decodedImage(member, false);
 		}
-		if (!images.empty()) {
+		for (UINT i = 0; i < layers; ++i) {
+			const int member = handle + static_cast<int>(i);
+			const auto* slot = memberSlot(member, i);
+			const auto found = _images[0].find(member);
+			if (found == _images[0].end() || found->second.signature != slot->entry.signature) {
+				break;
+			}
+			images.push_back(&found->second);
+		}
+		if (images.size() == layers) {
+			break;
+		}
+	}
+	if (images.size() != layers) {
+		throw std::runtime_error("D3D12 could not obtain a coherent animation array decode");
+	}
+	for (const auto* decoded : images) {
+		const auto& image = *decoded;
+		if (image.levels.empty() || image.levels.size() > D3D12_REQ_MIP_LEVELS) {
+			throw std::runtime_error("Invalid D3D12 animated bitmap mip chain");
+		}
+		if (decoded != images.front()) {
 			const auto& first = *images.front();
 			const auto sameLevel = [](const Level& a, const Level& b) {
 				return a.pitch == b.pitch && a.size == b.size;
 			};
 			if (image.width != first.width || image.height != first.height || image.format != first.format ||
 				!std::equal(image.levels.begin(), image.levels.end(), first.levels.begin(), first.levels.end(), sameLevel)) {
-				throw std::invalid_argument("D3D12 EFF bitmap array frames do not have the same native format and extent");
+				throw std::invalid_argument("D3D12 bitmap array frames do not have the same native format and extent");
 			}
 		}
-		images.push_back(&image);
 		revisions.push_back(image.revision);
 	}
 
@@ -660,7 +712,7 @@ void EngineBitmaps::install(screen& target)
 			// Shared bitmap-manager animations call this once per slot.
 			if (slot->entry.type != BM_TYPE_NONE) {
 				_targets.erase(slot->entry.handle);
-				if (slot->entry.type == BM_TYPE_EFF) {
+				if (canArray(slot->entry)) {
 					_arrays.erase(slot->entry.info.ani.first_frame);
 				}
 				for (auto& variants : _images) {

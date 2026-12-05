@@ -11,7 +11,9 @@ layout(location = 6) in float vertRadius;
 #ifndef FSO_D3D12_DIRECT_LENS
 layout(location = 0) out vec4 fragTexCoord;
 layout(location = 1) out vec4 fragColor;
+#ifndef FSO_D3D12_ORDINARY_DISTORTION
 layout(location = 2) out float fragOffset;
+#endif
 #endif
 #ifdef FLAG_ALCUBIERRE
 layout(location = 3) out vec3 warpViewRay;
@@ -75,7 +77,9 @@ void main()
 {
 #ifndef FSO_D3D12_DIRECT_LENS
 	gl_Position = projMatrix * modelViewMatrix * vertPosition;
+#ifndef FSO_D3D12_ORDINARY_DISTORTION
 	fragOffset = vertRadius * use_offset;
+#endif
 #endif
 
 #ifdef FLAG_ALCUBIERRE

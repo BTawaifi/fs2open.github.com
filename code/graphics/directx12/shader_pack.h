@@ -30,6 +30,7 @@ enum class StockShader {
 	RocketUI,
 	NanoVG,
 	MovieYuv,
+	OrdinaryDistortion,
 };
 
 struct StockShaderPair {

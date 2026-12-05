@@ -29,6 +29,11 @@ endif()
 
 ADD_LIBRARY(imgui STATIC ${IMGUI_SOURCES})
 
+if (FSO_BUILD_D3D12_DEVELOPMENT)
+    target_sources(imgui PRIVATE backends/imgui_impl_dx12.cpp backends/imgui_impl_dx12.h)
+    target_link_libraries(imgui PRIVATE d3d12 dxgi d3dcompiler)
+endif()
+
 target_include_directories(imgui SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Disable warnings if building from source
