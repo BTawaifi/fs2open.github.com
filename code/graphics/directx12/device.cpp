@@ -1,5 +1,6 @@
 #include "device.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -135,9 +136,13 @@ SwapChain::~SwapChain()
 	if (_recording) {
 		_commands->Close();
 		_recording = false;
+		resolveCheckpoint(_nextFence - 1);
 	}
+	// A partially submitted fatal frame may have executed but not signaled.
+	// Its checkpoint cannot be released as complete even during teardown.
+	failCheckpoint();
 	// Best effort during unwinding. Do not hang indefinitely on a removed or hung device.
-	if (_fence && _nextFence > 1 && SUCCEEDED(_device->GetDeviceRemovedReason())) {
+	if (_fence && (_executed || _nextFence > 1) && SUCCEEDED(_device->GetDeviceRemovedReason())) {
 		try {
 			finish();
 		} catch (...) {
@@ -198,6 +203,89 @@ UINT64 SwapChain::signal()
 	checkDevice(_queue->Signal(_fence.Get(), target), "Signal D3D12 graphics fence");
 	++_nextFence;
 	return target;
+}
+
+bool SwapChain::Checkpoint::wait(std::uint64_t timeoutNs) const
+{
+	if (!_fence) {
+		return true;
+	}
+	if (_frameTarget && _frameTarget->failed) {
+		throw std::logic_error("D3D12 checkpoint has no valid submission fence");
+	}
+	const auto target = _frameTarget ? _frameTarget->value : std::optional<UINT64>{_value};
+	constexpr auto removed = std::numeric_limits<UINT64>::max();
+	const auto isComplete = [&]() {
+		const auto completed = _fence->GetCompletedValue();
+		if (completed == removed) {
+			const auto reason = _device->GetDeviceRemovedReason();
+			check(FAILED(reason) ? reason : DXGI_ERROR_DEVICE_REMOVED, "Query D3D12 checkpoint fence");
+		}
+		return target && completed >= *target;
+	};
+	if (isComplete()) {
+		return true;
+	}
+	if (!target || !timeoutNs) {
+		return false;
+	}
+
+	// Managers normally poll an older ring segment and return on the first
+	// counter read. For the finite slow path poll the real fence without
+	// arming an event that might outlive a timed-out/deleted checkpoint.
+	using Clock = std::chrono::steady_clock;
+	using Nanoseconds = std::chrono::nanoseconds;
+	const auto start = Clock::now();
+	for (;;) {
+		const auto elapsed = static_cast<std::uint64_t>(
+			std::chrono::duration_cast<Nanoseconds>(Clock::now() - start).count());
+		if (elapsed >= timeoutNs) {
+			return false;
+		}
+		if (timeoutNs - elapsed >= 1000000) {
+			Sleep(1);
+		} else {
+			SwitchToThread();
+		}
+		if (isComplete()) {
+			return true;
+		}
+	}
+}
+
+SwapChain::Checkpoint SwapChain::checkpoint()
+{
+	if (_failed) {
+		throw std::logic_error("Cannot checkpoint a failed D3D12 swap chain");
+	}
+	Checkpoint result;
+	result._device = _device;
+	result._fence = _fence;
+	if (_recording) {
+		if (!_frameCheckpoint) {
+			_frameCheckpoint = std::make_shared<Checkpoint::FrameTarget>();
+		}
+		result._frameTarget = _frameCheckpoint;
+	} else {
+		result._value = _nextFence - 1;
+	}
+	return result;
+}
+
+void SwapChain::resolveCheckpoint(UINT64 value) noexcept
+{
+	if (_frameCheckpoint) {
+		_frameCheckpoint->value = value;
+		_frameCheckpoint.reset();
+	}
+}
+
+void SwapChain::failCheckpoint() noexcept
+{
+	if (_frameCheckpoint) {
+		_frameCheckpoint->failed = true;
+		_frameCheckpoint.reset();
+	}
 }
 
 void SwapChain::finish()
@@ -309,6 +397,9 @@ void SwapChain::discardFrame()
 	}
 	_recording = false;
 	_failed = true;
+	// No ExecuteCommandLists is issued on discard. The prior queue fence
+	// is still necessary if older work remains in flight.
+	resolveCheckpoint(_nextFence - 1);
 	checkDevice(_commands->Close(), "Close discarded D3D12 graphics list");
 	_failed = false;
 }
@@ -356,13 +447,22 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 	checkDevice(_commands->Close(), "Close D3D12 graphics list");
 	_recording = false;
 	ID3D12CommandList* lists[] = {_commands.Get()};
+	_executed = true;
 	_queue->ExecuteCommandLists(1, lists);
 	if (onSubmit) {
 		onSubmit(context);
 	}
 	const auto presented = _chain->Present(syncInterval, 0);
 	// Signal even when Present fails: the submitted commands may still be in flight.
-	frame.fence = signal();
+	try {
+		frame.fence = signal();
+		resolveCheckpoint(frame.fence);
+	} catch (...) {
+		// Commands may have executed, but there is no fence by which to
+		// certify completion. Do not let callers poll an orphaned ticket.
+		failCheckpoint();
+		throw;
+	}
 	checkDevice(presented, "Present DXGI frame");
 	_occluded = presented == DXGI_STATUS_OCCLUDED;
 	if (readback) {

@@ -26,7 +26,9 @@
 #define PCX_ERROR_MEMORY			7
 
 extern int pcx_read_header(const char *filename, CFILE *img_cfp = NULL, int *w = 0, int *h = 0, int *bpp = 0, ubyte *pal = NULL );
-extern int pcx_read_bitmap(const char *filename, ubyte *org_data, ubyte *pal, int byte_size, int aabitmap = 0, bool mask_bitmap = false, int cf_type = CF_TYPE_ANY);
+// Supply the allocated dimensions to reject a mismatched header on this open file.
+extern int pcx_read_bitmap(const char *filename, ubyte *org_data, ubyte *pal, int byte_size, int aabitmap = 0,
+	bool mask_bitmap = false, int cf_type = CF_TYPE_ANY, int expected_width = 0, int expected_height = 0);
 
 // Dumps a 8bpp bitmap to a file.
 // Set rowoff to -w for upside down bitmaps.

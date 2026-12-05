@@ -69,6 +69,11 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 	return true;
 }
 
+SwapChain::Checkpoint ViewportRenderer::synchronizationPoint()
+{
+	return _swapChain ? _swapChain->checkpoint() : SwapChain::Checkpoint{};
+}
+
 bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback)
 {
 	if (!_active) {
@@ -156,6 +161,11 @@ std::optional<SceneTargets::WritableViews> ViewportRenderer::activeSceneGeometry
 		return std::nullopt;
 	}
 	return _scene->sceneGeometryViews(_active->commands);
+}
+
+std::optional<SceneTargets::SampledColor> ViewportRenderer::sampledLensSnapshot() const
+{
+	return _active && _sceneOpen ? _scene->sampledLensSnapshot(_active->commands) : std::nullopt;
 }
 
 void ViewportRenderer::captureEffectSnapshot(bool wantLens, bool lensRefresh)

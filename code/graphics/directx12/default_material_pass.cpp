@@ -59,7 +59,7 @@ D3D12_STENCIL_OP stencilOp(StencilOperation op)
 	throw std::invalid_argument("Unknown engine stencil operation");
 }
 
-D3D12_RENDER_TARGET_BLEND_DESC blend(const material& m, bool coverage)
+D3D12_RENDER_TARGET_BLEND_DESC blend(const material& m, bool coverage, bool colorWritesEnabled)
 {
 	D3D12_RENDER_TARGET_BLEND_DESC b{};
 	// This pass writes exactly attachment zero; surface-specific blending
@@ -89,19 +89,26 @@ D3D12_RENDER_TARGET_BLEND_DESC blend(const material& m, bool coverage)
 		b.DestBlendAlpha = b.DestBlend == D3D12_BLEND_INV_SRC_COLOR ? D3D12_BLEND_INV_SRC_ALPHA : b.DestBlend;
 	}
 	const auto mask = m.get_color_mask();
-	b.RenderTargetWriteMask = (mask.x ? D3D12_COLOR_WRITE_ENABLE_RED : 0) | (mask.y ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) |
-		(mask.z ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) | (mask.w ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
+	if (colorWritesEnabled) {
+		b.RenderTargetWriteMask = (mask.x ? D3D12_COLOR_WRITE_ENABLE_RED : 0) | (mask.y ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) |
+			(mask.z ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) | (mask.w ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
+	}
 	return b;
 }
 
-D3D12_DEPTH_STENCIL_DESC depthStencil(const material& m, DXGI_FORMAT format)
+D3D12_DEPTH_STENCIL_DESC depthStencil(const material& m, DXGI_FORMAT format, int globalMode)
 {
+	if (globalMode != GR_STENCIL_NONE && globalMode != GR_STENCIL_READ && globalMode != GR_STENCIL_WRITE) {
+		throw std::invalid_argument("Unknown stock D3D12 stencil mode");
+	}
 	D3D12_DEPTH_STENCIL_DESC out{};
 	const auto depth = m.get_depth_mode();
-	if (format == DXGI_FORMAT_UNKNOWN && (depth != ZBUFFER_TYPE_NONE || m.is_stencil_enabled())) {
+	const bool explicitStencil = m.is_stencil_enabled();
+	const bool stencil = explicitStencil || globalMode != GR_STENCIL_NONE;
+	if (format == DXGI_FORMAT_UNKNOWN && (depth != ZBUFFER_TYPE_NONE || stencil)) {
 		throw std::invalid_argument("Engine primitive requires an active depth/stencil target");
 	}
-	if (m.is_stencil_enabled() && format != DXGI_FORMAT_D24_UNORM_S8_UINT &&
+	if (stencil && format != DXGI_FORMAT_D24_UNORM_S8_UINT &&
 		format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
 		throw std::invalid_argument("Engine primitive stencil state requires a stencil-capable DSV");
 	}
@@ -129,16 +136,28 @@ D3D12_DEPTH_STENCIL_DESC depthStencil(const material& m, DXGI_FORMAT format)
 	default:
 		throw std::invalid_argument("Unknown engine primitive depth mode");
 	}
-	out.StencilEnable = m.is_stencil_enabled();
-	const auto& func = m.get_stencil_func();
-	out.StencilReadMask = static_cast<UINT8>(func.mask & 0xff);
-	out.StencilWriteMask = static_cast<UINT8>(m.get_stencil_mask() & 0xff);
-	const auto operations = [&](const material::StencilOp& op) {
-		return D3D12_DEPTH_STENCILOP_DESC{stencilOp(op.stencilFailOperation), stencilOp(op.depthFailOperation),
-			stencilOp(op.successOperation), comparison(func.compare)};
-	};
-	out.FrontFace = operations(m.get_front_stencil_op());
-	out.BackFace = operations(m.get_back_stencil_op());
+	out.StencilEnable = stencil;
+	if (explicitStencil) {
+		const auto& func = m.get_stencil_func();
+		out.StencilReadMask = static_cast<UINT8>(func.mask & 0xff);
+		out.StencilWriteMask = static_cast<UINT8>(m.get_stencil_mask() & 0xff);
+		const auto operations = [&](const material::StencilOp& op) {
+			return D3D12_DEPTH_STENCILOP_DESC{stencilOp(op.stencilFailOperation), stencilOp(op.depthFailOperation),
+				stencilOp(op.successOperation), comparison(func.compare)};
+		};
+		out.FrontFace = operations(m.get_front_stencil_op());
+		out.BackFace = operations(m.get_back_stencil_op());
+	} else {
+		// Stock gr_stencil_set: WRITE replaces passed pixels with
+		// reference 1; READ rejects those same pixels (used by HUD masks).
+		const bool write = globalMode == GR_STENCIL_WRITE;
+		out.StencilReadMask = 0xff;
+		out.StencilWriteMask = write ? 0xff : 0;
+		out.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+			write ? D3D12_STENCIL_OP_REPLACE : D3D12_STENCIL_OP_KEEP,
+			globalMode == GR_STENCIL_READ ? D3D12_COMPARISON_FUNC_NOT_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS};
+		out.BackFace = out.FrontFace;
+	}
 	return out;
 }
 
@@ -191,9 +210,14 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	// onscreen and RTT paths, despite the different viewport transforms.
 	state.RasterizerState.FrontCounterClockwise = target.frontCounterClockwise;
 	state.RasterizerState.DepthClipEnable = TRUE;
-	state.RasterizerState.DepthBias = draw.state.get_depth_bias();
-	state.DepthStencilState = depthStencil(draw.state, target.depthFormat);
-	state.BlendState.RenderTarget[0] = blend(draw.state, target.preserveCoverageAlpha);
+	const auto bias = draw.state.get_depth_bias();
+	if (bias == std::numeric_limits<INT>::min()) {
+		throw std::out_of_range("D3D12 primitive depth bias is outside the supported range");
+	}
+	state.RasterizerState.DepthBias = -bias;
+	state.RasterizerState.SlopeScaledDepthBias = bias < 0 ? 1.0f : 0.0f;
+	state.DepthStencilState = depthStencil(draw.state, target.depthFormat, draw.globalStencilMode);
+	state.BlendState.RenderTarget[0] = blend(draw.state, target.preserveCoverageAlpha, draw.colorWritesEnabled);
 	state.NumRenderTargets = 1;
 	state.RTVFormats[0] = target.colorFormat;
 	state.DSVFormat = target.depthFormat;
@@ -206,6 +230,7 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	std::vector<int64_t> key{
 		state.PrimitiveTopologyType, state.RasterizerState.FillMode, state.RasterizerState.CullMode,
 		state.RasterizerState.FrontCounterClockwise, state.RasterizerState.DepthBias,
+		bias < 0,
 		target.colorFormat, target.depthFormat, b.BlendEnable,
 		b.SrcBlend, b.DestBlend, b.SrcBlendAlpha, b.DestBlendAlpha, b.RenderTargetWriteMask,
 		d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask, d.StencilWriteMask,
@@ -305,7 +330,10 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(pso);
 	list->OMSetRenderTargets(1, &target.color, FALSE, target.depth.ptr ? &target.depth : nullptr);
-	list->OMSetStencilRef(static_cast<UINT>(draw.state.get_stencil_func().ref & 0xff));
+	const auto stencilReference = draw.state.is_stencil_enabled()
+		? static_cast<UINT>(draw.state.get_stencil_func().ref & 0xff)
+		: draw.globalStencilMode == GR_STENCIL_NONE ? 0u : 1u;
+	list->OMSetStencilRef(stencilReference);
 	list->RSSetViewports(1, &target.viewport);
 	list->RSSetScissorRects(1, &target.scissor);
 	recordPrimitives(list, buffers, upload, ia, draw.topology, draw.buffer, draw.byteOffset, draw.first, draw.count);

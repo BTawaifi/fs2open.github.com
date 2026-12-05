@@ -15,11 +15,35 @@ EnginePrimitives::EnginePrimitives(ID3D12Device* device, D3D12_SHADER_BYTECODE v
 	}
 }
 
+void EnginePrimitives::resetOutputState() noexcept
+{
+	_colorWritesEnabled = true;
+	_stencilMode = gr_stencil_mode = GR_STENCIL_NONE;
+}
+
 void EnginePrimitives::install(screen& dispatch)
 {
 	installBufferHooks(dispatch, _buffers);
 	_uniforms.install(dispatch);
 	_bitmaps.install(dispatch);
+	dispatch.gf_set_color_buffer = [this](int mode) {
+		const int previous = _colorWritesEnabled ? 1 : 0;
+		_colorWritesEnabled = mode != 0;
+		return previous;
+	};
+	dispatch.gf_stencil_set = [this](int mode) {
+		switch (mode) {
+		case GR_STENCIL_NONE:
+		case GR_STENCIL_READ:
+		case GR_STENCIL_WRITE:
+			break;
+		default:
+			throw std::invalid_argument("Unknown stock D3D12 stencil mode");
+		}
+		const auto previous = _stencilMode;
+		_stencilMode = gr_stencil_mode = mode;
+		return previous;
+	};
 	dispatch.gf_render_primitives = [this](material* params, primitive_type type, vertex_layout* layout, int first,
 		int count, gr_buffer_handle buffer, size_t offset) {
 		if (!params || !layout) {
@@ -34,7 +58,9 @@ void EnginePrimitives::install(screen& dispatch)
 		if (count == 0) {
 			return;
 		}
-		const auto frame = _activeFrame();
+		const auto needsDepthStencil = params->get_depth_mode() != ZBUFFER_TYPE_NONE ||
+			params->is_stencil_enabled() || _stencilMode != GR_STENCIL_NONE;
+		const auto frame = _activeFrame(needsDepthStencil);
 		if (!frame) {
 			// No active drawable (e.g., the window is minimized).
 			return;
@@ -47,7 +73,8 @@ void EnginePrimitives::install(screen& dispatch)
 		const bool mask = params->get_texture_type() == TCACHE_TYPE_AABITMAP;
 		const auto& texture = _bitmaps.resolve(baseMap, mask, frame->recording, frame->upload);
 		_defaultPass.draw(frame->recording.commands, _buffers, frame->upload, frame->descriptors, frame->target,
-			{*params, *layout, type, buffer, offset, first, count, texture, 0, frame->alphaThreshold});
+			{*params, *layout, type, buffer, offset, first, count, texture, 0, frame->alphaThreshold,
+				_colorWritesEnabled, _stencilMode});
 	};
 }
 

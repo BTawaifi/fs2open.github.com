@@ -23,6 +23,7 @@ public:
 	ViewportRenderer& operator=(const ViewportRenderer&) = delete;
 
 	bool beginFrame(SwapChain::Recording& recording);
+	SwapChain::Checkpoint synchronizationPoint();
 	// Optional top-left pixel readback waits for the submitted frame.
 	bool present(bool vsync, std::array<std::uint8_t, 4>* readback = nullptr);
 	void discardFrame();
@@ -39,6 +40,7 @@ public:
 	void endComposition(float gamma);
 	const SwapChain::Recording* activeFrame() const noexcept { return _active ? &*_active : nullptr; }
 	std::optional<SceneTargets::WritableViews> activeSceneGeometry() const;
+	std::optional<SceneTargets::SampledColor> sampledLensSnapshot() const;
 	void captureEffectSnapshot(bool wantLens = false, bool lensRefresh = false);
 	// Tone-map/copy into the active composition before HUD drawing. The
 	// caller must keep the supplied pass alive through frame retirement.

@@ -1,4 +1,5 @@
 #include "../../freespace2/SDLGraphicsOperations.h"
+#include "bitmap_vfs_fixture.h"
 #include "bmpman/bmpman.h"
 #include "graphics/directx12/engine_startup.h"
 #include "graphics/directx12/engine_forward_models.h"
@@ -8,7 +9,10 @@
 #include "graphics/material.h"
 #include "graphics/matrix.h"
 #include "graphics/util/uniform_structs.h"
+#include "graphics/util/UniformBufferManager.h"
 #include "graphics/directx12/viewport.h"
+#include "ship/alcubierre_render.h"
+#include "pcxutils/pcxutils.h"
 
 #include <SDL3/SDL.h>
 
@@ -287,6 +291,48 @@ void drawScene(dx::ViewportRenderer& viewport, const dx::FullscreenPass& tone, s
 	viewport.endComposition(2.0f);
 }
 
+void checkVfsBitmaps(dx::EngineFrameBridge& bridge, screen& dispatch)
+{
+	dx12_fixture::BitmapVfs source;
+	const auto palettePng = bm_load("dx12_vfs_palette", CF_TYPE_HUD);
+	const auto colorPcx = bm_load("dx12_vfs_color", CF_TYPE_HUD);
+	const auto rawPcx = bm_load("dx12_vfs_raw", CF_TYPE_HUD);
+	require(palettePng >= 0 && colorPcx >= 0 && rawPcx >= 0, "VFS fixture assets did not reach bmpman");
+	const auto prime = [](int handle, int bits, UINT flags, bool raw) {
+		const auto* loaded = bm_lock(handle, bits, flags);
+		require(loaded != nullptr, "Could not prime a file-backed bmpman slot");
+		const bool correct = loaded->bpp == bits &&
+			(!raw || *reinterpret_cast<const std::uint8_t*>(loaded->data) == 5);
+		bm_unlock(handle);
+		require(correct, "File-backed bmpman slot decoded the wrong representation");
+	};
+	prime(colorPcx, 32, BMP_TEX_XPARENT, false);
+	prime(rawPcx, 8, BMP_AABITMAP | BMP_MASK_BITMAP, true);
+
+	std::uint8_t guard = 123;
+	require(pcx_read_bitmap("dx12_vfs_raw", &guard, nullptr, 1, true, false, CF_TYPE_HUD, 1, 1) ==
+		PCX_ERROR_READING && guard == 123, "PCX decoder did not reject a header mismatch before writing");
+
+	const auto check = [&](int handle, bool mask, const Pixel& expected) {
+		dispatch.gf_setup_frame();
+		dispatch.gf_set_clear_color(255, 0, 0);
+		dispatch.gf_clear();
+		drawStockBitmap(dispatch, handle, mask);
+		Pixel actual{};
+		require(bridge.flip(&actual), "File-backed bitmap frame did not present");
+		checkPixel(actual, expected);
+	};
+	check(palettePng, false, {32, 96, 160, 255});
+	check(colorPcx, false, {255, 0, 255, 255});
+	check(colorPcx, true, {170, 85, 0, 255});
+	check(rawPcx, true, {170, 85, 0, 255});
+	check(rawPcx, false, {255, 0, 255, 255});
+	check(colorPcx, false, {255, 0, 255, 255});
+	for (auto handle : {palettePng, colorPcx, rawPcx}) {
+		bm_release(handle);
+	}
+}
+
 void runFrameBridge()
 {
 	SDLGraphicsOperations platform;
@@ -309,6 +355,7 @@ void runFrameBridge()
 	{
 		dx::EngineFrameBridge::Options options{};
 		options.warp = true;
+		options.directLens = true;
 		options.gamma = [] { return 1.0f; };
 		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}, translucentBlue{255, 0, 0, 128}; // BGRA
 		auto startup = dx::EngineStartup::bootstrapGameWindow(std::make_unique<SDLGraphicsOperations>(), props, options,
@@ -321,7 +368,8 @@ void runFrameBridge()
 		const auto missingHook = [&missing](const std::string& name) {
 			return std::find(missing.begin(), missing.end(), name) != missing.end();
 		};
-		require(missingHook("gf_sync_fence") && !missingHook("gf_get_property") && !Gr_inited,
+		require(missingHook("gf_render_movie") && !missingHook("gf_sync_fence") &&
+			!missingHook("gf_get_property") && !Gr_inited,
 			"DX12 desktop startup audit accepted incomplete game hooks or omitted native properties");
 		bool rejectedDuplicate = false;
 		try {
@@ -340,9 +388,27 @@ void runFrameBridge()
 		dispatch.gf_setup_frame();
 		dispatch.gf_set_clear_color(255, 0, 0);
 		dispatch.gf_clear();
+		const auto pendingFence = dispatch.gf_sync_fence();
+		require(!dispatch.gf_sync_wait(pendingFence, 0), "A frame fence was ready before page flip");
 		Pixel pixel{};
 		require(bridge.flip(&pixel), "Stock menu frame did not present through the bridge");
+		require(dispatch.gf_sync_wait(pendingFence, 0), "The readback-completed frame fence did not resolve");
+		dispatch.gf_sync_delete(pendingFence);
 		checkPixel(pixel, {255, 0, 0, 255});
+
+		{
+			graphics::util::UniformBufferManager ring;
+			for (int frame = 0; frame < 5; ++frame) {
+				dispatch.gf_clear();
+				// Grow on a live recording once, then wrap the stock three
+				// ring segments with the same fence-before-flip order.
+				ring.getUniformBuffer(uniform_block_type::Matrices, frame == 1 ? 64 : 1, 256);
+				ring.onFrameEnd();
+				require(bridge.flip(&pixel), "Stock uniform ring failed to retire a DX12 frame");
+			}
+		}
+
+		checkVfsBitmaps(bridge, dispatch);
 
 		const int rtWidth = 8, rtHeight = 6;
 		const auto rt = bm_make_render_target(rtWidth, rtHeight,
@@ -392,6 +458,25 @@ void runFrameBridge()
 			checkPixel(pixel, z < 0 ? Pixel{0, 255, 0, 255} : Pixel{191, 64, 0, 255});
 		}
 
+		for (const bool clearStencil : {false, true}) {
+			dispatch.gf_set_clear_color(255, 0, 0);
+			dispatch.gf_clear();
+			dispatch.gf_stencil_clear();
+			require(dispatch.gf_stencil_set(GR_STENCIL_WRITE) == GR_STENCIL_NONE &&
+				dispatch.gf_set_color_buffer(0) == 1, "Stock stencil/color callbacks did not report previous state");
+			drawStockOverlay(dispatch, {0, 255, 0, 255}, false);
+			if (clearStencil) {
+				dispatch.gf_stencil_clear();
+			}
+			require(dispatch.gf_set_color_buffer(1) == 0 &&
+				dispatch.gf_stencil_set(GR_STENCIL_READ) == GR_STENCIL_WRITE,
+				"Stock stencil/color callbacks did not retain output state");
+			drawStockOverlay(dispatch, {0, 0, 255, 255}, false);
+			dispatch.gf_stencil_set(GR_STENCIL_NONE);
+			require(bridge.flip(&pixel), "Stock stencil/color fixture did not present");
+			checkPixel(pixel, clearStencil ? Pixel{0, 0, 255, 255} : Pixel{255, 0, 0, 255});
+		}
+
 		// The real gameplay call order clears before it declares a scene.
 		// That clear must not open a menu pass that blocks scene geometry.
 		dispatch.gf_setup_frame();
@@ -405,6 +490,39 @@ void runFrameBridge()
 		drawStockOverlay(dispatch, {0, 255, 0, 128}, true, -0.5f);
 		require(bridge.flip(&pixel), "Stock scene and HUD did not present through the bridge");
 		checkPixel(pixel, {0, 128, 127, 255});
+
+		// Exercise the opt-in production pass-0 shader and its stock
+		// geometry/descriptor path without claiming an optical pixel test.
+		dispatch.gf_scene_texture_begin();
+		dispatch.gf_set_clear_color(0, 0, 255);
+		dispatch.gf_clear();
+		dispatch.gf_copy_effect_texture(EffectSnapshotMode::Scene);
+		dispatch.gf_set_viewport(0, 0, dispatch.max_w, dispatch.max_h);
+		AlcubierreBubbleView bubble{};
+		bubble.anchor.xyz.x = 10000.0f; // Offscreen, so the scene remains unchanged.
+		bubble.heading = bubble.view_z = vmd_z_vector;
+		bubble.right = bubble.view_x = vmd_x_vector;
+		bubble.up = bubble.view_y = vmd_y_vector;
+		bubble.depth_plane = 2;
+		gr_projection_matrix = {};
+		gr_projection_matrix.a1d[0] = gr_projection_matrix.a1d[5] = 1;
+		gr_projection_matrix.a1d[10] = -1.002002f;
+		gr_projection_matrix.a1d[11] = -1;
+		gr_projection_matrix.a1d[14] = -0.2002002f;
+		const float lensQuad[][4] = {{1,0,0,0}, {0,0,0,0}, {0,1,0,0}, {1,0,0,0}, {0,1,0,0}, {1,1,0,0}};
+		vertex_layout lensLayout;
+		lensLayout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(lensQuad[0]), 0);
+		const auto lensBuffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+		dispatch.gf_update_buffer_data(lensBuffer, sizeof(lensQuad), lensQuad);
+		distortion_material lens;
+		material_set_distortion(&lens, -1, false);
+		lens.set_warp_bubble(&bubble);
+		dispatch.gf_render_primitives_distortion(&lens, PRIM_TYPE_TRIS, &lensLayout, 0, 6, lensBuffer);
+		dispatch.gf_delete_buffer(lensBuffer);
+		dispatch.gf_scene_texture_end();
+		require(bridge.flip(&pixel), "Opt-in stock direct lens fixture did not present");
+		checkPixel(pixel, {0, 0, 255, 255});
+		vm_matrix4_set_identity(&gr_projection_matrix);
 
 		// A lower-half OpenGL viewport must not affect the first D3D pixel.
 		const int half = dispatch.max_h / 2;
@@ -472,7 +590,7 @@ void run()
 	tone = std::make_unique<dx::FullscreenPass>(viewport.device().gpu.Get(), dx::CompositionTarget::Format,
 		sizeof(ToneMapping), shader.vertex, shader.pixel);
 	primitives = std::make_unique<dx::EnginePrimitives>(viewport.device().gpu.Get(),
-		primitiveShader.vertex, primitiveShader.pixel, [&viewport] { return activeMenuPrimitiveTarget(viewport); });
+		primitiveShader.vertex, primitiveShader.pixel, [&viewport](bool) { return activeMenuPrimitiveTarget(viewport); });
 	// bmpman dispatches through the actual global engine callback table.
 	auto& dispatch = gr_screen;
 	primitives->install(dispatch);

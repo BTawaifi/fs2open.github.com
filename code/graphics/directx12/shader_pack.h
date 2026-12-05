@@ -5,6 +5,7 @@
 namespace graphics::directx12 {
 
 enum class StockShader {
+	AlcubierreDirect,
 	DefaultMaterial,
 	ForwardDiffuse,
 	ForwardDiffuseHdr,

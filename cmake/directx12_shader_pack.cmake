@@ -19,7 +19,7 @@ function(fso_add_d3d12_shader_pack target repo_root)
 			model-forward-lit-glow model-forward-lit-glow-hdr
 			model-forward-diffuse-fog model-forward-diffuse-hdr-fog model-forward-lit-fog model-forward-lit-hdr-fog
 			model-forward-glow-fog model-forward-glow-hdr-fog model-forward-lit-glow-fog model-forward-lit-glow-hdr-fog
-			scene-tonemap scene-copy scene-gamma)
+			scene-tonemap scene-copy scene-gamma alcubierre-direct)
 		foreach(stage v f)
 			list(APPEND files "${pack}/${shader}-${stage}.dxil")
 		endforeach()

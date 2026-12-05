@@ -2412,8 +2412,14 @@ void bm_lock_pcx(int handle, bitmap_slot *bs, bitmap *bmp, int bpp, uint flags) 
 	// Unload any existing data
 	bm_free_pixel_data(bs);
 
-	be->mem_taken = (bmp->w * bmp->h * (bpp >> 3));
+	if (bmp->w <= 0 || bmp->h <= 0) {
+		return;
+	}
+	be->mem_taken = static_cast<size_t>(bmp->w) * bmp->h * (bpp >> 3);
 	data = (ubyte *)bm_malloc(handle, be->mem_taken);
+	if (data == nullptr) {
+		return;
+	}
 	bmp->bpp = bpp;
 	bmp->data = (ptr_u)data;
 	bmp->palette = NULL;
@@ -2431,10 +2437,12 @@ void bm_lock_pcx(int handle, bitmap_slot *bs, bitmap *bmp, int bpp, uint flags) 
 	// this will populate filename[] whether it's EFF or not
 	EFF_FILENAME_CHECK;
 
-	pcx_error = pcx_read_bitmap(filename, data, NULL, (bpp >> 3), (flags & BMP_AABITMAP), (flags & BMP_MASK_BITMAP) != 0, be->dir_type);
+	pcx_error = pcx_read_bitmap(filename, data, NULL, (bpp >> 3), (flags & BMP_AABITMAP),
+		(flags & BMP_MASK_BITMAP) != 0, be->dir_type, bmp->w, bmp->h);
 
 	if (pcx_error != PCX_ERROR_NONE) {
 		mprintf(("Couldn't load PCX!!! (%s)\n", filename));
+		bm_free_pixel_data(bs);
 		return;
 	}
 

@@ -4,9 +4,12 @@
 #include "engine_primitives.h"
 #include "viewport.h"
 
+#include <unordered_map>
 #include <vector>
 
 namespace graphics::directx12 {
+
+class EngineDirectLens;
 
 // Private development bridge for the game's shared draw dispatch. This is
 // deliberately not a selectable renderer. The screen and SDL_Window must
@@ -36,6 +39,9 @@ public:
 		std::function<bool()> vsync;
 		std::function<float()> gamma;
 		std::function<std::optional<ToneMapping>()> toneMapping;
+		// Private probe gate only. Do not advertise full distortion,
+		// adaptive lens map or environment-cubemap support.
+		bool directLens = false;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -65,7 +71,7 @@ private:
 	int setBitmapTarget(int handle, int face);
 	void flushDepthClears(D3D12_CPU_DESCRIPTOR_HANDLE depth);
 	void flushClears(const SwapChain::Recording& frame, D3D12_CPU_DESCRIPTOR_HANDLE target);
-	std::optional<EnginePrimitives::DrawFrame> primitiveTarget();
+	std::optional<EnginePrimitives::DrawFrame> primitiveTarget(bool needsDepthStencil);
 	std::optional<EngineForwardModels::Frame> modelTarget();
 	D3D12_RECT clip(UINT width, UINT height) const;
 	std::optional<D3D12_VIEWPORT> drawViewport(UINT width, UINT height) const;
@@ -83,7 +89,9 @@ private:
 	std::vector<std::function<void()>> _restore;
 	std::unique_ptr<EnginePrimitives> _primitives;
 	std::unique_ptr<EngineForwardModels> _models;
+	std::unique_ptr<EngineDirectLens> _directLens;
 	std::unique_ptr<FullscreenPass> _copy, _tone;
+	std::unordered_map<gr_sync, std::unique_ptr<SwapChain::Checkpoint>> _syncs;
 	// Destroy/drain the viewport before freeing PSOs and buffer/bitmap owners.
 	ViewportRenderer _viewport;
 	std::optional<ToneMapping> _sceneTone;
@@ -94,6 +102,7 @@ private:
 	std::optional<std::array<int, 4>> _viewportRegion;
 	Phase _phase = Phase::Idle;
 	bool _skipped = false;
+	bool _clearStencil = false;
 	float _alphaThreshold = 0;
 };
 

@@ -147,6 +147,10 @@ int main(int argc, char* argv[])
 			if (!chain.beginFrame(frame)) {
 				throw std::runtime_error("No acquired D3D12 frame for the draw test");
 			}
+			const auto submittedFence = chain.checkpoint();
+			if (submittedFence.wait(0) || submittedFence.wait(1'000'000)) {
+				throw std::runtime_error("D3D12 checkpoint completed before recording submission");
+			}
 			uploads.begin(frame.slot);
 			const std::array<std::uint8_t, 4> blue{0, 0, 255, 255};
 			const std::array<dx::SolidDraw::Vertex, 3> triangle{{
@@ -158,6 +162,9 @@ int main(int argc, char* argv[])
 			if (!chain.submitFrame(1, &drawn, [](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &uploads) || drawn != blue) {
 				throw std::runtime_error("D3D12 solid triangle did not reach the acquired back buffer");
 			}
+			if (!submittedFence.wait(0)) {
+				throw std::runtime_error("D3D12 checkpoint did not resolve after readback completion");
+			}
 			const std::array<std::uint8_t, 4> white{255, 255, 255, 255};
 			const std::array<std::uint8_t, 4> greenPx{0, 255, 0, 255};
 			const std::array firstLayer{blue, blue, blue, blue};
@@ -168,6 +175,7 @@ int main(int argc, char* argv[])
 			if (!chain.beginFrame(frame)) {
 				throw std::runtime_error("No acquired D3D12 frame for the discard-and-reupload test");
 			}
+			const auto abandonedFence = chain.checkpoint();
 			uploads.begin(frame.slot);
 			image.recordUpload(frame.commands, uploads, layers.data(), static_cast<UINT>(layers.size()));
 			if (!image.available(uploads)) {
@@ -175,6 +183,9 @@ int main(int argc, char* argv[])
 			}
 			chain.discardFrame();
 			uploads.finish(false);
+			if (!abandonedFence.wait(0)) {
+				throw std::runtime_error("D3D12 discarded checkpoint did not resolve to the completed predecessor");
+			}
 			if (image.available(uploads)) {
 				throw std::runtime_error("A discarded D3D12 upload incorrectly published texture contents");
 			}

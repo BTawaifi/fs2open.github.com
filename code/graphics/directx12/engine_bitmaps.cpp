@@ -4,6 +4,7 @@
 #include "bmpman/bmpman.h"
 #include "bmpman/bm_internal.h"
 #include "graphics/util/pixel_swizzle.h"
+#include "pcxutils/pcxutils.h"
 
 #include <algorithm>
 #include <cstring>
@@ -33,6 +34,12 @@ bool isCubemap(BM_TYPE type)
 {
 	return type == BM_TYPE_CUBEMAP_DDS || type == BM_TYPE_CUBEMAP_DXT1 ||
 		type == BM_TYPE_CUBEMAP_DXT3 || type == BM_TYPE_CUBEMAP_DXT5;
+}
+
+bool isPcx(const bitmap_entry& entry)
+{
+	return entry.type == BM_TYPE_PCX ||
+		(entry.type == BM_TYPE_EFF && entry.info.ani.eff.type == BM_TYPE_PCX);
 }
 
 bool isStillPng(const bitmap_entry& entry)
@@ -132,8 +139,15 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		const auto& entry = slot->entry;
 		const auto png = isStillPng(entry);
 		const auto capacity = decodedBytes(entry, data, count);
-		// PCX and ANI mask decoders produce 8-bit coverage but need not
-		// preserve BMP_AABITMAP. An 8-bit still PNG instead stores gray.
+		// ANI mask decoders produce 8-bit coverage but need not preserve
+		// BMP_AABITMAP. An 8-bit still PNG instead stores gray.
+		if (data.bpp == 8 && isPcx(entry)) {
+			// PCX gauge coverage and raw index masks have the same
+			// footprint but differ semantically. bmpman can cache either,
+			// and the PCX decoder does not leave flags identifying which.
+			// Keep the lock successful without treating these bytes as AA.
+			return true;
+		}
 		if (data.bpp == 8 && !png) {
 			// A direct AABITMAP lock of a multichannel user bitmap can
 			// relabel the backing bytes as 8bpp without converting them.
@@ -242,6 +256,33 @@ void EngineBitmaps::stageMask(int handle, const bitmap& data)
 	remember(handle, true, std::move(image));
 }
 
+void EngineBitmaps::stagePcxVariant(int handle, const bitmap_entry& entry, bool alphaMask)
+{
+	if (entry.bm.w <= 0 || entry.bm.h <= 0 || entry.bm.w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+		entry.bm.h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+		throw std::runtime_error("Invalid PCX dimensions for the D3D12 bitmap store");
+	}
+	// bmpman keeps the bytes from the first lock; a later lock doesn't
+	// change a palette-color bitmap into gauge coverage or vice versa.
+	// Decode the missing interpretation without unloading the shared slot.
+	const auto* filename = entry.type == BM_TYPE_EFF ? entry.info.ani.eff.filename : entry.filename;
+	Image image;
+	image.signature = entry.signature;
+	image.width = static_cast<UINT>(entry.bm.w);
+	image.height = static_cast<UINT>(entry.bm.h);
+	const int channels = alphaMask ? 1 : 4;
+	const auto pitch = static_cast<std::size_t>(image.width) * channels;
+	image.format = alphaMask ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+	image.bytes.resize(pitch * image.height);
+	if (pcx_read_bitmap(filename, image.bytes.data(), nullptr, channels, alphaMask, false, entry.dir_type,
+		entry.bm.w, entry.bm.h) !=
+		PCX_ERROR_NONE) {
+		throw std::runtime_error("Could not decode the D3D12 PCX bitmap interpretation");
+	}
+	image.levels = {{0, pitch, image.bytes.size()}};
+	remember(handle, alphaMask, std::move(image));
+}
+
 const TextureUpload& EngineBitmaps::uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload)
 {
 	if (!image.native) {
@@ -294,6 +335,10 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	}
 	if (found == variants.end()) {
 		const auto& entry = slot->entry;
+		if (isPcx(entry)) {
+			stagePcxVariant(handle, entry, alphaMask);
+			return uploadImage(variants.at(handle), frame, upload);
+		}
 		const bool multichannelUserMask = alphaMask && entry.type == BM_TYPE_USER && entry.info.user.bpp > 8;
 		const bool lockCoverage = alphaMask && !multichannelUserMask;
 		const int depth = c.bytesPerBlock ? c.bpp : lockCoverage ? 8 :

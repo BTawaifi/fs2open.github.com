@@ -21,6 +21,7 @@ FAMILIES = {
     "ToneMap": "scene-tonemap",
     "SceneCopy": "scene-copy",
     "Gamma": "scene-gamma",
+    "AlcubierreDirect": "alcubierre-direct",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"

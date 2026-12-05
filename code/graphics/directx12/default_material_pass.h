@@ -40,6 +40,8 @@ public:
 		const TextureUpload& texture;
 		UINT layer;
 		float alphaThreshold;
+		bool colorWritesEnabled = true;
+		int globalStencilMode = GR_STENCIL_NONE;
 	};
 
 	DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel);

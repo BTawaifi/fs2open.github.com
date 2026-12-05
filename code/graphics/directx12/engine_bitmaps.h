@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 struct bitmap;
+struct bitmap_entry;
 struct screen;
 
 namespace graphics::directx12 {
@@ -53,6 +54,7 @@ private:
 	int makeTarget(int handle, int* width, int* height, int* bpp, int* levels, int flags);
 	bool remember(int handle, bool alphaMask, Image image);
 	void stageMask(int handle, const bitmap& data);
+	void stagePcxVariant(int handle, const bitmap_entry& entry, bool alphaMask);
 	const TextureUpload& uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	// Alpha mask and color interpretations must not alias the same native

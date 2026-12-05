@@ -9,6 +9,7 @@
 
 
 
+#include <algorithm>
 #include "cfile/cfile.h"
 #include "pcxutils/pcxutils.h"
 #include "bmpman/bmpman.h"
@@ -213,7 +214,8 @@ typedef struct { ubyte b, g, r, a; } COLOR32;
 #endif
 
 //int pcx_read_bitmap_16bpp( char * real_filename, ubyte *org_data, ubyte bpp, int aabitmap, int nondark )
-int pcx_read_bitmap( const char * real_filename, ubyte *org_data, ubyte * /*pal*/, int byte_size, int aabitmap, bool mask_bitmap, int cf_type )
+int pcx_read_bitmap( const char * real_filename, ubyte *org_data, ubyte * /*pal*/, int byte_size, int aabitmap, bool mask_bitmap, int cf_type,
+	int expected_width, int expected_height)
 {
 	PCXHeader header;
 	CFILE * PCXfile;
@@ -267,40 +269,52 @@ int pcx_read_bitmap( const char * real_filename, ubyte *org_data, ubyte * /*pal*
 	xsize = header.Xmax - header.Xmin + 1;
 	ysize = header.Ymax - header.Ymin + 1;
 
-	// Read the extended palette at the end of PCX file
-	// Read in a character which should be 12 to be extended palette file
+	// Check the very header used by this decoder, not a preceding VFS
+	// open: a loose file may have changed since bmpman read its metadata.
+	if (xsize <= 0 || ysize <= 0 || header.BytesPerLine < xsize ||
+		(expected_width != 0 && xsize != expected_width) ||
+		(expected_height != 0 && ysize != expected_height)) {
+		cfclose(PCXfile);
+		return PCX_ERROR_READING;
+	}
 
-	cfseek( PCXfile, -768, CF_SEEK_END );
-	cfread( palette, 1, (3 * 256), PCXfile );
-	cfseek( PCXfile, sizeof(PCXHeader), CF_SEEK_SET );
-	
-	buffer_size = 1024;
-	buffer_pos = 0;
-	
-//	Assert( buffer_size == 1024 );	// AL: removed to avoid optimized warning 'unreachable code'
-	
-	buffer_size = cfread( buffer, 1, buffer_size, PCXfile );
+	// Limit RLE reads to the image data and don't use uninitialized bytes
+	// from a short input read (including a run byte missing its value).
+	int remaining = cfilelength(PCXfile) - static_cast<int>(sizeof(PCXHeader)) - static_cast<int>(sizeof(palette));
+	if (remaining <= 0 || cfseek(PCXfile, -static_cast<int>(sizeof(palette)), CF_SEEK_END) != 0 ||
+		cfread(palette, 1, sizeof(palette), PCXfile) != static_cast<int>(sizeof(palette)) ||
+		cfseek(PCXfile, sizeof(PCXHeader), CF_SEEK_SET) != 0) {
+		cfclose(PCXfile);
+		return PCX_ERROR_READING;
+	}
+	buffer_size = buffer_pos = 0;
+	const auto readByte = [&](ubyte& value) {
+		if (buffer_pos == buffer_size) {
+			buffer_size = cfread(buffer, 1, std::min(remaining, static_cast<int>(sizeof(buffer))), PCXfile);
+			if (buffer_size <= 0) {
+				return false;
+			}
+			remaining -= buffer_size;
+			buffer_pos = 0;
+		}
+		value = buffer[buffer_pos++];
+		return true;
+	};
 
 	count = 0;
-
-	for (row=0; row<ysize;row++)      {
-	
+	for (row = 0; row < ysize; ++row) {
 		pixdata = org_data;
-		for (col=0; col<header.BytesPerLine;col++)     {
-			if ( count == 0 )	{
-				data = buffer[buffer_pos++];
-				if ( buffer_pos == buffer_size )	{
-					buffer_size = cfread( buffer, 1, buffer_size, PCXfile );
-					Assert( buffer_size > 0 );
-					buffer_pos = 0;
+		for (col = 0; col < header.BytesPerLine; ++col) {
+			if (count == 0) {
+				if (!readByte(data)) {
+					cfclose(PCXfile);
+					return PCX_ERROR_READING;
 				}
-				if ((data & 0xC0) == 0xC0)     {
+				if ((data & 0xC0) == 0xC0) {
 					count = data & 0x3F;
-					data = buffer[buffer_pos++];
-					if ( buffer_pos == buffer_size )	{
-						buffer_size = cfread( buffer, 1, buffer_size, PCXfile );
-						Assert( buffer_size > 0 );
-						buffer_pos = 0;
+					if (!count || !readByte(data)) {
+						cfclose(PCXfile);
+						return PCX_ERROR_READING;
 					}
 				} else {
 					count = 1;

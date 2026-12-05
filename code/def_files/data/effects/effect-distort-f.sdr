@@ -12,9 +12,11 @@ precision highp samplerCube;
 layout(location = 0) out vec4 fragOut0;
 
 #ifdef VULKAN
+#ifndef FSO_D3D12_DIRECT_LENS
 layout(location = 0) in vec4 fragTexCoord;
 layout(location = 1) in vec4 fragColor;
 layout(location = 2) in float fragOffset;
+#endif
 #ifdef FLAG_ALCUBIERRE
 layout(location = 3) in vec3 warpViewRay;
 layout(location = 4) in vec2 warpProj;
@@ -122,6 +124,7 @@ vec4 alcSampleScene(vec2 uv, vec2 gradX, vec2 gradY)
 #endif
 }
 
+#ifndef FSO_D3D12_DIRECT_LENS
 vec4 alcSampleEnvironment(vec3 world, vec3 dWorldX, vec3 dWorldY)
 {
 #ifdef VULKAN
@@ -131,6 +134,7 @@ vec4 alcSampleEnvironment(vec3 world, vec3 dWorldX, vec3 dWorldY)
 	return textureGrad(alcEnvmap, world, dWorldX, dWorldY);
 #endif
 }
+#endif
 
 // The light that arrives from one escape direction. A source direction that is inside the render target is read from
 // the scene copy; one that is not (outside the border, or behind the camera) is read from the environment cubemap
@@ -173,6 +177,7 @@ vec4 alcSource(vec3 sky, vec2 screenUV, vec2 scale, vec3 dSkyX, vec3 dSkyY, vec2
 	if (onScreen) {
 		return vec4(sourceSample.rgb, 1.0);
 	}
+#ifndef FSO_D3D12_DIRECT_LENS
 	if (warp_misc.z > 0.5) {
 		vec3 world = warp_view_x.xyz * sky.x + warp_view_y.xyz * sky.y + warp_view_z.xyz * sky.z;
 		vec3 dWorldX = warp_view_x.xyz * dSkyX.x + warp_view_y.xyz * dSkyX.y + warp_view_z.xyz * dSkyX.z;
@@ -190,6 +195,7 @@ vec4 alcSource(vec3 sky, vec2 screenUV, vec2 scale, vec3 dSkyX, vec3 dSkyY, vec2
 		dWorldY *= footprintY < minimumFootprint ? minimumFootprint / max(footprintY, 1.0e-12) : 1.0;
 		return vec4(alcSrgbToLinear(alcSampleEnvironment(world, dWorldX, dWorldY).rgb), 1.0);
 	}
+#endif
 	// No environment cubemap is loaded: the scene copy is all there is, so lensing fades out at its border.
 	if (!inFront) {
 		return vec4(0.0);
@@ -353,6 +359,13 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 	vec2 dUVx = dFdx(screenUV) - dFdx(warpViewRay.xy) / scale;
 	vec2 dUVy = dFdy(screenUV) - dFdy(warpViewRay.xy) / scale;
 	vec3 viewDirection = normalize(warpViewRay);
+#ifdef FSO_D3D12_DIRECT_LENS
+	AlcTrace written = alcTrace(viewDirection, false);
+	alcEntryDepth = written.entry * viewDirection.z;
+	vec3 dWrittenX = dFdx(written.sky);
+	vec3 dWrittenY = dFdy(written.sky);
+	return alcShade(written, screenUV, scale, dWrittenX, dWrittenY, dUVx, dUVy, true);
+#else
 	if (warp_grid.x > 2.5 && warp_grid.x < 3.5) {
 		// Entry map: the view depth at which this ray first reaches the field, w = 1 where it does.
 		AlcTrace reached = alcTrace(viewDirection, true);
@@ -384,6 +397,7 @@ vec4 renderWarpBubble(vec2 screenUV, vec2 screenSize)
 	vec3 dSkyX = dFdx(trace.sky);
 	vec3 dSkyY = dFdy(trace.sky);
 	return alcShade(trace, screenUV, scale, dSkyX, dSkyY, dUVx, dUVy, true);
+#endif
 }
 
 #endif // FLAG_ALCUBIERRE
@@ -394,6 +408,14 @@ void main()
 	vec2 depthCoord = gl_FragCoord.xy / screenSize;
 #ifdef FLAG_ALCUBIERRE
 	gl_FragDepth = gl_FragCoord.z;
+#ifdef FSO_D3D12_DIRECT_LENS
+	{
+		fragOut0 = renderWarpBubble(depthCoord, screenSize);
+		float depth = max(alcEntryDepth, warp_misc.x);
+		gl_FragDepth = clamp((warpProj.y - warpProj.x * depth) / depth, 0.0, 1.0);
+		return;
+	}
+#else
 	if (warp_bubble > 0.5) {
 		fragOut0 = renderWarpBubble(depthCoord, screenSize);
 		if (warp_grid.x < 0.5 || (warp_grid.x > 1.5 && warp_grid.x < 2.5) || warp_grid.x > 3.5) {
@@ -410,10 +432,13 @@ void main()
 		return;
 	}
 #endif
+#endif
+#ifndef FSO_D3D12_DIRECT_LENS
 	vec4 fragmentColor = texture(baseMap, fragTexCoord.xyz) * fragColor.a;
 	vec2 distortion = texture(distMap, fragTexCoord.xy+vec2(0.0, fragOffset)).rg;
 	float alpha = clamp(dot(fragmentColor.rgb,vec3(0.3333))*10.0,0.0,1.0);
 	distortion = ((distortion - 0.5) * 0.01) * alpha;
 	fragOut0 = texture(frameBuffer,depthCoord+distortion);
 	fragOut0.a = alpha;
+#endif
 }

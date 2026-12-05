@@ -8,6 +8,8 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 
 namespace graphics::directx12 {
@@ -60,6 +62,32 @@ public:
 		Submission onSubmit = nullptr, void* context = nullptr);
 	void discardFrame();
 
+	// A graphics-queue checkpoint. Requesting one while a frame is being
+	// recorded defers it to that frame's real submission fence. A discarded
+	// frame resolves to the last preceding queue signal instead. Like
+	// SwapChain itself, checkpoints are used on the render thread only.
+	class Checkpoint {
+	public:
+		// Before the viewport has ever submitted GPU work, the default
+		// checkpoint is already complete.
+		Checkpoint() = default;
+		// Zero polls. A still-recording, unsubmitted frame returns false
+		// immediately; waiting here cannot advance the render thread.
+		bool wait(std::uint64_t timeoutNs) const;
+
+	private:
+		friend class SwapChain;
+		struct FrameTarget {
+			std::optional<UINT64> value;
+			bool failed = false;
+		};
+		Microsoft::WRL::ComPtr<ID3D12Device> _device;
+		Microsoft::WRL::ComPtr<ID3D12Fence> _fence;
+		std::shared_ptr<const FrameTarget> _frameTarget;
+		UINT64 _value = 0;
+	};
+	Checkpoint checkpoint();
+
 	// Clear/readback helper used by the standalone probe.
 	// The caller must stop using this instance after any error.
 	bool renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback = nullptr);
@@ -85,6 +113,8 @@ private:
 	void bindTargets();
 	void wait(UINT64 value);
 	UINT64 signal();
+	void resolveCheckpoint(UINT64 value) noexcept;
+	void failCheckpoint() noexcept;
 	void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
 	void prepareReadback();
 	void checkDevice(HRESULT result, const char* operation) const;
@@ -99,11 +129,13 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> _readback;
 	std::array<Frame, BufferCount> _frames;
 	Event _event;
+	std::shared_ptr<Checkpoint::FrameTarget> _frameCheckpoint;
 	UINT64 _nextFence = 1;
 	UINT _width = 0;
 	UINT _height = 0;
 	UINT _recordingIndex = 0;
 	bool _recording = false;
+	bool _executed = false;
 	bool _minimized = false;
 	bool _occluded = false;
 	// Retain resources until teardown on a fatal partial submission or device error.

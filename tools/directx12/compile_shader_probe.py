@@ -66,6 +66,7 @@ PRESENTATION_STAGES = (
     ("scene-tonemap", "post-v.sdr", "tonemapping-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-copy", "post-v.sdr", "copy-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-gamma", "post-v.sdr", "gamma-correct-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("alcubierre-direct", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS")),
 )
 
 def expand(root, name, flags, stack=()):
@@ -273,6 +274,37 @@ def verify_forward_model_constants(info, dump):
             or not re.search(r"_\d+_m6\[8\];", section)):
         raise RuntimeError("DXIL forward light array disagrees with host layout")
 
+def verify_direct_lens(info, dump, fragment):
+    resources = {("b", 0, 2): 1}
+    resources.update({("t", 160, 1): 1, ("s", 160, 1): 1} if fragment else {("b", 1, 2): 1})
+    if dxil_contract(dump) != resources:
+        raise RuntimeError("DXIL direct lens resources disagree with native bindings")
+    offsets = (0, 4, 8, 12, *range(16, 209, 16), 720)
+    bindings = {0: (736, offsets)}
+    if not fragment:
+        bindings[1] = (128, (0, 64))
+    blocks = info.get("ubos", [])
+    if {b["binding"] for b in blocks if b["set"] == 2} != bindings.keys() or len(blocks) != len(bindings):
+        raise RuntimeError("Unexpected direct lens uniform blocks")
+    for b in blocks:
+        size, expected = bindings[b["binding"]]
+        members = info["types"][b["type"]]["members"]
+        if b["block_size"] != size or tuple(m["offset"] for m in members) != expected:
+            raise RuntimeError("SPIR-V direct lens offsets disagree with host layout")
+        if b["binding"] == 0 and (members[16].get("array") != [32] or members[16].get("array_stride") != 16):
+            raise RuntimeError("SPIR-V direct lens history array disagrees with host layout")
+        if b["binding"] == 1 and not all(m.get("matrix_stride") == 16 for m in members):
+            raise RuntimeError("SPIR-V direct lens matrix stride disagrees with host layout")
+    constants = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    reflected = {}
+    for _, kind, index, history, offset in re.findall(
+            r"(?m)^;\s+(?:(row_major)\s+)?(float\w*) _\d+_m(\d+)(\[32\])?;\s+; Offset:\s*(\d+)", constants):
+        reflected.setdefault(kind == "float4x4", {})[int(index)] = int(offset)
+        if kind != "float4x4" and (bool(history) != (index == "16")):
+            raise RuntimeError("DXIL direct lens history array disagrees with host layout")
+    if reflected != {bool(i): dict(enumerate(expected)) for i, (_, expected) in bindings.items()}:
+        raise RuntimeError("DXIL direct lens member offsets disagree with host layout")
+
 def dxil_signatures(dump):
     # Read the first signature tables (not the later PSV interpolation tables).
     block = dump.split("; Pipeline Runtime Information:",1)[0]
@@ -370,7 +402,14 @@ def main():
                 if group.startswith("model-forward-"):
                     verify_forward_model_constants(reflection, dump)
                     verify_forward_model_resources(actual, fragment=name == "f")
+                if group == "alcubierre-direct":
+                    verify_direct_lens(reflection, dump, fragment=name == "f")
                 signature = dxil_signatures(dump)
+                if group == "alcubierre-direct":
+                    if name == "v" and set(signature["in"]) != {"texcoord2"}:
+                        raise RuntimeError("DXIL direct lens vertex input must be stock TEX_COORD4")
+                    if name == "f" and "sv_depth0" not in signature["out"]:
+                        raise RuntimeError("DXIL direct lens fragment shader must write entry depth")
                 if name == "v" and "sv_position0" not in signature["out"]:
                     raise RuntimeError("DXIL vertex signature lacks SV_Position")
                 status[key] = {"dxil_bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest(),

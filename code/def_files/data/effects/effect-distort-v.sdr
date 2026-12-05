@@ -8,9 +8,11 @@ layout(location = 1) in vec4 vertColor;
 layout(location = 2) in vec4 vertTexCoord;
 layout(location = 6) in float vertRadius;
 
+#ifndef FSO_D3D12_DIRECT_LENS
 layout(location = 0) out vec4 fragTexCoord;
 layout(location = 1) out vec4 fragColor;
 layout(location = 2) out float fragOffset;
+#endif
 #ifdef FLAG_ALCUBIERRE
 layout(location = 3) out vec3 warpViewRay;
 layout(location = 4) out vec2 warpProj;
@@ -71,14 +73,22 @@ uniform genericData {
 
 void main()
 {
+#ifndef FSO_D3D12_DIRECT_LENS
 	gl_Position = projMatrix * modelViewMatrix * vertPosition;
 	fragOffset = vertRadius * use_offset;
+#endif
 
 #ifdef FLAG_ALCUBIERRE
+#ifndef FSO_D3D12_DIRECT_LENS
 	fragTexCoord = vertTexCoord;
+#endif
 	warpViewRay = vec3(0.0, 0.0, 1.0);
 	warpProj = vec2(projMatrix[2][2], projMatrix[3][2]);
+#ifdef FSO_D3D12_DIRECT_LENS
+	{
+#else
 	if (warp_bubble > 0.5) {
+#endif
 		// A quad that fills the screen, at the depth of the nearest the swept bubble can reach, so that scene
 		// geometry in front of the whole bubble is left alone by the depth test.
 		vec2 clip = vec2(vertTexCoord.x, 1.0 - vertTexCoord.y) * 2.0 - 1.0;
@@ -90,5 +100,7 @@ void main()
 #else
 	fragTexCoord = vec4(vertTexCoord.xyz, 0.0);
 #endif
+#ifndef FSO_D3D12_DIRECT_LENS
 	fragColor = vertColor;
+#endif
 }

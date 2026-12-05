@@ -1,4 +1,5 @@
 #include "engine_frame_bridge.h"
+#include "engine_direct_lens.h"
 #include "shader_pack.h"
 
 #include "bmpman/bmpman.h"
@@ -54,11 +55,14 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 	const auto device = _viewport.device().gpu.Get();
 	const auto primitive = requireShader(StockShader::DefaultMaterial);
 	_primitives = std::make_unique<EnginePrimitives>(device, primitive.vertex, primitive.pixel,
-		[this] { return primitiveTarget(); });
+		[this](bool needsDepthStencil) { return primitiveTarget(needsDepthStencil); });
 	_models = std::make_unique<EngineForwardModels>(device, _primitives->buffers(), _primitives->uniforms(),
 		_primitives->bitmaps(), modelShader(StockShader::ForwardDiffuse), modelShader(StockShader::ForwardDiffuseHdr),
 		modelShader(StockShader::ForwardLit), modelShader(StockShader::ForwardLitHdr),
 		[this] { return modelTarget(); });
+	if (_options.directLens) {
+		_directLens = std::make_unique<EngineDirectLens>(device, _primitives->buffers());
+	}
 	const auto copy = requireShader(StockShader::SceneCopy);
 	const auto tone = requireShader(StockShader::ToneMap);
 	_copy = std::make_unique<FullscreenPass>(device, CompositionTarget::Format, 0, copy.vertex, copy.pixel);
@@ -100,6 +104,9 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_map_buffer);
 	remember(_dispatch.gf_flush_mapped_buffer);
 	remember(_dispatch.gf_bind_uniform_buffer);
+	remember(_dispatch.gf_sync_fence);
+	remember(_dispatch.gf_sync_wait);
+	remember(_dispatch.gf_sync_delete);
 	remember(_dispatch.gf_bm_init);
 	remember(_dispatch.gf_bm_create);
 	remember(_dispatch.gf_bm_data);
@@ -110,6 +117,7 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_pop_debug_group);
 	remember(_dispatch.gf_render_primitives);
 	remember(_dispatch.gf_render_model);
+	remember(_dispatch.gf_render_primitives_distortion);
 	remember(_dispatch.gf_setup_frame);
 	remember(_dispatch.gf_flip);
 	remember(_dispatch.gf_scene_texture_begin);
@@ -120,6 +128,10 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_zbuffer_clear);
 	remember(_dispatch.gf_zbuffer_get);
 	remember(_dispatch.gf_zbuffer_set);
+	remember(_dispatch.gf_stencil_set);
+	remember(_dispatch.gf_stencil_clear);
+	remember(_dispatch.gf_set_color_buffer);
+	_restore.emplace_back([previous = gr_stencil_mode] { gr_stencil_mode = previous; });
 	remember(_dispatch.gf_alpha_mask_set);
 	remember(_dispatch.gf_set_viewport);
 	_restore.emplace_back([this, previous = _dispatch.current_clear_color] { _dispatch.current_clear_color = previous; });
@@ -135,6 +147,17 @@ void EngineFrameBridge::install()
 	High_dynamic_range = false;
 	_primitives->install(_dispatch);
 	_models->install(_dispatch);
+	_dispatch.gf_sync_fence = [this]() -> gr_sync {
+		auto owned = std::make_unique<SwapChain::Checkpoint>(_viewport.synchronizationPoint());
+		const auto token = owned.get();
+		_syncs.emplace(token, std::move(owned));
+		return token;
+	};
+	_dispatch.gf_sync_wait = [this](gr_sync token, std::uint64_t timeoutNs) {
+		const auto it = _syncs.find(token);
+		return !token || (it != _syncs.end() && it->second->wait(timeoutNs));
+	};
+	_dispatch.gf_sync_delete = [this](gr_sync token) { _syncs.erase(token); };
 	_dispatch.gf_bm_set_render_target = [this](int handle, int face) { return setBitmapTarget(handle, face); };
 	// Shared debug scopes can span lazy acquisition and multiple native passes.
 	_dispatch.gf_push_debug_group = [](const char*) {};
@@ -150,6 +173,28 @@ void EngineFrameBridge::install()
 			_viewport.captureEffectSnapshot(batching_warp_bubbles_queued(), mode == EffectSnapshotMode::LensRefresh);
 		}
 	};
+	if (_directLens) {
+		_dispatch.gf_render_primitives_distortion = [this](distortion_material* material, primitive_type type,
+			vertex_layout* layout, int first, int count, gr_buffer_handle buffer) {
+			if (_phase != Phase::Scene || _bitmapTarget || !material || !layout) {
+				throw std::logic_error("D3D12 development direct lens requires an active stock scene");
+			}
+			if (_skipped) {
+				return;
+			}
+			const auto views = _viewport.activeSceneGeometry();
+			const auto snapshot = _viewport.sampledLensSnapshot();
+			const std::array<int, 4> full{0, 0, _dispatch.max_w, _dispatch.max_h};
+			if (!snapshot || !views || (_viewportRegion && *_viewportRegion != full) ||
+				_primitives->stencilMode() != GR_STENCIL_NONE || !_primitives->colorWritesEnabled()) {
+				throw std::logic_error("D3D12 development direct lens requires a captured full scene");
+			}
+			_directLens->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+				*views, clip(views->width, views->height),
+				_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL, *snapshot,
+				*material, type, *layout, first, count, buffer);
+		};
+	}
 	_dispatch.gf_clear = [this] { clearColor(); };
 	_dispatch.gf_set_clear_color = [this](int red, int green, int blue) {
 		auto& color = _dispatch.current_clear_color;
@@ -159,6 +204,25 @@ void EngineFrameBridge::install()
 		color.alpha = 255;
 	};
 	_dispatch.gf_zbuffer_clear = [this](int enable) { clearDepth(enable); };
+	_dispatch.gf_stencil_clear = [this] {
+		if (!acquire()) {
+			return;
+		}
+		D3D12_CPU_DESCRIPTOR_HANDLE depth{};
+		if (_bitmapTarget) {
+			depth = _bitmapTarget->dsv;
+		} else if (_phase == Phase::Scene) {
+			depth = _viewport.activeSceneGeometry()->depth;
+		} else if (_phase == Phase::Composition) {
+			depth = _viewport.useCompositionDepth();
+		} else {
+			_clearStencil = true;
+			return;
+		}
+		if (depth.ptr) {
+			_viewport.activeFrame()->commands->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_STENCIL, 1, 0, 0, nullptr);
+		}
+	};
 	_dispatch.gf_zbuffer_get = [] { return gr_global_zbuffering ? gr_zbuffering_mode : GR_ZBUFF_NONE; };
 	_dispatch.gf_zbuffer_set = [](int mode) {
 		const int previous = gr_zbuffering_mode;
@@ -215,9 +279,13 @@ void EngineFrameBridge::beginScene(bool clear)
 		flushClears(*_viewport.activeFrame(), views.color);
 		if (!clear) {
 			flushDepthClears(views.depth);
+			if (_clearStencil) {
+				_viewport.activeFrame()->commands->ClearDepthStencilView(views.depth, D3D12_CLEAR_FLAG_STENCIL, 1, 0, 0, nullptr);
+			}
 		}
 	}
 	_depthClears.clear();
+	_clearStencil = false;
 }
 
 void EngineFrameBridge::endScene()
@@ -255,7 +323,11 @@ void EngineFrameBridge::beginComposition()
 		if (!_depthClears.empty()) {
 			flushDepthClears(_viewport.useCompositionDepth());
 		}
+		if (_clearStencil) {
+			target.commands->ClearDepthStencilView(_viewport.useCompositionDepth(), D3D12_CLEAR_FLAG_STENCIL, 1, 0, 0, nullptr);
+		}
 	}
+	_clearStencil = false;
 	_phase = Phase::Composition;
 }
 
@@ -291,6 +363,7 @@ void EngineFrameBridge::resetFrame() noexcept
 	_phase = Phase::Idle;
 	_skipped = false;
 	_depthClears.clear();
+	_clearStencil = false;
 	if (_previousSceneHdr) {
 		High_dynamic_range = *_previousSceneHdr;
 		_previousSceneHdr.reset();
@@ -453,7 +526,7 @@ void EngineFrameBridge::clearDepth(int enable)
 	// yet. Queue the clear with its original clip and use the chosen target.
 }
 
-std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget()
+std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget(bool needsDepthStencil)
 {
 	if (!acquire()) {
 		return std::nullopt;
@@ -483,7 +556,7 @@ std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget()
 			depthConvention, _options.primitiveFrontCounterClockwise};
 	} else {
 		const auto composed = _viewport.activeComposition().value();
-		const auto depth = _viewport.activeCompositionDepth();
+		const auto depth = needsDepthStencil ? _viewport.useCompositionDepth() : _viewport.activeCompositionDepth();
 		target = {composed.rtv, depth, CompositionTarget::Format,
 			depth.ptr ? CompositionTarget::DepthFormat : DXGI_FORMAT_UNKNOWN, *vp, area, false, true,
 			depthConvention, _options.primitiveFrontCounterClockwise};
