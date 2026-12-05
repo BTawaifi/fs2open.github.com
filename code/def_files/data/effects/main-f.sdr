@@ -167,7 +167,7 @@ layout(location = 0) in VertexOutput {
 #endif
 } vertIn;
 
-#ifndef FSO_D3D12_FORWARD
+#if !defined(FSO_D3D12_FORWARD) && !defined(FSO_D3D12_GBUFFER)
 layout(location = 6) out vec4 fragOut6;
 #endif
 #else
@@ -575,7 +575,7 @@ void main()
 	}
 #endif
 
-#if defined(VULKAN) && !defined(FSO_D3D12_FORWARD)
+#if defined(VULKAN) && !defined(FSO_D3D12_FORWARD) && !defined(FSO_D3D12_GBUFFER)
 	// Alpha selects whether this replaces the motion already there: faint transparent surfaces keep what's behind them.
 	vec2 velocity = motion_uv(vertIn.velocityCurClip, vertIn.velocityPrevClip, velocityUvScale);
 	float velocityAlpha = baseColor.a >= 0.5 ? 1.0 : 0.0;

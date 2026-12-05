@@ -47,6 +47,11 @@ uniform lightData {
 
 void main()
 {
+#ifdef FSO_D3D12_DEFERRED_AMBIENT
+	// This specialized pass has no volume geometry or vertex inputs.
+	vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+	gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+#else
 	if (lightType == LT_DIRECTIONAL || lightType == LT_AMBIENT) {
 #ifdef VULKAN
 		// Fullscreen triangle from gl_VertexIndex (no vertex buffer)
@@ -58,4 +63,5 @@ void main()
 	} else {
 		gl_Position = projMatrix * modelViewMatrix * vec4(vertPosition.xyz * scale, 1.0);
 	}
+#endif
 }

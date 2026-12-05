@@ -99,6 +99,22 @@ void expand1555(const std::uint8_t* pixels, std::uint8_t* result, std::size_t co
 
 } // namespace
 
+struct EngineBitmaps::PreloadBatch {
+	explicit PreloadBatch(ID3D12Device* device) : upload(device)
+	{
+		check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+			IID_PPV_ARGS(allocator.GetAddressOf())), "Create D3D12 bitmap preload allocator");
+		check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+			IID_PPV_ARGS(commands.GetAddressOf())), "Create D3D12 bitmap preload commands");
+		upload.begin(0);
+	}
+	FrameUpload upload;
+	Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
+	UINT64 fenceValue = 0;
+	bool encoded = false;
+};
+
 EngineBitmaps::EngineBitmaps(ID3D12Device* device) : _device(device)
 {
 	if (!device) {
@@ -108,6 +124,190 @@ EngineBitmaps::EngineBitmaps(ID3D12Device* device) : _device(device)
 	_white.format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	_white.bytes = {255, 255, 255, 255};
 	_white.levels = {{0, 4, 4}};
+}
+
+EngineBitmaps::~EngineBitmaps()
+{
+	drainPreloads();
+}
+
+void EngineBitmaps::beginPreload(ID3D12CommandQueue* queue)
+{
+	if (!queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		(_preloadQueue && _preloadQueue.Get() != queue) || _preloadArmed || _preloadBroken) {
+		throw std::logic_error("Invalid D3D12 bitmap paging queue or lifecycle");
+	}
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	check(queue->GetDevice(IID_PPV_ARGS(device.GetAddressOf())), "Query D3D12 bitmap preload device");
+	if (device.Get() != _device.Get()) {
+		throw std::invalid_argument("D3D12 bitmap preload queue must belong to the renderer device");
+	}
+	if (!_preloadFence) {
+		check(_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(_preloadFence.GetAddressOf())),
+			"Create D3D12 bitmap preload fence");
+	}
+	_preloadQueue = queue;
+	reapPreloads();
+	_preloadRemaining = 64ull << 20;
+	_preloadArmed = true;
+}
+
+void EngineBitmaps::reapPreloads()
+{
+	const auto completed = _preloadFence->GetCompletedValue();
+	if (completed == std::numeric_limits<UINT64>::max()) {
+		check(DXGI_ERROR_DEVICE_REMOVED, "Poll D3D12 bitmap preload fence");
+	}
+	for (auto& batch : _preloadSubmitted) {
+		if (batch && batch->fenceValue && batch->fenceValue <= completed) {
+			batch.reset();
+		}
+	}
+}
+
+int EngineBitmaps::preload(int handle, int alphaMask)
+{
+	if (!_preloadArmed || _preloadBroken || handle < 0 || !bm_is_valid(handle)) {
+		return 0;
+	}
+	const auto* slot = bm_get_slot(handle, true);
+	int layers = 0;
+	if (!slot || slot->entry.type == BM_TYPE_NONE || isCubemap(slot->entry.comp_type) ||
+		slot->entry.type == BM_TYPE_RENDER_TARGET_DYNAMIC || slot->entry.type == BM_TYPE_RENDER_TARGET_STATIC ||
+		bm_get_base_frame(handle, &layers) != handle || layers != 1) {
+		// The paging callback identifies one logical bitmap, whereas
+		// cube and animation array draws require a distinct aggregate SRV.
+		return 0;
+	}
+	Image* image = nullptr;
+	try {
+		image = &decodedImage(handle, alphaMask != 0);
+	} catch (const std::invalid_argument&) {
+		return 0;
+	} catch (const std::runtime_error&) {
+		return 0;
+	}
+	FrameUpload residentQuery(_device.Get());
+	const auto& query = _preloadActive ? _preloadActive->upload : residentQuery;
+	if (image->native && image->native->available(query)) {
+		return 1;
+	}
+	// Bound staging, including row and placement padding; stock will keep
+	// loading the remaining CPU bitmaps when the GPU budget is exhausted.
+	UINT64 cost = 0;
+	for (const auto& level : image->levels) {
+		if (!level.pitch || !level.size || level.size % level.pitch) {
+			return 0;
+		}
+		const auto paddedRow = (static_cast<UINT64>(level.pitch) + 255) & ~255ull;
+		cost += paddedRow * (level.size / level.pitch) + 511;
+	}
+	if (!cost || cost > _preloadRemaining) {
+		return 0;
+	}
+	if (!_preloadActive) {
+		reapPreloads();
+		if (std::all_of(_preloadSubmitted.begin(), _preloadSubmitted.end(), [](const auto& x) { return bool(x); })) {
+			return 0;
+		}
+		_preloadActive = std::make_unique<PreloadBatch>(_device.Get());
+	}
+	try {
+		SwapChain::Recording recording{};
+		recording.commands = _preloadActive->commands.Get();
+		uploadImage(*image, recording, _preloadActive->upload);
+	} catch (const HResultError& error) {
+		if (error.code() == E_OUTOFMEMORY || error.code() == DXGI_ERROR_UNSUPPORTED ||
+			error.code() == E_INVALIDARG) {
+			return 0;
+		}
+		throw;
+	}
+	_preloadActive->encoded = true;
+	_preloadRemaining -= cost;
+	return 1;
+}
+
+void EngineBitmaps::flushPreloadBeforeRender()
+{
+	if (_preloadBroken) {
+		throw std::logic_error("D3D12 bitmap preload queue previously failed");
+	}
+	if (_preloadFence && std::any_of(_preloadSubmitted.begin(), _preloadSubmitted.end(), [](const auto& x) {
+			return bool(x);
+		})) {
+		reapPreloads();
+	}
+	if (!_preloadActive) {
+		return;
+	}
+	if (!_preloadActive->encoded) {
+		_preloadActive->commands->Close();
+		_preloadActive.reset();
+		return;
+	}
+	auto free = std::find_if(_preloadSubmitted.begin(), _preloadSubmitted.end(), [](const auto& x) { return !x; });
+	if (free == _preloadSubmitted.end() || _preloadNextValue == std::numeric_limits<UINT64>::max()) {
+		throw std::logic_error("No available D3D12 bitmap preload submission slot");
+	}
+	check(_preloadActive->commands->Close(), "Close D3D12 bitmap preload");
+	*free = std::move(_preloadActive);
+	auto& batch = **free;
+	ID3D12CommandList* lists[] = {batch.commands.Get()};
+	_preloadQueue->ExecuteCommandLists(1, lists);
+	batch.upload.finish(true);
+	const auto signal = _preloadQueue->Signal(_preloadFence.Get(), _preloadNextValue);
+	if (FAILED(signal)) {
+		_preloadBroken = true;
+		check(signal, "Signal D3D12 bitmap preload");
+	}
+	batch.fenceValue = _preloadNextValue++;
+}
+
+void EngineBitmaps::endPreload()
+{
+	_preloadArmed = false;
+	flushPreloadBeforeRender();
+}
+
+void EngineBitmaps::drainPreloads() noexcept
+{
+	if (_preloadActive) {
+		// A never-submitted command list is discarded at teardown.
+		_preloadActive->commands->Close();
+		_preloadActive.reset();
+	}
+	if (!_preloadQueue || !_preloadFence || FAILED(_device->GetDeviceRemovedReason()) ||
+		std::none_of(_preloadSubmitted.begin(), _preloadSubmitted.end(), [](const auto& x) { return bool(x); })) {
+		return;
+	}
+	UINT64 endValue = 0;
+	for (const auto& batch : _preloadSubmitted) {
+		if (!batch) {
+			continue;
+		}
+		if (!batch->fenceValue) {
+			// Also closes the lifetime of a list Execute accepted but
+			// whose signal failed. This is exceptional, not per preload.
+			endValue = _preloadNextValue;
+			while (FAILED(_preloadQueue->Signal(_preloadFence.Get(), endValue))) {
+				if (FAILED(_device->GetDeviceRemovedReason())) {
+					return;
+				}
+				Sleep(10);
+			}
+			break;
+		}
+		endValue = std::max(endValue, batch->fenceValue);
+	}
+	if (_preloadFence->GetCompletedValue() >= endValue) {
+		return;
+	}
+	// Do not arm a transient event whose handle could outlive a timeout.
+	while (_preloadFence->GetCompletedValue() < endValue &&
+		SUCCEEDED(_device->GetDeviceRemovedReason())) {
+		Sleep(1);
+	}
 }
 
 bool EngineBitmaps::stage(int handle, const bitmap& data)

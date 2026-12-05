@@ -20,7 +20,11 @@ layout(location = 5) out vec4 fragOut0; //COLOR_ATTACHMENTn is on location n in 
 #endif
 
 #ifdef VULKAN
+#ifdef FSO_D3D12_DEFERRED_AMBIENT
+layout(set = 1, binding = 1) uniform sampler2D sTextures[3];
+#else
 layout(set = 1, binding = 1) uniform sampler2D sTextures[16];
+#endif
 #define ColorBuffer sTextures[0]
 #define NormalBuffer sTextures[1]
 #define PositionBuffer sTextures[2]
@@ -282,6 +286,11 @@ void main()
 	if(abs(dot(position, position)) < nearPlane * nearPlane)
 		discard;
 
+#ifdef FSO_D3D12_DEFERRED_AMBIENT
+	// The native ambient stage uses the stock baked AO and compressed
+	// position validity check but does not read environment or RT data.
+	fragOut0 = max(vec4(diffuseLightColor * texture(ColorBuffer, screenPos).rgb * position_buffer.w, 1.0), vec4(0.0));
+#else
 	vec4 diffuse = texture(ColorBuffer, screenPos);
 	vec3 diffColor = diffuse.rgb;
 	vec4 normalData = texture(NormalBuffer, screenPos);
@@ -362,4 +371,5 @@ void main()
 	}
 	
 	fragOut0 = max(fragmentColor, vec4(0.0));
+#endif
 }

@@ -126,7 +126,6 @@ vec4 alcSampleScene(vec2 uv, vec2 gradX, vec2 gradY)
 #endif
 }
 
-#ifndef FSO_D3D12_DIRECT_LENS
 vec4 alcSampleEnvironment(vec3 world, vec3 dWorldX, vec3 dWorldY)
 {
 #ifdef VULKAN
@@ -136,7 +135,6 @@ vec4 alcSampleEnvironment(vec3 world, vec3 dWorldX, vec3 dWorldY)
 	return textureGrad(alcEnvmap, world, dWorldX, dWorldY);
 #endif
 }
-#endif
 
 // The light that arrives from one escape direction. A source direction that is inside the render target is read from
 // the scene copy; one that is not (outside the border, or behind the camera) is read from the environment cubemap
@@ -179,7 +177,6 @@ vec4 alcSource(vec3 sky, vec2 screenUV, vec2 scale, vec3 dSkyX, vec3 dSkyY, vec2
 	if (onScreen) {
 		return vec4(sourceSample.rgb, 1.0);
 	}
-#ifndef FSO_D3D12_DIRECT_LENS
 	if (warp_misc.z > 0.5) {
 		vec3 world = warp_view_x.xyz * sky.x + warp_view_y.xyz * sky.y + warp_view_z.xyz * sky.z;
 		vec3 dWorldX = warp_view_x.xyz * dSkyX.x + warp_view_y.xyz * dSkyX.y + warp_view_z.xyz * dSkyX.z;
@@ -197,7 +194,6 @@ vec4 alcSource(vec3 sky, vec2 screenUV, vec2 scale, vec3 dSkyX, vec3 dSkyY, vec2
 		dWorldY *= footprintY < minimumFootprint ? minimumFootprint / max(footprintY, 1.0e-12) : 1.0;
 		return vec4(alcSrgbToLinear(alcSampleEnvironment(world, dWorldX, dWorldY).rgb), 1.0);
 	}
-#endif
 	// No environment cubemap is loaded: the scene copy is all there is, so lensing fades out at its border.
 	if (!inFront) {
 		return vec4(0.0);

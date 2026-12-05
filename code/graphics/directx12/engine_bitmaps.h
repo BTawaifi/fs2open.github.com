@@ -15,6 +15,7 @@ namespace graphics::directx12 {
 class EngineBitmaps {
 public:
 	explicit EngineBitmaps(ID3D12Device* device);
+	~EngineBitmaps();
 	void install(screen& target);
 	const TextureUpload& resolve(int bitmap, bool alphaMask, const SwapChain::Recording& frame, FrameUpload& upload);
 	// Stock batches use the base bitmap key with a per-vertex slice.
@@ -22,6 +23,10 @@ public:
 	const TextureUpload& resolveArray(int handle, const SwapChain::Recording& frame, FrameUpload& upload);
 	const TextureUpload& resolveCube(int handle, const SwapChain::Recording& frame, FrameUpload& upload);
 	bool stage(int handle, const bitmap& data);
+	void beginPreload(ID3D12CommandQueue* queue);
+	int preload(int handle, int alphaMask);
+	void flushPreloadBeforeRender();
+	void endPreload();
 
 	struct RenderTarget {
 		D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
@@ -53,6 +58,9 @@ private:
 		std::vector<std::uint64_t> revisions;
 		std::unique_ptr<TextureUpload> native;
 	};
+	struct PreloadBatch;
+	void reapPreloads();
+	void drainPreloads() noexcept;
 	struct TargetImage {
 		std::unique_ptr<TextureUpload> color;
 		Microsoft::WRL::ComPtr<ID3D12Resource> depth;
@@ -80,6 +88,14 @@ private:
 	std::unordered_map<int, std::shared_ptr<TargetImage>> _targets;
 	// Keep a released-but-current target alive until its write state is closed.
 	std::shared_ptr<TargetImage> _activeTarget;
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> _preloadQueue;
+	Microsoft::WRL::ComPtr<ID3D12Fence> _preloadFence;
+	std::unique_ptr<PreloadBatch> _preloadActive;
+	std::array<std::unique_ptr<PreloadBatch>, 4> _preloadSubmitted;
+	UINT64 _preloadNextValue = 1;
+	UINT64 _preloadRemaining = 0;
+	bool _preloadArmed = false;
+	bool _preloadBroken = false;
 };
 
 } // namespace graphics::directx12

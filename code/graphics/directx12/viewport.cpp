@@ -189,6 +189,29 @@ void ViewportRenderer::endParticleDepth()
 	_scene->endParticleDepth(_active->commands);
 }
 
+void ViewportRenderer::beginDeferredGeometry(bool clearNonColor)
+{
+	if (!_active || !_sceneOpen) {
+		throw std::logic_error("D3D12 deferred geometry requires an active scene");
+	}
+	_scene->beginDeferredGeometry(_active->commands, clearNonColor);
+}
+
+SceneTargets::DeferredGeometryViews ViewportRenderer::deferredGeometryViews()
+{
+	return _scene->deferredGeometryViews(_active->commands);
+}
+
+SceneTargets::DeferredLightingViews ViewportRenderer::beginDeferredLighting()
+{
+	return _scene->beginDeferredLighting(_active->commands);
+}
+
+void ViewportRenderer::finishDeferredLighting()
+{
+	_scene->finishDeferredLighting(_active->commands);
+}
+
 std::unique_ptr<SavedFrame> ViewportRenderer::captureSavedComposition()
 {
 	if (!_active || !_composition || _sceneOpen || (!_compositionOpen && !_compositionInitialized)) {

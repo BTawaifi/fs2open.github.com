@@ -2802,6 +2802,9 @@ void bm_page_in_stop() {
 #endif
 
 	Bm_paging = 0;
+	if (gr_screen.gf_bm_page_in_end) {
+		gr_screen.gf_bm_page_in_end();
+	}
 }
 
 void bm_page_in_texture(int bitmapnum, int nframes) {

@@ -1,0 +1,146 @@
+#include "engine_deferred_models.h"
+
+#include "bmpman/bmpman.h"
+#include "graphics/material.h"
+#include "graphics/shader_types.h"
+#include "graphics/util/uniform_structs.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace graphics::directx12 {
+namespace {
+
+#define MODEL_SDR_FLAG_MODE_CPP
+#include "def_files/data/effects/model_shader_flags.h"
+#undef MODEL_SDR_FLAG_MODE_CPP
+#undef SDR_FLAG
+
+using ModelData = graphics::model_uniform_data;
+static_assert(offsetof(ModelData, projMatrix) == 192 && offsetof(ModelData, effect_num) == 952 &&
+	offsetof(ModelData, sBasemapIndex) == 956 &&
+	offsetof(ModelData, prev_transform_stride) + sizeof(int) == ForwardModel::ModelDataBytes);
+static_assert(SceneTargets::DeferredOutputCount == ForwardModel::ExtraGBufferTargets + 1);
+
+D3D12_SAMPLER_DESC diffuseSampler(const model_material& material)
+{
+	D3D12_SAMPLER_DESC sampler{};
+	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+	switch (material.get_texture_addressing()) {
+	case TMAP_ADDRESS_WRAP: sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP; break;
+	case TMAP_ADDRESS_CLAMP: sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; break;
+	case TMAP_ADDRESS_MIRROR: sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_MIRROR; break;
+	default: throw std::invalid_argument("Unsupported native G-buffer model sampler addressing");
+	}
+	sampler.AddressV = sampler.AddressW = sampler.AddressU;
+	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+	sampler.MaxAnisotropy = 1;
+	sampler.MaxLOD = D3D12_FLOAT32_MAX;
+	return sampler;
+}
+
+} // namespace
+
+EngineDeferredModels::EngineDeferredModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
+	EngineBitmaps& bitmaps)
+	: _device(device), _buffers(buffers), _uniforms(uniforms), _bitmaps(bitmaps),
+	  _shader(embeddedStockShader(StockShader::DeferredDiffuseHdr))
+{
+	if (!_shader) {
+		throw std::runtime_error("D3D12 deferred model geometry requires an audited stock shader pair");
+	}
+}
+
+const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise)
+{
+	std::vector<UINT> key{static_cast<UINT>(cullBack), static_cast<UINT>(frontCounterClockwise)};
+	for (const auto& element : input.elements) {
+		key.insert(key.end(), {element.SemanticIndex, element.Format, element.AlignedByteOffset});
+	}
+	if (const auto found = _pipelines.find(key); found != _pipelines.end()) {
+		return *found->second;
+	}
+	ForwardModel::Format format{SceneTargets::colorFormat(SceneTargets::Color::Scene), SceneTargets::DepthFormat};
+	format.cull = cullBack ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
+	format.frontCounterClockwise = frontCounterClockwise;
+	for (UINT i = 0; i < format.gBufferFormats.size(); ++i) {
+		format.gBufferFormats[i] = SceneTargets::colorFormat(static_cast<SceneTargets::Color>(i + 1));
+	}
+	const D3D12_INPUT_LAYOUT_DESC layout{input.elements.data(), static_cast<UINT>(input.elements.size())};
+	auto state = std::make_unique<ForwardModel>(_device.Get(), format, layout, _shader.vertex, _shader.pixel);
+	return *_pipelines.emplace(std::move(key), std::move(state)).first->second;
+}
+
+void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUpload& upload,
+	FrameDescriptors& descriptors, const SceneTargets::DeferredGeometryViews& target,
+	const D3D12_VIEWPORT& viewport, D3D12_RECT scissor, bool openGlClipDepth, BOOL frontCounterClockwise,
+	const model_material& material, const indexed_vertex_source& source, const vertex_buffer& mesh, std::size_t group)
+{
+	if (group >= mesh.tex_buf.size()) {
+		throw std::out_of_range("Native G-buffer model material group does not exist");
+	}
+	if (!mesh.tex_buf[group].n_verts) {
+		return;
+	}
+	constexpr auto supported = MODEL_SDR_FLAG_DEFERRED | MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT;
+	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
+	const auto colorMask = material.get_color_mask();
+	if (flags != supported || material.get_shader_type() != SDR_TYPE_MODEL || material.get_hull_optics() ||
+		material.get_layer_filter() || material.get_clip_plane().enabled || material.uses_thick_outlines() ||
+		material.is_shadow_casting() || material.get_animated_effect() >= 0 || material.has_buffer_blend_modes() ||
+		material.get_fill_mode() != GR_FILL_MODE_SOLID || material.get_depth_bias() || material.is_stencil_enabled() ||
+		material.get_depth_mode() != ZBUFFER_TYPE_FULL || material.get_blend_mode() != ALPHA_BLEND_NONE ||
+		!colorMask.x || !colorMask.y || !colorMask.z || !colorMask.w) {
+		throw std::invalid_argument("Material needs unsupported D3D12 G-buffer model features");
+	}
+	if (!recording.commands || !target.depth.ptr || !target.width || !target.height ||
+		std::any_of(target.colors.begin(), target.colors.end(), [](auto h) { return !h.ptr; }) ||
+		!std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) || viewport.Width <= 0 || viewport.Height <= 0 ||
+		scissor.left < 0 || scissor.top < 0 || scissor.right > static_cast<LONG>(target.width) ||
+		scissor.bottom > static_cast<LONG>(target.height)) {
+		throw std::invalid_argument("Invalid native D3D12 G-buffer targets");
+	}
+	if (scissor.left >= scissor.right || scissor.top >= scissor.bottom) {
+		return;
+	}
+	constexpr UINT attribs = (1u << VATTRIB_POSITION) | (1u << VATTRIB_TEXCOORD) |
+		(1u << VATTRIB_NORMAL) | (1u << VATTRIB_TANGENT);
+	const auto input = describeInput(mesh.layout, attribs);
+	if (input.fallbackInputs || input.rgb3Offset || input.stride != mesh.stride || input.inputs != attribs) {
+		throw std::invalid_argument("Invalid indexed layout for native diffuse G-buffer models");
+	}
+	const auto bitmap = material.get_texture_map(TM_BASE_TYPE);
+	if (!bm_is_valid(bitmap)) {
+		throw std::invalid_argument("Native G-buffer model requires a stock diffuse bitmap");
+	}
+	const auto constants = _uniforms.constants(uniform_block_type::ModelData, upload, ForwardModel::ModelDataBytes);
+	std::int32_t layer, effect;
+	std::memcpy(&layer, constants.cpu + offsetof(ModelData, sBasemapIndex), sizeof(layer));
+	std::memcpy(&effect, constants.cpu + offsetof(ModelData, effect_num), sizeof(effect));
+	if (layer != bm_get_array_index(bitmap) || effect >= 0) {
+		throw std::invalid_argument("Native G-buffer model uniform disagrees with the diffuse material or uses a ship effect");
+	}
+	const auto& diffuse = _bitmaps.resolve(bitmap, false, recording, upload);
+	if (diffuse.layerCount() != 1) {
+		throw std::invalid_argument("Native G-buffer model expected a single selected diffuse slice");
+	}
+	constexpr std::int32_t NativeLayer = 0;
+	std::memcpy(constants.cpu + offsetof(ModelData, sBasemapIndex), &NativeLayer, sizeof(NativeLayer));
+	if (openGlClipDepth) {
+		matrix4 projection;
+		std::memcpy(&projection, constants.cpu + offsetof(ModelData, projMatrix), sizeof(projection));
+		for (std::size_t column = 0; column < 4; ++column) {
+			auto* row = projection.a1d + column * 4;
+			row[2] = (row[2] + row[3]) * 0.5f;
+		}
+		std::memcpy(constants.cpu + offsetof(ModelData, projMatrix), &projection, sizeof(projection));
+	}
+	ForwardModel::Target output{target.colors.front(), target.depth, viewport, scissor};
+	std::copy(target.colors.begin() + 1, target.colors.end(), output.gBuffer.begin());
+	pipeline(input, material.get_cull_mode(), frontCounterClockwise).bind(recording.commands, descriptors, upload,
+		output, constants, diffuse, diffuseSampler(material));
+	recordModelPart(recording.commands, _buffers, upload, source, mesh, group);
+}
+
+} // namespace graphics::directx12

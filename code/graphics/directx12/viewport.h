@@ -46,6 +46,10 @@ public:
 	void captureEffectSnapshot(bool wantLens = false, bool lensRefresh = false);
 	SceneTargets::SampledColor beginParticleDepth();
 	void endParticleDepth();
+	void beginDeferredGeometry(bool clearNonColor);
+	SceneTargets::DeferredGeometryViews deferredGeometryViews();
+	SceneTargets::DeferredLightingViews beginDeferredLighting();
+	void finishDeferredLighting();
 	std::unique_ptr<SavedFrame> captureSavedComposition();
 	bool restoreSavedComposition(const SavedFrame& saved, const FullscreenPass& copy);
 	// Tone-map/copy into the active composition before HUD drawing. The

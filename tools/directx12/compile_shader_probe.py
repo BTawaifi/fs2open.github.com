@@ -73,6 +73,9 @@ PRESENTATION_STAGES = (
     ("stock-video-yuv", "video-v.sdr", "video-f.sdr", ("FSO_D3D12_VIDEO_YUV",)),
     ("distortion-ordinary", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FSO_D3D12_ORDINARY_DISTORTION",)),
     ("stock-particle-soft", "effect-v.sdr", "effect-f.sdr", ("FSO_D3D12_PARTICLE_COLOR",)),
+    ("model-deferred-diffuse-hdr", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER",
+        "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT")),
+    ("deferred-ambient", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_AMBIENT",)),
 )
 
 def expand(root, name, flags, stack=()):
@@ -283,6 +286,11 @@ def verify_forward_model_constants(info, dump):
 def verify_direct_lens(info, dump, fragment):
     resources = {("b", 0, 2): 1}
     resources.update({("t", 160, 1): 1, ("s", 160, 1): 1} if fragment else {("b", 1, 2): 1})
+    if fragment:
+        resources.update({("t", 96, 0): 1, ("s", 96, 0): 1})
+        textures = sorted((t["set"], t["binding"], t["type"]) for t in info.get("textures", []))
+        if textures != [(0, 3, "samplerCube"), (1, 5, "sampler2D")]:
+            raise RuntimeError("Direct lens cube/scene SRV shapes disagree with the native ABI")
     if dxil_contract(dump) != resources:
         raise RuntimeError("DXIL direct lens resources disagree with native bindings")
     offsets = (0, 4, 8, 12, *range(16, 209, 16), 720)
@@ -525,12 +533,20 @@ def main():
                 if any(k not in contract or contract[k]["count"] != n for k,n in actual.items()):
                     raise RuntimeError(f"DXIL descriptor binding disagrees with SPIR-V reflection: {actual}")
                 registers = sorted(set(re.findall(r"register\(([^)]+)\)", hlsl.read_text(encoding="utf-8"))))
-                if group.startswith("model-forward-"):
+                if group.startswith("model-forward-") or group == "model-deferred-diffuse-hdr":
                     verify_forward_model_constants(reflection, dump)
                     verify_forward_model_resources(actual, fragment=name == "f")
                 if group == "alcubierre-direct":
                     verify_direct_lens(reflection, dump, fragment=name == "f")
                 signature = dxil_signatures(dump)
+                if group == "model-deferred-diffuse-hdr" and name == "f" and set(signature["out"]) != {
+                    f"sv_target{i}" for i in range(5)
+                }:
+                    raise RuntimeError("D3D12 G-buffer requires exactly five stock color attachments")
+                if group == "deferred-ambient":
+                    expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("t", 32, 1): 3, ("s", 32, 1): 3} if name == "f" else {}
+                    if actual != expected:
+                        raise RuntimeError("D3D12 deferred ambient resources disagree with native root layout")
                 if group == "stock-rocket_ui":
                     verify_rocket_ui(reflection, dump, actual, signature, fragment=name == "f")
                 if group in ("stock-nanovg", "stock-video-yuv"):

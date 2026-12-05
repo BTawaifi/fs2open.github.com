@@ -32,6 +32,8 @@ enum class StockShader {
 	MovieYuv,
 	OrdinaryDistortion,
 	SoftParticle,
+	DeferredDiffuseHdr,
+	DeferredAmbient,
 };
 
 struct StockShaderPair {

@@ -500,11 +500,17 @@ void runFrameBridge()
 	ImGui::GetIO().IniFilename = nullptr;
 	{
 		dx::EngineFrameBridge::Options options{};
+		bool deferredFixture = false;
 		options.warp = true;
 		options.directLens = true;
 		options.ordinaryDistortion = true;
 		options.imgui = true;
 		options.softParticles = true;
+		options.deferredAmbient = vmd_zero_vector;
+		options.deferredAmbient->xyz.y = 0.5f;
+		options.toneMapping = [&]() -> std::optional<dx::EngineFrameBridge::ToneMapping> {
+			return deferredFixture ? std::optional{dx::EngineFrameBridge::ToneMapping{}} : std::nullopt;
+		};
 		options.gamma = [] { return 1.0f; };
 		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}, translucentBlue{255, 0, 0, 128}; // BGRA
 		auto startup = dx::EngineStartup::bootstrapGameWindow(std::make_unique<SDLGraphicsOperations>(), props, options,
@@ -560,6 +566,36 @@ void runFrameBridge()
 		dispatch.gf_free_screen(saved); // Native source still in use by this list.
 		require(bridge.flip(&pixel), "Stock screen restore did not present");
 		checkPixel(pixel, {255, 0, 0, 255});
+
+		dispatch.gf_bm_page_in_start();
+		require(dispatch.gf_preload(greenBitmap, 0) == 1, "Native preloader did not record stock bitmap upload");
+		drawStockBitmap(dispatch, greenBitmap, false); // Game busy graphics flushes queued preloads.
+		require(bridge.flip(&pixel), "Native preloaded bitmap did not present");
+		checkPixel(pixel, {0, 255, 0, 255});
+		require(dispatch.gf_preload(blueBitmap, 0) == 1, "Native page-in did not resume after rendering");
+		dispatch.gf_bm_page_in_end();
+		drawStockBitmap(dispatch, blueBitmap, false);
+		require(bridge.flip(&pixel), "Native end-of-paging bitmap did not present");
+		checkPixel(pixel, {0, 0, 255, 255});
+
+		{
+			struct RestoreNear { float value = gr_near_plane; ~RestoreNear() { gr_near_plane = value; } } restoreNear;
+			gr_near_plane = 0.1f;
+			deferredFixture = true;
+			dispatch.gf_scene_texture_begin();
+			dispatch.gf_deferred_lighting_begin(true);
+			drawStockModel(dispatch, greenBitmap, true, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+				[](model_material& material) {
+					material.set_high_dynamic_range(true);
+					material.set_deferred_lighting(true);
+				});
+			dispatch.gf_deferred_lighting_end();
+			dispatch.gf_deferred_lighting_finish();
+			dispatch.gf_scene_texture_end();
+			require(bridge.flip(&pixel), "Private G-buffer and stock ambient lighting did not present");
+			checkPixel(pixel, {0, 186, 0, 255});
+			deferredFixture = false;
+		}
 
 		{
 			graphics::util::UniformBufferManager ring;

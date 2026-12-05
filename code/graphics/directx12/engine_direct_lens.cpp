@@ -1,5 +1,8 @@
 #include "engine_direct_lens.h"
+#include "engine_bitmaps.h"
 
+#include "bmpman/bmpman.h"
+#include "bmpman/bm_internal.h"
 #include "graphics/material.h"
 #include "graphics/matrix.h"
 #include "graphics/shader_types.h"
@@ -18,6 +21,8 @@ static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, projMa
 
 constexpr ShaderLayout::Register Layout[]{
 	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 0, 2},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 96, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 96, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 160, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 160, 1},
 };
@@ -32,8 +37,8 @@ void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPT
 
 } // namespace
 
-EngineDirectLens::EngineDirectLens(ID3D12Device* device, BufferStore& buffers)
-	: _device(device), _buffers(buffers), _layout(device, Layout, std::size(Layout)),
+EngineDirectLens::EngineDirectLens(ID3D12Device* device, BufferStore& buffers, EngineBitmaps& bitmaps)
+	: _device(device), _buffers(buffers), _bitmaps(bitmaps), _layout(device, Layout, std::size(Layout)),
 	  _shader(embeddedStockShader(StockShader::AlcubierreDirect))
 {
 	if (!_shader) {
@@ -83,7 +88,7 @@ ID3D12PipelineState* EngineDirectLens::pipeline(const InputAssembly& input)
 void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
 	const SceneTargets::WritableViews& target, D3D12_RECT scissor, bool openGlClipDepth,
 	const SceneTargets::SampledColor& source, distortion_material& material, primitive_type type,
-	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices)
+	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices, int environmentBitmap)
 {
 	const auto* bubble = material.get_warp_bubble();
 	const auto& mask = material.get_color_mask();
@@ -121,8 +126,28 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 	lens.window_height = static_cast<float>(target.height);
 	lens.warp_bubble = 1.0f;
 	uniforms::convert_warp_bubble(&lens, *bubble, material);
-	// No cube is bound for this restricted path.
-	lens.warp_misc.xyzw.z = 0.0f;
+	const TextureUpload* environment = nullptr;
+	const auto* environmentSlot = environmentBitmap >= 0 && bm_is_valid(environmentBitmap)
+		? bm_get_slot(environmentBitmap, true) : nullptr;
+	if (environmentSlot && (_rejectedCube != environmentBitmap ||
+		_rejectedCubeSignature != environmentSlot->entry.signature)) {
+		try {
+			environment = &_bitmaps.resolveCube(environmentBitmap, recording, upload);
+		} catch (const HResultError& error) {
+			if (error.code() != DXGI_ERROR_UNSUPPORTED) {
+				throw;
+			}
+		} catch (const std::invalid_argument&) {
+			// Unsupported cube formats retain the stock no-environment fade.
+		} catch (const std::runtime_error&) {
+			// Missing or malformed legacy DDS.
+		}
+		if (!environment) {
+			_rejectedCube = environmentBitmap;
+			_rejectedCubeSignature = environmentSlot->entry.signature;
+		}
+	}
+	lens.warp_misc.xyzw.z = environment ? 1.0f : 0.0f;
 	matrix_uniforms matrices{gr_model_view_matrix, gr_projection_matrix};
 	if (!std::isfinite(matrices.projMatrix.a1d[0]) || matrices.projMatrix.a1d[0] == 0.0f ||
 		!std::isfinite(matrices.projMatrix.a1d[5]) || matrices.projMatrix.a1d[5] == 0.0f) {
@@ -143,6 +168,17 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 0), &lens, sizeof(lens));
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1), &matrices, sizeof(matrices));
 	_device->CreateShaderResourceView(source.image, &source.view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 160));
+	const auto cubeSlot = slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 96);
+	if (environment) {
+		environment->createCubeView(cubeSlot);
+	} else {
+		D3D12_SHADER_RESOURCE_VIEW_DESC absent{};
+		absent.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		absent.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+		absent.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		absent.TextureCube.MipLevels = 1;
+		_device->CreateShaderResourceView(nullptr, &absent, cubeSlot);
+	}
 	D3D12_SAMPLER_DESC sampler{};
 	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -150,6 +186,7 @@ void EngineDirectLens::draw(const SwapChain::Recording& recording, FrameUpload& 
 	sampler.MaxAnisotropy = 1;
 	sampler.MaxLOD = D3D12_FLOAT32_MAX;
 	_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 160));
+	_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 96));
 	auto* list = recording.commands;
 	_layout.apply(list, descriptors, tables);
 	const D3D12_VIEWPORT viewport{0, 0, lens.window_width, lens.window_height, 0, 1};

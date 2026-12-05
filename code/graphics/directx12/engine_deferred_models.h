@@ -1,0 +1,34 @@
+#pragma once
+
+#include "engine_bitmaps.h"
+#include "engine_uniforms.h"
+#include "forward_model.h"
+#include "geometry.h"
+#include "scene_targets.h"
+#include "shader_pack.h"
+
+#include <map>
+
+namespace graphics::directx12 {
+
+// Private native G-buffer geometry for the stock non-MSAA diffuse HDR
+// permutation. Does not advertise deferred lighting capability.
+class EngineDeferredModels {
+public:
+	EngineDeferredModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms, EngineBitmaps& bitmaps);
+	void draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
+		const SceneTargets::DeferredGeometryViews& target, const D3D12_VIEWPORT& viewport, D3D12_RECT scissor,
+		bool openGlClipDepth, BOOL frontCounterClockwise, const model_material& material,
+		const indexed_vertex_source& source, const vertex_buffer& mesh, std::size_t group);
+
+private:
+	const ForwardModel& pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise);
+	Microsoft::WRL::ComPtr<ID3D12Device> _device;
+	BufferStore& _buffers;
+	EngineUniforms& _uniforms;
+	EngineBitmaps& _bitmaps;
+	StockShaderPair _shader;
+	std::map<std::vector<UINT>, std::unique_ptr<ForwardModel>> _pipelines;
+};
+
+} // namespace graphics::directx12

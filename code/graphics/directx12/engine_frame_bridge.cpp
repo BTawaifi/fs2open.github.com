@@ -6,6 +6,8 @@
 #include "engine_nanovg.h"
 #include "engine_ordinary_distortion.h"
 #include "engine_particles.h"
+#include "engine_deferred_models.h"
+#include "deferred_ambient_pass.h"
 #include "engine_rocket_ui.h"
 #include "shader_pack.h"
 
@@ -76,7 +78,7 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		modelShader(StockShader::ForwardLit), modelShader(StockShader::ForwardLitHdr),
 		[this] { return modelTarget(); });
 	if (_options.directLens) {
-		_directLens = std::make_unique<EngineDirectLens>(device, _primitives->buffers());
+		_directLens = std::make_unique<EngineDirectLens>(device, _primitives->buffers(), _primitives->bitmaps());
 	}
 	if (_options.ordinaryDistortion) {
 		_ordinaryDistortion = std::make_unique<EngineOrdinaryDistortion>(device, _primitives->buffers(), _primitives->bitmaps());
@@ -86,6 +88,11 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 	}
 	if (_options.softParticles) {
 		_particles = std::make_unique<EngineParticles>(device, _primitives->buffers(), _primitives->bitmaps());
+	}
+	if (_options.deferredAmbient) {
+		_deferredModels = std::make_unique<EngineDeferredModels>(device, _primitives->buffers(),
+			_primitives->uniforms(), _primitives->bitmaps());
+		_deferredAmbient = std::make_unique<DeferredAmbientPass>(device);
 	}
 	const auto copy = requireShader(StockShader::SceneCopy);
 	const auto tone = requireShader(StockShader::ToneMap);
@@ -138,6 +145,9 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_bm_make_render_target);
 	remember(_dispatch.gf_bm_set_render_target);
 	remember(_dispatch.gf_update_texture);
+	remember(_dispatch.gf_bm_page_in_start);
+	remember(_dispatch.gf_bm_page_in_end);
+	remember(_dispatch.gf_preload);
 	remember(_dispatch.gf_push_debug_group);
 	remember(_dispatch.gf_pop_debug_group);
 	remember(_dispatch.gf_render_primitives);
@@ -146,6 +156,9 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_render_nanovg);
 	remember(_dispatch.gf_render_movie);
 	remember(_dispatch.gf_render_model);
+	remember(_dispatch.gf_deferred_lighting_begin);
+	remember(_dispatch.gf_deferred_lighting_end);
+	remember(_dispatch.gf_deferred_lighting_finish);
 	remember(_dispatch.gf_render_primitives_distortion);
 	remember(_dispatch.gf_render_primitives_particle);
 	remember(_dispatch.gf_save_screen);
@@ -185,6 +198,14 @@ void EngineFrameBridge::install()
 	High_dynamic_range = false;
 	_primitives->install(_dispatch);
 	_models->install(_dispatch);
+	if (_deferredAmbient && _deferredModels) {
+		installDeferred();
+	}
+	_dispatch.gf_bm_page_in_start = [this] { _primitives->bitmaps().beginPreload(_viewport.device().graphicsQueue.Get()); };
+	_dispatch.gf_bm_page_in_end = [this] { _primitives->bitmaps().endPreload(); };
+	_dispatch.gf_preload = [this](int handle, int aa) {
+		return _phase == Phase::Idle ? _primitives->bitmaps().preload(handle, aa) : 0;
+	};
 	_dispatch.gf_render_primitives_batched = [this](batched_bitmap_material* material, primitive_type type,
 		vertex_layout* layout, int first, int count, gr_buffer_handle buffer) {
 		if (!count) {
@@ -343,7 +364,7 @@ void EngineFrameBridge::install()
 			const bool glClip = _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL;
 			if (material->get_warp_bubble() && _directLens) {
 				_directLens->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
-					*views, scissor, glClip, *snapshot, *material, type, *layout, first, count, buffer);
+					*views, scissor, glClip, *snapshot, *material, type, *layout, first, count, buffer, ENVMAP > 0 ? ENVMAP : -1);
 			} else if (!material->get_warp_bubble() && _ordinaryDistortion) {
 				_ordinaryDistortion->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
 					*views, scissor, glClip, *snapshot, *material, type, *layout, first, count, buffer);
@@ -453,9 +474,67 @@ void EngineFrameBridge::setupFrame() const
 	}
 }
 
+void EngineFrameBridge::installDeferred()
+{
+	_dispatch.gf_deferred_lighting_begin = [this](bool clearNonColor) {
+		if (_phase != Phase::Scene || _bitmapTarget || (!_skipped && !_sceneTone) || _deferredGeometry || _deferredLightViews) {
+			throw std::logic_error("D3D12 private deferred geometry requires a fresh HDR scene");
+		}
+		if (!_skipped) {
+			_viewport.beginDeferredGeometry(clearNonColor);
+		}
+		_deferredGeometry = true;
+	};
+	_dispatch.gf_deferred_lighting_end = [this] {
+		if (!_deferredGeometry) {
+			throw std::logic_error("D3D12 private deferred geometry is not active");
+		}
+		if (!_skipped) {
+			_deferredLightViews = _viewport.beginDeferredLighting();
+		}
+		_deferredGeometry = false;
+	};
+	_dispatch.gf_deferred_lighting_finish = [this] {
+		if (_skipped) {
+			return;
+		}
+		if (!_deferredLightViews) {
+			throw std::logic_error("D3D12 private deferred lighting has no G-buffer inputs");
+		}
+		_deferredAmbient->draw(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
+			_viewport.transientUpload(), *_deferredLightViews, *_options.deferredAmbient, gr_near_plane);
+		_viewport.finishDeferredLighting();
+		_deferredLightViews.reset();
+	};
+	auto forward = _dispatch.gf_render_model;
+	_dispatch.gf_render_model = [this, forward = std::move(forward)](model_material* material,
+		indexed_vertex_source* source, vertex_buffer* mesh, std::size_t group) {
+		if (!_deferredGeometry) {
+			forward(material, source, mesh, group);
+			return;
+		}
+		if (_skipped) {
+			return;
+		}
+		if (!material || !source || !mesh || !_primitives->colorWritesEnabled() ||
+			_primitives->stencilMode() != GR_STENCIL_NONE) {
+			throw std::invalid_argument("Unsupported D3D12 private G-buffer model state");
+		}
+		const auto views = _viewport.deferredGeometryViews();
+		const auto vp = drawViewport(views.width, views.height);
+		const auto area = clip(views.width, views.height);
+		if (vp && nonempty(area)) {
+			_deferredModels->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+				views, *vp, area, _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL,
+				_options.modelFrontCounterClockwise, *material, *source, *mesh, group);
+		}
+	};
+}
+
 bool EngineFrameBridge::acquire()
 {
 	if (_phase == Phase::Idle) {
+		_primitives->bitmaps().flushPreloadBeforeRender();
 		SwapChain::Recording unused{};
 		_skipped = !_viewport.beginFrame(unused);
 		_phase = Phase::Ready;
@@ -588,6 +667,8 @@ void EngineFrameBridge::resetFrame() noexcept
 		_previousSceneHdr.reset();
 	}
 	_sceneTone.reset();
+	_deferredGeometry = false;
+	_deferredLightViews.reset();
 	_clears.clear();
 	_viewportRegion.reset();
 }

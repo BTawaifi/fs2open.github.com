@@ -5,12 +5,12 @@
 
 namespace graphics::directx12 {
 
-// Stock diffuse forward shader family. Other material families must
-// select separately matched PSO and target contracts, not this pipeline as
-// a fallback. The game does not yet select this backend.
+// Stock diffuse model pipeline machinery. Forward and deferred callers
+// choose distinct matched shader and attachment contracts.
 class ForwardModel {
 public:
 	static constexpr UINT ModelDataBytes = 1260;
+	static constexpr UINT ExtraGBufferTargets = 4;
 	enum class Blend { Opaque, Additive, AlphaAdditive, StraightAlpha, SourceColor, PremultipliedAlpha };
 	struct Stencil {
 		BOOL enabled = FALSE;
@@ -34,11 +34,13 @@ public:
 		UINT8 colorWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 		bool coverageAlpha = false;
 		Stencil stencil{};
+		std::array<DXGI_FORMAT, ExtraGBufferTargets> gBufferFormats{};
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
 		D3D12_VIEWPORT viewport;
 		D3D12_RECT scissor;
+		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, ExtraGBufferTargets> gBuffer{};
 	};
 
 	ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
@@ -53,6 +55,7 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> _pipeline;
 	bool _glow;
 	bool _hasDepth;
+	bool _hasGBuffer;
 };
 
 } // namespace graphics::directx12

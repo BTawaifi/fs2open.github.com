@@ -17,6 +17,8 @@ class EngineMovies;
 class EngineOrdinaryDistortion;
 class EngineImGui;
 class EngineParticles;
+class EngineDeferredModels;
+class DeferredAmbientPass;
 
 // Private development bridge for the game's shared draw dispatch. This is
 // deliberately not a selectable renderer. The screen and SDL_Window must
@@ -52,6 +54,8 @@ public:
 		bool ordinaryDistortion = false;
 		bool imgui = false;
 		bool softParticles = false;
+		// Private ambient-only development path, not full deferred lighting.
+		std::optional<vec3d> deferredAmbient;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -87,6 +91,7 @@ private:
 	std::optional<D3D12_VIEWPORT> drawViewport(UINT width, UINT height) const;
 	void resetFrame() noexcept;
 	void install();
+	void installDeferred();
 	void restoreCallbacks() noexcept;
 
 	template <typename Callback> void remember(Callback& slot)
@@ -107,6 +112,8 @@ private:
 	std::unique_ptr<EngineOrdinaryDistortion> _ordinaryDistortion;
 	std::unique_ptr<EngineImGui> _imgui;
 	std::unique_ptr<EngineParticles> _particles;
+	std::unique_ptr<EngineDeferredModels> _deferredModels;
+	std::unique_ptr<DeferredAmbientPass> _deferredAmbient;
 	std::unique_ptr<SavedFrame> _savedComposition;
 	int _savedCompositionId = 0;
 	std::unique_ptr<FullscreenPass> _copy, _tone;
@@ -114,6 +121,8 @@ private:
 	// Destroy/drain the viewport before freeing PSOs and buffer/bitmap owners.
 	ViewportRenderer _viewport;
 	std::optional<ToneMapping> _sceneTone;
+	std::optional<SceneTargets::DeferredLightingViews> _deferredLightViews;
+	bool _deferredGeometry = false;
 	std::optional<EngineBitmaps::RenderTarget> _bitmapTarget;
 	std::optional<bool> _previousSceneHdr;
 	std::vector<Clear> _clears;

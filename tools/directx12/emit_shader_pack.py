@@ -28,6 +28,8 @@ FAMILIES = {
     "MovieYuv": "stock-video-yuv",
     "OrdinaryDistortion": "distortion-ordinary",
     "SoftParticle": "stock-particle-soft",
+    "DeferredDiffuseHdr": "model-deferred-diffuse-hdr",
+    "DeferredAmbient": "deferred-ambient",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"

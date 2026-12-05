@@ -1,5 +1,7 @@
 #include "forward_model.h"
 
+#include <algorithm>
+
 namespace graphics::directx12 {
 namespace {
 
@@ -74,7 +76,9 @@ bool ForwardModel::Stencil::operator==(const Stencil& other) const noexcept
 ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
 	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
 	: _device(device), _layout(device, Registers, std::size(Registers)), _glow(format.glow),
-	  _hasDepth(format.depth != DXGI_FORMAT_UNKNOWN)
+	  _hasDepth(format.depth != DXGI_FORMAT_UNKNOWN),
+	  _hasGBuffer(std::any_of(format.gBufferFormats.begin(), format.gBufferFormats.end(),
+		  [](DXGI_FORMAT value) { return value != DXGI_FORMAT_UNKNOWN; }))
 {
 	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
@@ -84,6 +88,13 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	if (format.stencil.enabled && format.depth != DXGI_FORMAT_D24_UNORM_S8_UINT &&
 		format.depth != DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
 		throw std::invalid_argument("Stock model stencil requires a stencil-capable DSV");
+	}
+	if (_hasGBuffer && (!_hasDepth || !format.depthWrite || !format.depthCompare ||
+		format.blend != Blend::Opaque || format.stencil.enabled ||
+		format.colorWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL ||
+		std::any_of(format.gBufferFormats.begin(), format.gBufferFormats.end(),
+			[](DXGI_FORMAT value) { return value == DXGI_FORMAT_UNKNOWN; }))) {
+		throw std::invalid_argument("Stock G-buffer model pipeline requires opaque MRT writes and depth");
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
 	pso.pRootSignature = _layout.signature();
@@ -109,6 +120,10 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	pso.SampleDesc.Count = 1;
 	pso.NumRenderTargets = 1;
 	pso.RTVFormats[0] = format.color;
+	if (_hasGBuffer) {
+		pso.NumRenderTargets += ExtraGBufferTargets;
+		std::copy(format.gBufferFormats.begin(), format.gBufferFormats.end(), pso.RTVFormats + 1);
+	}
 	pso.DSVFormat = format.depth;
 	check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(_pipeline.GetAddressOf())),
 		"Create stock native D3D12 forward model pipeline");
@@ -126,6 +141,11 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 		constants.gpu % alignment || constants.size < paddedSize || !diffuse.available(upload) ||
 		_glow != (glow != nullptr) || (glow && !glow->available(upload))) {
 		throw std::invalid_argument("Invalid stock model draw resources or targets");
+	}
+	if (std::any_of(target.gBuffer.begin(), target.gBuffer.end(), [this](D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+			return _hasGBuffer != (handle.ptr != 0);
+		})) {
+		throw std::invalid_argument("Stock model targets do not match the pipeline attachment count");
 	}
 	upload.retain(diffuse.resource());
 	if (glow) {
@@ -155,7 +175,14 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 	_device->CreateSampler(&sampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, SceneRegister));
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(_pipeline.Get());
-	list->OMSetRenderTargets(1, &target.color, FALSE, _hasDepth ? &target.depth : nullptr);
+	if (_hasGBuffer) {
+		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 1 + ExtraGBufferTargets> targets{};
+		targets.front() = target.color;
+		std::copy(target.gBuffer.begin(), target.gBuffer.end(), targets.begin() + 1);
+		list->OMSetRenderTargets(static_cast<UINT>(targets.size()), targets.data(), FALSE, &target.depth);
+	} else {
+		list->OMSetRenderTargets(1, &target.color, FALSE, _hasDepth ? &target.depth : nullptr);
+	}
 	list->OMSetStencilRef(stencilRef);
 	list->RSSetViewports(1, &target.viewport);
 	list->RSSetScissorRects(1, &target.scissor);
