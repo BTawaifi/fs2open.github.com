@@ -876,6 +876,35 @@ void shadows_end_render()
 {
 	gr_shadow_map_end();
 }
+// This helper needs the same autocenter transform as the visible immediate model.
+bool model_render_determine_autocenter(vec3d*, const polymodel*, int, uint64_t);
+
+bool shadows_render_native_preview(int model_num, int instance, const matrix* orient, const vec3d* pos, uint64_t flags)
+{
+	if (!gr_screen.gf_shadow_preview_end) {
+		return false;
+	}
+	// shadows_start_render() skips the whole scope when there is no sun.
+	if (Static_light.empty()) {
+		return true;
+	}
+
+	auto* pm = model_get(model_num);
+	auto* pmi = instance >= 0 ? model_get_instance(instance) : nullptr;
+	vec3d centered = *pos;
+	vec3d localCenter;
+	if (model_render_determine_autocenter(&localCenter, pm, 0, flags)) {
+		vec3d worldCenter;
+		vm_vec_unrotate(&worldCenter, &localCenter, orient);
+		vm_vec_add2(&centered, &worldCenter);
+	}
+
+	shadow_render_list preview;
+	shadow_render_list::add_model_draws(&preview, pm, pmi, -1, &centered, orient, nullptr, 0);
+	preview.init_render(false);
+	preview.render_all();
+	return true;
+}
 
 static bool shadow_obj_clip_plane(const object* objp, shadow_render_list::clip_plane_info* clip)
 {
@@ -1190,6 +1219,9 @@ bool shadow_maybe_start_frame(const bool& override) {
 }
 
 void shadow_end_frame() {
+	if (gr_screen.gf_shadow_preview_end) {
+		gr_screen.gf_shadow_preview_end();
+	}
 	if (last_override) {
 		Shadow_override = shadow_override_backup;
 		last_override = false;
@@ -1225,6 +1257,10 @@ static void write_padded_floats(SCP_vector<uint8_t>& buffer, size_t& offset, int
 		offset += sizeof(float);
 	}
 	offset += sizeof(float) * padding;
+}
+
+bool shadow_cascade_params_initialized() {
+	return Shadow_cascade_params_buffer.isValid();
 }
 
 void shadow_cascade_params_init() {

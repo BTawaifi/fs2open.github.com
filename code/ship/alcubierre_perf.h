@@ -166,7 +166,7 @@ inline double gpu_total_us(const FrameRecord& record, int section)
 		if (pair.begin >= 0 && pair.end >= 0) {
 			const std::uint64_t a = gr_get_query_value(pair.begin);
 			const std::uint64_t b = gr_get_query_value(pair.end);
-			total += b > a ? static_cast<double>(b - a) / 1000.0 : 0.0;
+			total += a != 0 && b > a ? static_cast<double>(b - a) / 1000.0 : 0.0;
 		}
 	}
 	return total;

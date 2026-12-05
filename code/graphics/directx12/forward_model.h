@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shader_layout.h"
+#include "shadow_cascades.h"
 #include "texture_upload.h"
 
 namespace graphics::directx12 {
@@ -43,6 +44,8 @@ public:
 		D3D12_FILL_MODE fill = D3D12_FILL_MODE_SOLID;
 		INT depthBias = 0;
 		bool slopeDepthBias = false;
+		bool dynamicMaterial = false;
+		bool rasterShadows = false;
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -59,6 +62,28 @@ public:
 		const FrameUpload::Slice* warp = nullptr, const FrameUpload::Slice* transforms = nullptr,
 		const TextureUpload* specular = nullptr, const TextureUpload* normal = nullptr,
 		const TextureUpload* ambient = nullptr) const;
+	struct Maps {
+		const TextureUpload* diffuse = nullptr;
+		const TextureUpload* glow = nullptr;
+		const TextureUpload* specular = nullptr;
+		const TextureUpload* normal = nullptr;
+		const TextureUpload* ambient = nullptr;
+		const TextureUpload* misc = nullptr;
+	};
+	static constexpr UINT CascadeConstantBytes = 720;
+	struct RasterShadow {
+		FrameUpload::Slice constants;
+		ShadowCascades::SampledDepth depth;
+	};
+	struct SceneSample {
+		ID3D12Resource* image;
+		D3D12_SHADER_RESOURCE_VIEW_DESC view;
+	};
+	void bindMaps(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+		const Target& target, const FrameUpload::Slice& constants, const Maps& maps,
+		const D3D12_SAMPLER_DESC& sampler, UINT8 stencilRef = 0, const FrameUpload::Slice* warp = nullptr,
+		const FrameUpload::Slice* transforms = nullptr, const RasterShadow* shadow = nullptr,
+		const SceneSample* scene = nullptr) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
@@ -71,6 +96,8 @@ private:
 	bool _batchedTransforms;
 	bool _normalSpec;
 	bool _ambient;
+	bool _dynamicMaterial;
+	bool _rasterShadows;
 };
 
 } // namespace graphics::directx12

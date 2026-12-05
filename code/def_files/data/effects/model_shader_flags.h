@@ -9,7 +9,11 @@
 #endif
 
 SDR_FLAG(MODEL_SDR_FLAG_LIGHT	      , (1 << 0) , false)
+#if defined(MODEL_SDR_FLAG_MODE_GLSL) && defined(FSO_D3D12_NATIVE_FORWARD)
+SDR_FLAG(MODEL_SDR_FLAG_DEFERRED, 0, false)
+#else
 SDR_FLAG(MODEL_SDR_FLAG_DEFERRED      , (1 << 1) , false)
+#endif
 SDR_FLAG(MODEL_SDR_FLAG_HDR		      , (1 << 2) , false)
 SDR_FLAG(MODEL_SDR_FLAG_DIFFUSE	      , (1 << 3) , false)
 SDR_FLAG(MODEL_SDR_FLAG_GLOW	      , (1 << 4) , false)
@@ -19,8 +23,16 @@ SDR_FLAG(MODEL_SDR_FLAG_AMBIENT	      , (1 << 7) , false)
 SDR_FLAG(MODEL_SDR_FLAG_MISC	      , (1 << 8) , false)
 SDR_FLAG(MODEL_SDR_FLAG_TEAMCOLOR     , (1 << 9), false)
 SDR_FLAG(MODEL_SDR_FLAG_FOG		      , (1 << 10), false)
+#if defined(MODEL_SDR_FLAG_MODE_GLSL) && defined(FSO_D3D12_NATIVE_UNBATCHED)
+SDR_FLAG(MODEL_SDR_FLAG_TRANSFORM, 0, false)
+#else
 SDR_FLAG(MODEL_SDR_FLAG_TRANSFORM     , (1 << 11), false)
+#endif
+#if defined(MODEL_SDR_FLAG_MODE_GLSL) && defined(FSO_D3D12_NATIVE_DYNAMIC) && !defined(FSO_D3D12_FORWARD_CSM)
+SDR_FLAG(MODEL_SDR_FLAG_SHADOWS, 0, false)
+#else
 SDR_FLAG(MODEL_SDR_FLAG_SHADOWS	      , (1 << 12), false)
+#endif
 SDR_FLAG(MODEL_SDR_FLAG_THRUSTER      , (1 << 13), false)
 SDR_FLAG(MODEL_SDR_FLAG_ALPHA_MULT    , (1 << 14), false)
 

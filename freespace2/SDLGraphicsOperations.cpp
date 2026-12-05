@@ -289,7 +289,7 @@ std::unique_ptr<os::Viewport> SDLGraphicsOperations::createViewportImpl(const os
 	uint32_t width = props.width;
 	uint32_t height = props.height;
 
-	if (Cmdline_window_res) {
+	if (Cmdline_window_res && !requireWin32SwapChain) {
 		width = Cmdline_window_res->first;
 		height = Cmdline_window_res->second;
 	}

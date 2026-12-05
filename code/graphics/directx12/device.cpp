@@ -1,5 +1,6 @@
 #include "device.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -404,6 +405,101 @@ void SwapChain::discardFrame()
 	resolveCheckpoint(_nextFence - 1);
 	checkDevice(_commands->Close(), "Close discarded D3D12 graphics list");
 	_failed = false;
+}
+
+SwapChain::Screenshot SwapChain::readbackAndResume(ID3D12Resource* source, UINT subresource,
+	D3D12_RESOURCE_STATES sourceState, const D3D12_BOX& region, Submission onSubmit, void* context)
+{
+	if (!_recording || _failed || !source ||
+		sourceState == D3D12_RESOURCE_STATE_COPY_DEST || sourceState == D3D12_RESOURCE_STATE_COPY_SOURCE ||
+		region.left >= region.right || region.top >= region.bottom || region.front != 0 || region.back != 1) {
+		throw std::invalid_argument("Invalid D3D12 current-recording readback");
+	}
+	auto& frame = _frames[_recordingIndex];
+	const auto sourceDesc = source->GetDesc();
+	if (sourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sourceDesc.Format != Format ||
+		sourceDesc.SampleDesc.Count != 1 || sourceDesc.DepthOrArraySize != 1 || !sourceDesc.MipLevels ||
+		subresource >= sourceDesc.MipLevels ||
+		(source == frame.target.Get() && (subresource || sourceState != D3D12_RESOURCE_STATE_RENDER_TARGET))) {
+		throw std::invalid_argument("D3D12 readback requires one single-sample, non-array RGBA8 texture subresource");
+	}
+	const auto mip = subresource % sourceDesc.MipLevels;
+	const auto sourceWidth = (std::max)(UINT64{1}, sourceDesc.Width >> mip);
+	const auto sourceHeight = (std::max)(UINT{1}, sourceDesc.Height >> mip);
+	if (region.right > sourceWidth || region.bottom > sourceHeight) {
+		throw std::out_of_range("D3D12 readback rectangle exceeds its texture subresource");
+	}
+	Screenshot pixels;
+	pixels.width = region.right - region.left;
+	pixels.height = region.bottom - region.top;
+	auto footprintDesc = sourceDesc;
+	footprintDesc.Width = pixels.width;
+	footprintDesc.Height = pixels.height;
+	footprintDesc.DepthOrArraySize = footprintDesc.MipLevels = 1;
+	footprintDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	UINT rows = 0;
+	UINT64 rowBytes = 0, bytes = 0;
+	_device->GetCopyableFootprints(&footprintDesc, 0, 1, 0, &footprint, &rows, &rowBytes, &bytes);
+	if (rows != pixels.height || rowBytes != UINT64{pixels.width} * 4 || bytes > std::numeric_limits<SIZE_T>::max() ||
+		!rows || bytes < rowBytes || rowBytes > pixels.rgba.max_size() / rows) {
+		throw std::runtime_error("Invalid D3D12 readback footprint");
+	}
+	const auto row = static_cast<std::size_t>(rowBytes);
+	pixels.rgba.resize(row * rows);
+	prepareReadback(bytes); // Allocation failures do not alter the open list.
+	_commands->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {source, subresource, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	_commands->ResourceBarrier(1, &barrier);
+	D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+	from.pResource = source;
+	from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	from.SubresourceIndex = subresource;
+	to.pResource = _readback.Get();
+	to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	to.PlacedFootprint = footprint;
+	_commands->CopyTextureRegion(&to, 0, 0, 0, &from, &region);
+	barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	barrier.Transition.StateAfter = sourceState;
+	_commands->ResourceBarrier(1, &barrier);
+
+	// If the resumed suffix is discarded, the actual back buffer must
+	// already be in PRESENT. This transition does not call DXGI Present.
+	transition(frame.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+	_failed = true;
+	checkDevice(_commands->Close(), "Close D3D12 readback prefix");
+	_recording = false;
+	ID3D12CommandList* lists[]{_commands.Get()};
+	_executed = true;
+	_queue->ExecuteCommandLists(1, lists);
+	if (onSubmit) {
+		onSubmit(context);
+	}
+	try {
+		frame.fence = signal();
+		resolveCheckpoint(frame.fence);
+	} catch (...) {
+		failCheckpoint();
+		throw;
+	}
+	wait(frame.fence);
+	void* data = nullptr;
+	const D3D12_RANGE range{0, static_cast<SIZE_T>(bytes)};
+	checkDevice(_readback->Map(0, &range, &data), "Map current D3D12 readback");
+	const auto* first = static_cast<const std::uint8_t*>(data) + footprint.Offset;
+	for (UINT y = 0; y < rows; ++y) {
+		std::memcpy(pixels.rgba.data() + y * row, first + static_cast<SIZE_T>(y) * footprint.Footprint.RowPitch, row);
+	}
+	const D3D12_RANGE noWrites{0, 0};
+	_readback->Unmap(0, &noWrites);
+	checkDevice(frame.allocator->Reset(), "Reset allocator after D3D12 readback");
+	checkDevice(_commands->Reset(frame.allocator.Get(), nullptr), "Resume D3D12 recording after readback");
+	transition(frame.target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	_recording = true;
+	_failed = false;
+	return pixels;
 }
 
 bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,

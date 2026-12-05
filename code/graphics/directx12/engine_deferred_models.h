@@ -21,15 +21,16 @@ public:
 	void draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
 		const SceneTargets::DeferredGeometryViews& target, const D3D12_VIEWPORT& viewport, D3D12_RECT scissor,
 		bool openGlClipDepth, BOOL frontCounterClockwise, const model_material& material,
-		const indexed_vertex_source& source, const vertex_buffer& mesh, std::size_t group);
+		const indexed_vertex_source& source, const vertex_buffer& mesh, std::size_t group, bool deferredShadows = false);
 
 private:
 	const ForwardModel& pipeline(const InputAssembly& input, const model_material& material, BOOL frontCounterClockwise,
-		bool batched, bool normalSpec, bool ambient, bool glow, bool unlit);
+		bool batched, bool normalSpec, bool ambient, bool glow, bool unlit, bool dynamic);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore& _buffers;
 	EngineUniforms& _uniforms;
 	EngineBitmaps& _bitmaps;
+	const D3D12_FILTER _textureFilter;
 	EngineModelTransforms& _transforms;
 	StockShaderPair _shader;
 	std::map<std::vector<UINT>, std::unique_ptr<ForwardModel>> _pipelines;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine_batched_sprites.h"
 #include "engine_bitmaps.h"
 #include "geometry.h"
 #include "scene_targets.h"
@@ -18,15 +19,16 @@ public:
 	void draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
 		const SceneTargets::WritableViews& target, D3D12_RECT clip, bool openGlClipDepth, bool hdr,
 		const SceneTargets::SampledColor& depth, particle_material& material, primitive_type topology,
-		const vertex_layout& layout, int first, int count, gr_buffer_handle vertices);
+		const vertex_layout& layout, int first, int count, gr_buffer_handle vertices,
+		const EngineBatchedSprites::EntryLayer* entryLayer = nullptr);
 
 private:
-	ID3D12PipelineState* pipeline(const InputAssembly& input, gr_alpha_blend mode);
+	ID3D12PipelineState* pipeline(const InputAssembly& input, gr_alpha_blend mode, bool layered);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore& _buffers;
 	EngineBitmaps& _bitmaps;
 	ShaderLayout _layout;
-	StockShaderPair _shader;
+	StockShaderPair _shader, _layerShader;
 	std::map<std::vector<UINT>, Microsoft::WRL::ComPtr<ID3D12PipelineState>> _pipelines;
 };
 

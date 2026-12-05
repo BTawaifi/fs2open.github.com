@@ -8259,8 +8259,11 @@ void ship_close_cockpit_displays(ship* shipp)
 			bm_release(Player_displays[i].foreground);
 		}
 
-		if ( Player_displays[i].target >= 0 ) {
-			bm_release(Player_displays[i].target);
+		const auto target = Player_displays[i].target;
+		// Multiple displays can share one owned glow render target.
+		// Releasing it invalidates the handle for any subsequent aliases.
+		if (bm_is_valid(target)) {
+			bm_release(target, 1);
 		}
 	}
 
@@ -8347,6 +8350,8 @@ static void ship_set_hud_cockpit_targets()
 	auto& hud = Ship_info[Player_ship->ship_info_index].hud_gauges;
 
 	for ( int i = 0; i < (int)hud.size(); i++ ) {
+		// A different display can reuse a released target's handle.
+		hud[i]->resetCockpitTarget();
 		for ( int j = 0; j < (int)Player_displays.size(); j++ ) {
 			hud[i]->setCockpitTarget(&Player_displays[j]);
 		}

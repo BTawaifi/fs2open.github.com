@@ -6,10 +6,7 @@ namespace graphics::directx12 {
 namespace {
 
 constexpr UINT ModelSpace = 1, DiffuseRegister = 32, MaterialSlots = 16, SceneRegister = 160;
-// Match materialTextures[1] in the translated stock model shader.
-constexpr UINT GlowRegister = DiffuseRegister + 1, TransformRegister = 96;
-constexpr UINT SpecularRegister = DiffuseRegister + 2, NormalRegister = DiffuseRegister + 3;
-constexpr UINT AmbientRegister = DiffuseRegister + 5;
+constexpr UINT TransformRegister = 96;
 constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, DiffuseRegister, MaterialSlots},
@@ -26,6 +23,13 @@ ShaderLayout modelLayout(ID3D12Device* device, const ForwardModel::Format& forma
 	}
 	if (format.batchedTransforms) {
 		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, TransformRegister, 1});
+	}
+	if (format.rasterShadows) {
+		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 6, 1});
+		for (const UINT reg : {64u, 224u}) {
+			ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, reg, 1});
+			ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, reg, 1});
+		}
 	}
 	return ShaderLayout(device, ranges.data(), ranges.size());
 }
@@ -94,7 +98,7 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	  _hasDepth(format.depth != DXGI_FORMAT_UNKNOWN),
 	  _hasGBuffer(std::any_of(format.gBufferFormats.begin(), format.gBufferFormats.end(),
 		  [](DXGI_FORMAT value) { return value != DXGI_FORMAT_UNKNOWN; })), _hullOptics(format.hullOptics),
-	  _batchedTransforms(format.batchedTransforms), _normalSpec(format.normalSpec), _ambient(format.ambient)
+	  _batchedTransforms(format.batchedTransforms), _normalSpec(format.normalSpec), _ambient(format.ambient), _dynamicMaterial(format.dynamicMaterial), _rasterShadows(format.rasterShadows)
 {
 	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
@@ -126,8 +130,8 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	if (_hasGBuffer && _glow && !_ambient) {
 		throw std::invalid_argument("Native G-buffer glow requires the mapped stock AO permutation");
 	}
-	if (_batchedTransforms && (!_hasGBuffer || _hullOptics)) {
-		throw std::invalid_argument("Native transform-buffer permutation is limited to private G-buffer geometry");
+	if (_batchedTransforms && !_hasGBuffer && !_dynamicMaterial) {
+		throw std::invalid_argument("Native transform-buffer permutation requires a compatible model variant");
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
 	pso.pRootSignature = _layout.signature();
@@ -170,18 +174,23 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 	const FrameUpload::Slice* transforms, const TextureUpload* specular, const TextureUpload* normal,
 	const TextureUpload* ambient) const
 {
+	bindMaps(list, descriptors, upload, target, constants, Maps{&diffuse, glow, specular, normal, ambient},
+		sampler, stencilRef, warp, transforms);
+}
+
+void ForwardModel::bindMaps(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const Target& target, const FrameUpload::Slice& constants, const Maps& maps, const D3D12_SAMPLER_DESC& sampler,
+	UINT8 stencilRef, const FrameUpload::Slice* warp, const FrameUpload::Slice* transforms, const RasterShadow* shadow, const SceneSample* scene) const
+{
 	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
 	constexpr UINT warpPaddedSize = (ModelWarpBytes + alignment - 1) & ~(alignment - 1);
 	if (!list || !target.color.ptr || _hasDepth != (target.depth.ptr != 0) || target.viewport.Width <= 0 ||
 		target.viewport.Height <= 0 || target.scissor.left >= target.scissor.right ||
 		target.scissor.top >= target.scissor.bottom || !constants.resource || !constants.gpu ||
-		constants.gpu % alignment || constants.size < paddedSize || !diffuse.available(upload) ||
-		_normalSpec != (specular != nullptr) || _normalSpec != (normal != nullptr) ||
-		(specular && (!specular->available(upload) || specular->layerCount() != 1)) ||
-		(normal && (!normal->available(upload) || normal->layerCount() != 1)) ||
-		_ambient != (ambient != nullptr) || (ambient && (!ambient->available(upload) || ambient->layerCount() != 1)) ||
-		_glow != (glow != nullptr) || (glow && (!glow->available(upload) || (_hasGBuffer && glow->layerCount() != 1))) ||
+		constants.gpu % alignment || constants.size < paddedSize || (!_dynamicMaterial && (!maps.diffuse || _normalSpec != (maps.specular != nullptr) ||
+			_normalSpec != (maps.normal != nullptr) || _ambient != (maps.ambient != nullptr) ||
+			_glow != (maps.glow != nullptr) || maps.misc)) ||
 		_hullOptics != (warp != nullptr) || (warp &&
 			(!warp->resource || !warp->gpu || warp->gpu % alignment || warp->size < warpPaddedSize))) {
 		throw std::invalid_argument("Invalid stock model draw resources or targets");
@@ -191,18 +200,50 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 		})) {
 		throw std::invalid_argument("Stock model targets do not match the pipeline attachment count");
 	}
-	upload.retain(diffuse.resource());
-	if (glow) {
-		upload.retain(glow->resource());
+	for (const auto* map : {maps.diffuse, maps.glow, maps.specular, maps.normal, maps.ambient, maps.misc}) {
+		if (map) {
+			if (!map->available(upload) || ((_dynamicMaterial || (map != maps.diffuse &&
+				(map != maps.glow || _hasGBuffer))) && map->layerCount() != 1)) {
+				throw std::invalid_argument("Stock model requires a resident texture view");
+			}
+			upload.retain(map->resource());
+		}
 	}
-	if (specular) {
-		upload.retain(specular->resource());
-		upload.retain(normal->resource());
+	if (_rasterShadows != (shadow != nullptr)) {
+		throw std::invalid_argument("D3D12 forward CSM needs its current native cascade binding");
 	}
-	if (ambient) {
-		upload.retain(ambient->resource());
+	if (shadow) {
+		const auto& depth = shadow->depth;
+		const auto& data = shadow->constants;
+		if (_hasGBuffer || _hullOptics || !_dynamicMaterial || !depth.image ||
+			depth.view.Format != ShadowCascades::SampleFormat ||
+			depth.view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY || !depth.view.Texture2DArray.ArraySize ||
+			data.gpu % alignment || !data.gpu || data.size != ((CascadeConstantBytes + alignment - 1) & ~(alignment - 1))) {
+			throw std::invalid_argument("D3D12 forward shadow binding disagrees with native shader resources");
+		}
+		upload.retain(depth.image);
+	}
+	if (scene) {
+		if (_hasGBuffer || !scene->image || scene->view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+			scene->view.Texture2D.MipLevels != 1 || scene->view.Texture2D.MostDetailedMip ||
+			scene->view.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+			throw std::invalid_argument("D3D12 cloak needs a current, separate HDR world composite");
+		}
+		upload.retain(scene->image);
 	}
 	const auto tables = _layout.reserve(descriptors);
+	if (shadow) {
+		const auto& depth = shadow->depth;
+		const auto& data = shadow->constants;
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC cascade{data.gpu, static_cast<UINT>(data.size)};
+		_device->CreateConstantBufferView(&cascade, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 6));
+		for (const UINT reg : {64u, 224u}) {
+			_device->CreateShaderResourceView(depth.image, &depth.view,
+				_layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, reg));
+			const auto s = reg == 64 ? ShadowCascades::comparisonSampler() : ShadowCascades::rawSampler();
+			_device->CreateSampler(&s, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, reg));
+		}
+	}
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{constants.gpu, paddedSize};
 	_device->CreateConstantBufferView(&cbv, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0));
 	if (warp) {
@@ -232,27 +273,26 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 			slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, TransformRegister));
 	}
 	const auto unusedMaterial = nullTexture(D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
-	diffuse.createArrayView(slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, DiffuseRegister));
-	for (UINT reg = DiffuseRegister + 1; reg < DiffuseRegister + MaterialSlots; ++reg) {
-		const auto slot = slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg);
-		if (reg == GlowRegister && glow) {
-			glow->createArrayView(slot);
-		} else if (reg == SpecularRegister && specular) {
-			specular->createArrayView(slot);
-		} else if (reg == NormalRegister && normal) {
-			normal->createArrayView(slot);
-		} else if (reg == AmbientRegister && ambient) {
-			ambient->createArrayView(slot);
+	const TextureUpload* textures[MaterialSlots]{maps.diffuse, maps.glow, maps.specular, maps.normal,
+		nullptr, maps.ambient, maps.misc};
+	for (UINT i = 0; i < MaterialSlots; ++i) {
+		const auto slot = slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, DiffuseRegister + i);
+		if (textures[i]) {
+			textures[i]->createArrayView(slot);
 		} else {
 			_device->CreateShaderResourceView(nullptr, &unusedMaterial, slot);
 		}
 	}
 	const auto unusedScene = nullTexture(D3D12_SRV_DIMENSION_TEXTURE2D);
-	_device->CreateShaderResourceView(nullptr, &unusedScene, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SceneRegister));
+	_device->CreateShaderResourceView(scene ? scene->image : nullptr, scene ? &scene->view : &unusedScene,
+		slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SceneRegister));
 	for (UINT reg = DiffuseRegister; reg < DiffuseRegister + MaterialSlots; ++reg) {
 		_device->CreateSampler(&sampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg));
 	}
-	_device->CreateSampler(&sampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, SceneRegister));
+	auto sceneSampler = sampler;
+	sceneSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+	sceneSampler.AddressU = sceneSampler.AddressV = sceneSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	_device->CreateSampler(&sceneSampler, slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, SceneRegister));
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(_pipeline.Get());
 	if (_hasGBuffer) {

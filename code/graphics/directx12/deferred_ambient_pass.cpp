@@ -15,11 +15,23 @@ constexpr ShaderLayout::Register Layout[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 3},
 };
 
-// Stock deferred order, not the MRT write order.
-constexpr SceneTargets::Color Inputs[] = {
-	SceneTargets::Color::Scene, SceneTargets::Color::Normal, SceneTargets::Color::Position,
+constexpr ShaderLayout::Register EnvironmentLayout[] = {
+	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 0, 2},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32, 4},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 4},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 96, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 128, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 96, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 128, 1},
 };
 
+// Stock deferred order, not the MRT write order.
+constexpr SceneTargets::Color Inputs[] = {
+	SceneTargets::Color::Scene, SceneTargets::Color::Normal, SceneTargets::Color::Position, SceneTargets::Color::Specular,
+};
+
+static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, modelViewMatrix) == 0);
 static_assert(sizeof(deferred_light_data) == 80 && offsetof(deferred_light_data, diffuseLightColor) == 0);
 static_assert(sizeof(deferred_global_data) == 112 && offsetof(deferred_global_data, invScreenWidth) == 64 &&
 	offsetof(deferred_global_data, invScreenHeight) == 68 && offsetof(deferred_global_data, nearPlane) == 72);
@@ -34,11 +46,12 @@ void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPT
 
 } // namespace
 
-DeferredAmbientPass::DeferredAmbientPass(ID3D12Device* device)
-	: _device(device), _layout(device, Layout, std::size(Layout))
+DeferredAmbientPass::DeferredAmbientPass(ID3D12Device* device, bool environment)
+	: _device(device), _environment(environment), _layout(device, environment ? EnvironmentLayout : Layout,
+		environment ? std::size(EnvironmentLayout) : std::size(Layout))
 {
 	requireStockShaderSupport(device);
-	const auto shader = embeddedStockShader(StockShader::DeferredAmbient);
+	const auto shader = embeddedStockShader(_environment ? StockShader::DeferredAmbientEnvironment : StockShader::DeferredAmbient);
 	if (!shader) {
 		throw std::runtime_error("D3D12 deferred ambient requires its audited stock shader");
 	}
@@ -70,9 +83,10 @@ DeferredAmbientPass::DeferredAmbientPass(ID3D12Device* device)
 }
 
 void DeferredAmbientPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
-	const SceneTargets::DeferredLightingViews& target, const vec3d& ambientRgb, float nearPlane) const
+	const SceneTargets::DeferredLightingViews& target, const vec3d& ambientRgb, float nearPlane,
+	const DeferredEnvironment* environment) const
 {
-	if (!list || !target.composite || !target.output.ptr || !target.width || !target.height ||
+	if (!list || _environment != static_cast<bool>(environment) || !target.composite || !target.output.ptr || !target.width || !target.height ||
 		!std::isfinite(nearPlane) || nearPlane <= 0 ||
 		!std::isfinite(ambientRgb.xyz.x) || !std::isfinite(ambientRgb.xyz.y) || !std::isfinite(ambientRgb.xyz.z)) {
 		throw std::invalid_argument("Invalid D3D12 deferred ambient inputs");
@@ -89,7 +103,9 @@ void DeferredAmbientPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors
 	if (!matchesTarget(target.composite, SceneTargets::colorFormat(SceneTargets::Color::Composite))) {
 		throw std::invalid_argument("D3D12 deferred ambient requires the stock non-MSAA composite");
 	}
-	for (const auto kind : Inputs) {
+	const auto inputCount = _environment ? std::size(Inputs) : std::size(Inputs) - 1;
+	for (UINT i = 0; i < inputCount; ++i) {
+		const auto kind = Inputs[i];
 		const auto& input = target.colors[static_cast<UINT>(kind)];
 		const auto format = SceneTargets::colorFormat(kind);
 		if (!matchesTarget(input.image, format) || input.image == target.composite || input.view.Format != format ||
@@ -117,11 +133,26 @@ void DeferredAmbientPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors
 	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
 	sampler.MaxAnisotropy = 1;
 	sampler.MaxLOD = D3D12_FLOAT32_MAX;
-	for (UINT i = 0; i < std::size(Inputs); ++i) {
+	for (UINT i = 0; i < inputCount; ++i) {
 		const auto& input = target.colors[static_cast<UINT>(Inputs[i])];
 		upload.retain(input.image);
 		_device->CreateShaderResourceView(input.image, &input.view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32 + i));
 		_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32 + i));
+	}
+	if (environment) {
+		const matrix_uniforms matrices{environment->textureMatrix, {}};
+		bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1), &matrices, sizeof(matrices));
+		auto bindCube = [&](const auto& cube, UINT reg) {
+			if (!cube.image || cube.view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURECUBE ||
+				cube.image->GetDesc().DepthOrArraySize != 6 || cube.image == target.composite) {
+				throw std::invalid_argument("D3D12 deferred environment requires separate native cube views");
+			}
+			upload.retain(cube.image);
+			_device->CreateShaderResourceView(cube.image, &cube.view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, reg));
+			_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, reg));
+		};
+		bindCube(environment->reflection, 96);
+		bindCube(environment->irradiance, 128);
 	}
 	upload.retain(target.composite);
 	const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(target.width), static_cast<float>(target.height), 0, 1};

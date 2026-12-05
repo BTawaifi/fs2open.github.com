@@ -31,7 +31,9 @@ public:
 	CompositionTarget(const CompositionTarget&) = delete;
 	CompositionTarget& operator=(const CompositionTarget&) = delete;
 
-	void begin(ID3D12GraphicsCommandList* list);
+	void begin(ID3D12GraphicsCommandList* list, bool clear = true);
+	// Reopen the same composition after a synchronous prefix readback.
+	void resumeAfterReadback(ID3D12GraphicsCommandList* list);
 	FullscreenPass::Target writable(ID3D12GraphicsCommandList* list) const;
 	// Lazy attachment: ordinary menus/HUD do not allocate or clear depth.
 	D3D12_CPU_DESCRIPTOR_HANDLE useDepth(ID3D12GraphicsCommandList* list);

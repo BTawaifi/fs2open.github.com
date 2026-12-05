@@ -186,6 +186,7 @@ extern vec3d Shadow_rt_tlas_origin;
 // Converts a true world-space position to TLAS-relative space.
 vec3d shadow_rt_relative(const vec3d& world_pos);
 
+bool shadow_cascade_params_initialized();
 void shadow_cascade_params_init();
 void shadow_cascade_params_shutdown();
 
@@ -232,6 +233,8 @@ bool shadows_cockpit_casts_shadow(const ship_info* sip);
 
 matrix shadows_start_render(matrix *eye_orient, vec3d *eye_pos, fov_t fov, fov_t cockpit_fov, float aspect, const std::optional<SCP_vector<float>>& cascade_distances_override = std::nullopt);
 void shadows_end_render();
+// Use the shared batched caster for an opt-in native menu preview.
+bool shadows_render_native_preview(int model_num, int instance, const matrix* orient, const vec3d* pos, uint64_t flags);
 
 /**
 * Function to call when evaluating whether a shadowmap should be drawn or not when starting a new frame that is rendered with shadows enabled.

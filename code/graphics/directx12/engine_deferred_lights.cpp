@@ -41,13 +41,17 @@ matrix_uniforms makeMatrices(const matrix4& view, const matrix4& projection, vec
 
 } // namespace
 
+bool stockDeferredHasDirectionalLight() noexcept
+{
+	return std::any_of(Lights.begin(), Lights.end(), [](const light& entry) { return entry.type == Light_Type::Directional; });
+}
+
 void drawStockDeferredLights(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const SceneTargets::DeferredLightingViews& target, DeferredAmbientPass& ambient, DeferredDirectionalPass& directional,
-	DeferredPointPass& volume, const matrix4& view, const matrix4& projection, float nearPlane, bool openGlClipDepth)
+	DeferredPointPass& volume, const matrix4& view, const matrix4& projection, float nearPlane, bool openGlClipDepth,
+	const DeferredEnvironment* environment, const DeferredDirectionalShadow* directionalShadow)
 {
-	if (Shadow_quality != ShadowQuality::Disabled) {
-		throw std::logic_error("D3D12 private stock deferred lighting requires shadows disabled");
-	}
+	bool firstDirectional = true;
 	for (const auto& entry : Lights) {
 		switch (entry.type) {
 		case Light_Type::Directional:
@@ -75,7 +79,12 @@ void drawStockDeferredLights(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 			vm_vec_negate(&towardLight);
 			vec3d viewDirection;
 			vm_vec_transform(&viewDirection, &towardLight, &view, false);
-			directional.draw(list, descriptors, upload, target, diffuseColor(entry, profile, cockpit), viewDirection, nearPlane);
+			if (firstDirectional && Shadow_quality != ShadowQuality::Disabled && !directionalShadow) {
+				throw std::logic_error("D3D12 directional light requires its recorded cascades");
+			}
+			directional.draw(list, descriptors, upload, target, diffuseColor(entry, profile, cockpit), viewDirection, nearPlane,
+				firstDirectional ? directionalShadow : nullptr);
+			firstDirectional = false;
 		}
 	}
 
@@ -84,7 +93,7 @@ void drawStockDeferredLights(ID3D12GraphicsCommandList* list, FrameDescriptors& 
 	if (cockpit) {
 		vm_vec_scale(&ambientColor, profile.cockpit_light_intensity_modifier.handle(1.0f));
 	}
-	ambient.draw(list, descriptors, upload, target, ambientColor, nearPlane);
+	ambient.draw(list, descriptors, upload, target, ambientColor, nearPlane, environment);
 
 	for (const auto& entry : Lights) {
 		if (entry.type == Light_Type::Point) {

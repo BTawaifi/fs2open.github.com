@@ -965,8 +965,7 @@ void stars_pre_level_init(bool clear_backgrounds)
 	Dynamic_environment = false;
 	Motion_debris_override = false;
 
-	Env_cubemap_drawn = false;
-	Irr_cubemap_drawn = false;
+	stars_invalidate_environment_map();
 
 	// reset the skybox timestamp, used for animated textures
 	Skybox_timestamp = _timestamp();
@@ -1010,6 +1009,9 @@ static void environment_map_gen()
 		Mission_env_map = -1;
 	}
 
+	if (gr_screen.environment_maps_gpu_only) {
+		gen_flags = (gen_flags & ~BMP_FLAG_RENDER_TARGET_STATIC) | BMP_FLAG_RENDER_TARGET_DYNAMIC;
+	}
 	gr_screen.envmap_render_target = bm_make_render_target(size, size, gen_flags);
 }
 
@@ -1038,6 +1040,9 @@ static void irradiance_map_gen()
 		gen_flags |= BMP_FLAG_RENDER_TARGET_DYNAMIC;
 	}
 
+	if (gr_screen.environment_maps_gpu_only) {
+		gen_flags = (gen_flags & ~BMP_FLAG_RENDER_TARGET_STATIC) | BMP_FLAG_RENDER_TARGET_DYNAMIC;
+	}
 	gr_screen.irrmap_render_target = bm_make_render_target(irr_size, irr_size, gen_flags);
 	IRRMAP = gr_screen.irrmap_render_target;
 }
@@ -3188,9 +3193,11 @@ void stars_pack_backgrounds()
 		}), Backgrounds.end());
 }
 
-static void render_environment(int i, vec3d *eye_pos, matrix *new_orient, fov_t new_zoom)
+static bool render_environment(int i, vec3d *eye_pos, matrix *new_orient, fov_t new_zoom)
 {
-	bm_set_render_target(gr_screen.envmap_render_target, i);
+	if (!bm_set_render_target(gr_screen.envmap_render_target, i) && gr_screen.environment_maps_gpu_only) {
+		return false; // Never clear/draw into an unrelated currently bound target.
+	}
 
 	gr_clear();
 
@@ -3207,6 +3214,7 @@ static void render_environment(int i, vec3d *eye_pos, matrix *new_orient, fov_t 
 
 	gr_end_view_matrix();
 	gr_end_proj_matrix();
+	return true;
 }
 
 void stars_setup_environment_mapping(camid cid) {
@@ -3226,12 +3234,21 @@ void stars_setup_environment_mapping(camid cid) {
 	matrix cam_orient;
 	cid.getCamera()->get_info(&cam_pos, &cam_orient);
 
+	const bool nativeEnv = gr_screen.environment_maps_gpu_only;
+	if (nativeEnv && gr_screen.environment_maps_need_retry) {
+		Env_cubemap_drawn = Irr_cubemap_drawn = false;
+		gr_screen.environment_maps_need_retry = false;
+	}
+	const auto fallback = [] { return Mission_env_map >= 0 ? Mission_env_map : Default_env_map; };
 	bool renderEnv = true;
 
 	// prefer the mission specified envmap over the static-generated envmap, but
 	// the dynamic envmap should always get preference if in a subspace mission
 	if (!Dynamic_environment && Mission_env_map >= 0) {
 		ENVMAP = Mission_env_map;
+		renderEnv = false;
+	} else if (nativeEnv && gr_screen.environment_capture_disabled) {
+		ENVMAP = fallback();
 		renderEnv = false;
 	} else if (gr_screen.envmap_render_target < 0) {
 		if (ENVMAP >= 0) {
@@ -3278,32 +3295,52 @@ void stars_setup_environment_mapping(camid cid) {
 
 		ENVMAP = gr_screen.envmap_render_target;
 
+		bool captured = true;
 		for (int i = 0; i < 6; i++) {
 			memset(&new_orient, 0, sizeof(matrix));
 			new_orient.vec.fvec.a1d[f_dir[i]] = f_val[i];
 			new_orient.vec.uvec.a1d[u_dir[i]] = u_val[i];
 			new_orient.vec.rvec.a1d[r_dir[i]] = r_val[i];
-			render_environment(i, &cam_pos, &new_orient, new_zoom);
+			if (!render_environment(i, &cam_pos, &new_orient, new_zoom)) {
+				captured = false;
+				break;
+			}
 		}
-
-		// we're done, so now reset
-		bm_set_render_target(previous_target);
+		const bool restored = bm_set_render_target(previous_target);
 		g3_set_view_matrix(&cam_pos, &cam_orient, old_zoom);
+		if (nativeEnv && !restored) {
+			throw std::runtime_error("Could not restore the render target after D3D12 environment capture");
+		}
+		if (!captured) {
+			ENVMAP = fallback();
+			Env_cubemap_drawn = Irr_cubemap_drawn = false;
+			if (gr_screen.environment_maps_need_retry) return;
+			gr_screen.environment_capture_disabled = true;
+			mprintf(("D3D12: environment target did not bind; using authored/default sky cube.\n"));
+			renderEnv = false;
+		}
 	}
 	// Draw irr map if we've just updated the envmap 
 	// or otherwise invalidated the irradiance map (i.e. custom/default envmap)
-	if ((!Irr_cubemap_drawn || renderEnv) && (ENVMAP >= 0)) {
+	if ((!Irr_cubemap_drawn || renderEnv) && ENVMAP >= 0 &&
+		(!nativeEnv || gr_screen.environment_irrmap_disabled_source != ENVMAP)) {
 		// Generate irradiance map.
 		if (gr_screen.irrmap_render_target < 0) {
 			irradiance_map_gen();
 			IRRMAP = gr_screen.irrmap_render_target;
 		}
-		gr_screen.gf_calculate_irrmap();
+		if (nativeEnv && gr_screen.irrmap_render_target < 0) {
+			gr_screen.environment_irrmap_disabled_source = ENVMAP;
+			mprintf(("D3D12: could not allocate the irradiance cube; using ambient without IBL.\n"));
+		} else {
+			gr_screen.gf_calculate_irrmap();
+		}
 	}
 
-	if ( !Dynamic_environment ) {
-		Env_cubemap_drawn = true;
-		Irr_cubemap_drawn = true;
+	if (!Dynamic_environment && (!nativeEnv || !gr_screen.environment_maps_need_retry)) {
+		Env_cubemap_drawn = !nativeEnv || !gr_screen.environment_capture_disabled;
+		Irr_cubemap_drawn = !nativeEnv || (ENVMAP >= 0 &&
+			gr_screen.irrmap_render_target >= 0 && gr_screen.environment_irrmap_disabled_source != ENVMAP);
 	}
 }
 void stars_set_dynamic_environment(bool dynamic) {
@@ -3314,4 +3351,9 @@ void stars_invalidate_environment_map() {
 	// This will cause a redraw in the next frame
 	Env_cubemap_drawn = false;
 	Irr_cubemap_drawn = false;
+	if (gr_screen.environment_maps_gpu_only) {
+		gr_screen.environment_maps_need_retry = false;
+		gr_screen.environment_capture_disabled = false;
+		gr_screen.environment_irrmap_disabled_source = -1;
+	}
 }

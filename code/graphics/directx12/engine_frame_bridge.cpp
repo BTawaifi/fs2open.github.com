@@ -3,12 +3,17 @@
 #include "engine_batched_sprites.h"
 #include "engine_direct_lens.h"
 #include "engine_adaptive_lens_map.h"
+#include "engine_shadow_caster.h"
 #include "engine_imgui.h"
 #include "engine_movies.h"
 #include "engine_nanovg.h"
 #include "engine_ordinary_distortion.h"
+#include "engine_shield_impact.h"
+#include "engine_post_effects.h"
 #include "engine_particles.h"
 #include "engine_deferred_models.h"
+#include "engine_decals.h"
+#include "engine_volumetrics.h"
 #include "engine_deferred_lights.h"
 #include "engine_model_transforms.h"
 #include "deferred_ambient_pass.h"
@@ -19,17 +24,31 @@
 
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
+#include "globalincs/systemvars.h"
+#include "lighting/lighting.h"
 #include "graphics/matrix.h"
+#include "globalincs/systemvars.h"
+#include "graphics/shadows.h"
+#include "mod_table/mod_table.h"
 #include "graphics/util/uniform_structs.h"
+#include "mission/missionparse.h"
+#include "nebula/neb.h"
+#include "nebula/volumetrics.h"
 #include "osapi/osapi.h"
 #include "pngutils/pngutils.h"
 #include "render/batching.h"
+#include "ship/alcubierre_render.h"
 
 #include <algorithm>
 #include <exception>
+#include <cstring>
+#include <limits>
 #include <filesystem>
 
 extern float Gr_gamma;
+extern bool gr_htl_projection_matrix_set;
+
+extern float flFrametime;
 
 namespace graphics::directx12 {
 namespace {
@@ -62,6 +81,22 @@ bool nonempty(D3D12_RECT area)
 	return area.left < area.right && area.top < area.bottom;
 }
 
+constexpr LONG nativeLensBandEdge(std::int64_t row, int logicalHeight, UINT nativeHeight)
+{
+	if (row <= 0) {
+		return 0;
+	}
+	if (row >= logicalHeight) {
+		return static_cast<LONG>(nativeHeight);
+	}
+	// Round only internal edges and use the same rule for the two bands
+	// that share an edge. Keep native 2 x 2 derivative quads intact.
+	return static_cast<LONG>((row * nativeHeight / logicalHeight) & ~std::int64_t{1});
+}
+
+static_assert(nativeLensBandEdge(2, 8, 13) == 2 && nativeLensBandEdge(4, 8, 13) == 6 &&
+	nativeLensBandEdge(6, 8, 13) == 8 && nativeLensBandEdge(8, 8, 13) == 13);
+
 float normalized(int value)
 {
 	return std::clamp(value, 0, 255) / 255.0f;
@@ -69,21 +104,175 @@ float normalized(int value)
 
 } // namespace
 
+// Timestamp results are tied to the command list's real submission.
+// Pending query handles own the readback; the frame keeps both GPU objects
+// alive even if a caller deletes all handles before submission.
+class EngineFrameBridge::TimestampQueries {
+public:
+	TimestampQueries(ID3D12Device* device, UINT64 frequency) : _device(device), _frequency(frequency) {}
+
+	int create()
+	{
+		if (_handles.size() >= 4096 || _next == std::numeric_limits<int>::max()) {
+			return -1;
+		}
+		const auto id = _next++;
+		_handles.try_emplace(id);
+		return id;
+	}
+
+	void erase(int id) { _handles.erase(id); }
+
+	bool invalidate(int id)
+	{
+		auto it = _handles.find(id);
+		if (it == _handles.end()) { return false; }
+		it->second = {};
+		return true;
+	}
+
+	void write(int id, const SwapChain::Recording& frame, FrameUpload& upload, SwapChain::Checkpoint checkpoint)
+	{
+		if (!_active || _active->used == Page::Size) {
+			_active = std::make_shared<Page>(_device, upload.ticket(), std::move(checkpoint));
+		}
+		upload.retain(_active->queries.Get());
+		upload.retain(_active->readback.Get());
+		const auto index = _active->used++;
+		frame.commands->EndQuery(_active->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
+		frame.commands->ResolveQueryData(_active->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index, 1,
+			_active->readback.Get(), index * sizeof(UINT64));
+		_handles.at(id) = {_active, index};
+	}
+
+	bool available(int id) const
+	{
+		const auto it = _handles.find(id);
+		return it == _handles.end() || !it->second.page ||
+			it->second.page->ticket->state == FrameUpload::SubmissionState::Discarded ||
+			(it->second.page->ticket->state == FrameUpload::SubmissionState::Submitted &&
+				it->second.page->checkpoint.wait(0));
+	}
+
+	std::uint64_t read(int id) const
+	{
+		const auto it = _handles.find(id);
+		if (it == _handles.end() || !it->second.page ||
+			it->second.page->ticket->state != FrameUpload::SubmissionState::Submitted || !available(id)) {
+			return 0;
+		}
+		const auto& sample = it->second;
+		const SIZE_T offset = sample.index * sizeof(UINT64);
+		const D3D12_RANGE range{offset, offset + sizeof(UINT64)};
+		const D3D12_RANGE noWrites{0, 0};
+		void* pixels = nullptr;
+		check(sample.page->readback->Map(0, &range, &pixels), "Map D3D12 timestamp result");
+		UINT64 ticks = 0;
+		std::memcpy(&ticks, static_cast<const std::uint8_t*>(pixels) + offset, sizeof(ticks));
+		sample.page->readback->Unmap(0, &noWrites);
+		const auto ns = static_cast<long double>(ticks) * 1'000'000'000.0L / _frequency;
+		return ns >= static_cast<long double>(std::numeric_limits<UINT64>::max())
+			? std::numeric_limits<UINT64>::max() : static_cast<UINT64>(ns);
+	}
+
+	void endRecording() noexcept { _active.reset(); }
+
+private:
+	struct Page {
+		static constexpr UINT Size = 256;
+		Page(ID3D12Device* device, std::shared_ptr<const FrameUpload::Ticket> submission, SwapChain::Checkpoint fence)
+			: ticket(std::move(submission)), checkpoint(std::move(fence))
+		{
+			D3D12_QUERY_HEAP_DESC queryDesc{};
+			queryDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+			queryDesc.Count = Size;
+			check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)), "Create D3D12 timestamp heap");
+			D3D12_HEAP_PROPERTIES heap{};
+			heap.Type = D3D12_HEAP_TYPE_READBACK;
+			heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+			D3D12_RESOURCE_DESC resource{};
+			resource.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			resource.Width = Size * sizeof(UINT64);
+			resource.Height = resource.DepthOrArraySize = resource.MipLevels = 1;
+			resource.SampleDesc.Count = 1;
+			resource.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_COPY_DEST,
+				nullptr, IID_PPV_ARGS(&readback)), "Create D3D12 timestamp readback page");
+		}
+		std::shared_ptr<const FrameUpload::Ticket> ticket;
+		SwapChain::Checkpoint checkpoint;
+		Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
+		Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+		UINT used = 0;
+	};
+	struct Sample {
+		std::shared_ptr<Page> page;
+		UINT index = 0;
+	};
+	ID3D12Device* const _device;
+	const UINT64 _frequency;
+	int _next = 0;
+	std::shared_ptr<Page> _active;
+	std::unordered_map<int, Sample> _handles;
+};
+
 EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options)
 	: _dispatch(dispatch), _options(std::move(options)), _viewport(window, _options.warp, _options.debug)
 {
 	const auto device = _viewport.device().gpu.Get();
+	if (_options.stockDesktopProfile) {
+		// The DDS header policy is stable from bitmap-manager init to
+		// teardown. Generic fixture profiles retain their existing policy.
+		_desktopDds = EngineBitmaps::queryDdsCapabilities(device);
+	}
 	const auto primitive = requireShader(StockShader::DefaultMaterial);
 	_primitives = std::make_unique<EnginePrimitives>(device, primitive.vertex, primitive.pixel,
 		[this](bool needsDepthStencil) { return primitiveTarget(needsDepthStencil); });
+	_shieldImpact = std::make_unique<EngineShieldImpact>(device, _primitives->buffers(), _primitives->bitmaps());
 	_batchedSprites = std::make_unique<EngineBatchedSprites>(device, _primitives->buffers(), _primitives->bitmaps());
 	_rocketUI = std::make_unique<EngineRocketUI>(device, _primitives->buffers(), _primitives->bitmaps());
 	_nanoVG = std::make_unique<EngineNanoVG>(device, _primitives->buffers(), _primitives->uniforms(), _primitives->bitmaps());
 	_movies = std::make_unique<EngineMovies>(device, _primitives->buffers(), _primitives->bitmaps());
+	_modelTransforms = std::make_unique<EngineModelTransforms>();
+	if (_options.stockDeferredDirectionalCsm &&
+		(!_options.stockShadowCaster || !_options.stockSceneDeferredLights || !_options.deferredAmbient)) {
+		throw std::invalid_argument("Private directional CSM needs stock caster and deferred scene lighting");
+	}
+	if (_options.stockForwardCsm) {
+		if (!_options.stockShadowCaster) {
+			throw std::invalid_argument("Private forward CSM needs the stock cascade producer");
+		}
+		requireShader(StockShader::ForwardDynamicCsm);
+		requireShader(StockShader::ForwardDynamicCsmBatched);
+	}
+	if (_options.stockShadowCaster) {
+		_shadowCaster = std::make_unique<EngineShadowCaster>(device, _primitives->buffers(),
+			_primitives->uniforms(), *_modelTransforms);
+	}
+	if (_options.stockDeferredDirectionalCsm) {
+		requireShader(StockShader::DeferredDirectionalCsm);
+	}
 	_models = std::make_unique<EngineForwardModels>(device, _primitives->buffers(), _primitives->uniforms(),
 		_primitives->bitmaps(), modelShader(StockShader::ForwardDiffuse), modelShader(StockShader::ForwardDiffuseHdr),
 		modelShader(StockShader::ForwardLit), modelShader(StockShader::ForwardLitHdr),
-		[this] { return modelTarget(); });
+		[this] { return modelTarget(); }, _modelTransforms.get(), [this]() -> std::optional<ForwardModel::SceneSample> {
+			if (_phase != Phase::Scene || _bitmapTarget || _fogOverride) {
+				return std::nullopt; // Defined transparent-black model-effect fallback outside the world.
+			}
+			if (_deferredGeometry || _deferredLightViews || _shadowWriting) {
+				throw std::logic_error("D3D12 cloak cannot sample unresolved world geometry");
+			}
+			if (const auto source = _viewport.modelEffectSnapshot()) {
+				return ForwardModel::SceneSample{source->image, source->view};
+			}
+			return std::nullopt;
+		});
+	if (_options.tablePostEffects) {
+		const auto shaders = requireShader(StockShader::TablePostEffects);
+		_tableEffectsPass = std::make_unique<FullscreenPass>(device, CompositionTarget::Format,
+			sizeof(EnginePostEffects::Payload), shaders.vertex, shaders.pixel);
+		_tableEffects = std::make_unique<EnginePostEffects>(static_cast<bool>(_options.bloomIntensity));
+	}
 	if (_options.directLens) {
 		_directLens = std::make_unique<EngineDirectLens>(device, _primitives->buffers(), _primitives->bitmaps());
 	}
@@ -97,8 +286,18 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		if (!_adaptiveLensMap) {
 			throw std::invalid_argument("D3D12 exact lens entry needs the private transport map");
 		}
-		_adaptiveEntryMap = std::make_unique<EngineAdaptiveLensMap>(device, _primitives->buffers(),
-			EngineAdaptiveLensMap::Kind::EntryDepth);
+		if (_options.sharedAlcubierreLayers) {
+			for (auto& entry : _nativeEntries) {
+				entry = std::make_unique<EngineAdaptiveLensMap>(device, _primitives->buffers(),
+					EngineAdaptiveLensMap::Kind::EntryDepth);
+			}
+		} else {
+			_adaptiveEntryMap = std::make_unique<EngineAdaptiveLensMap>(device, _primitives->buffers(),
+				EngineAdaptiveLensMap::Kind::EntryDepth);
+		}
+	}
+	if (_options.sharedAlcubierreLayers && !_options.adaptiveExactEntry) {
+		throw std::invalid_argument("D3D12 shared lens layering needs native entry maps");
 	}
 	if (_options.ordinaryDistortion) {
 		_ordinaryDistortion = std::make_unique<EngineOrdinaryDistortion>(device, _primitives->buffers(), _primitives->bitmaps());
@@ -109,16 +308,32 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 	if (_options.softParticles) {
 		_particles = std::make_unique<EngineParticles>(device, _primitives->buffers(), _primitives->bitmaps());
 	}
+	if (_options.stockEnvironmentLighting && (!_options.stockSceneDeferredLights || !_options.deferredAmbient)) {
+		throw std::invalid_argument("D3D12 environment lighting requires the stock deferred path");
+	}
 	if (_options.deferredAmbient) {
-		_modelTransforms = std::make_unique<EngineModelTransforms>();
 		_deferredModels = std::make_unique<EngineDeferredModels>(device, _primitives->buffers(),
 			_primitives->uniforms(), _primitives->bitmaps(), *_modelTransforms);
+		_decals = std::make_unique<EngineDecals>(device, _primitives->buffers(), _primitives->uniforms(), _primitives->bitmaps());
 		_deferredAmbient = std::make_unique<DeferredAmbientPass>(device);
+		if (_options.stockVolumetricNebula) {
+			_volumetrics = std::make_unique<EngineVolumetrics>(device);
+		}
+		if (_options.stockEnvironmentLighting) {
+			requireShader(StockShader::Irradiance);
+			_deferredEnvironmentAmbient = std::make_unique<DeferredAmbientPass>(device, true);
+		}
 		if (_options.stockSceneDeferredLights || _options.deferredPointLights || _options.deferredConeLights || _options.deferredTubeLights) {
 			_deferredPoint = std::make_unique<DeferredPointPass>(device);
 		}
 		if (_options.stockSceneDeferredLights || _options.deferredDirectionalLights) {
 			_deferredDirectional = std::make_unique<DeferredDirectionalPass>(device);
+		}
+	}
+	if (_options.timestamps) {
+		UINT64 frequency = 0;
+		if (SUCCEEDED(_viewport.device().graphicsQueue->GetTimestampFrequency(&frequency)) && frequency != 0) {
+			_queries = std::make_unique<TimestampQueries>(device, frequency);
 		}
 	}
 	const auto copy = requireShader(StockShader::SceneCopy);
@@ -139,10 +354,17 @@ EngineFrameBridge::~EngineFrameBridge()
 	try {
 		discardFrame();
 	} catch (...) {
-		// A removed device can reject closing the command list. Viewport
-		// destruction still owns queue retirement.
+		// A removed device can reject closing the command list.
+	}
+	try { drain(); } catch (...) {
+		// Continue CPU teardown after device removal.
 	}
 	restoreCallbacks();
+}
+
+void EngineFrameBridge::drain()
+{
+	_viewport.drain();
 }
 
 void EngineFrameBridge::restoreCallbacks() noexcept
@@ -165,12 +387,25 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_sync_fence);
 	remember(_dispatch.gf_sync_wait);
 	remember(_dispatch.gf_sync_delete);
+	remember(_dispatch.gf_create_query_object);
+	remember(_dispatch.gf_query_value);
+	remember(_dispatch.gf_query_value_available);
+	remember(_dispatch.gf_get_query_value);
+	remember(_dispatch.gf_delete_query_object);
 	remember(_dispatch.gf_bm_init);
 	remember(_dispatch.gf_bm_create);
 	remember(_dispatch.gf_bm_data);
 	remember(_dispatch.gf_bm_free_data);
 	remember(_dispatch.gf_bm_make_render_target);
 	remember(_dispatch.gf_bm_set_render_target);
+	remember(_dispatch.gf_calculate_irrmap);
+	remember(_dispatch.environment_maps_gpu_only);
+	remember(_dispatch.environment_maps_need_retry);
+	remember(_dispatch.environment_capture_disabled);
+	remember(_dispatch.environment_irrmap_disabled_source);
+	remember(_dispatch.gf_get_bitmap_from_texture);
+	remember(_dispatch.gf_post_process_save_zbuffer);
+	remember(_dispatch.gf_post_process_restore_zbuffer);
 	remember(_dispatch.gf_update_texture);
 	remember(_dispatch.gf_bm_page_in_start);
 	remember(_dispatch.gf_bm_page_in_end);
@@ -183,12 +418,25 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_render_nanovg);
 	remember(_dispatch.gf_render_movie);
 	remember(_dispatch.gf_render_model);
+	remember(_dispatch.gf_render_shield_impact);
+	remember(_dispatch.gf_post_process_set_effect);
+	remember(_dispatch.gf_post_process_set_defaults);
+	remember(_dispatch.gf_override_fog);
+	remember(_dispatch.gf_start_decal_pass);
+	remember(_dispatch.gf_projected_decals_capable);
+	remember(_dispatch.gf_stop_decal_pass);
+	remember(_dispatch.gf_render_decals);
 	remember(_dispatch.gf_deferred_lighting_begin);
+	remember(_dispatch.gf_deferred_lighting_msaa);
 	remember(_dispatch.gf_deferred_lighting_end);
 	remember(_dispatch.gf_deferred_lighting_finish);
 	remember(_dispatch.gf_update_transform_buffer);
 	remember(_dispatch.gf_render_primitives_distortion);
 	remember(_dispatch.gf_render_primitives_particle);
+	remember(_dispatch.gf_render_shadow_draw);
+	remember(_dispatch.gf_shadow_map_start);
+	remember(_dispatch.gf_shadow_map_end);
+	remember(_dispatch.gf_shadow_preview_end);
 	remember(_dispatch.gf_save_screen);
 	remember(_dispatch.gf_restore_screen);
 	remember(_dispatch.gf_free_screen);
@@ -197,10 +445,14 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_setup_frame);
 	remember(_dispatch.gf_flip);
 	remember(_dispatch.gf_print_screen);
+	remember(_dispatch.gf_blob_screen);
+	remember(_dispatch.gf_get_region);
 	remember(_dispatch.gf_scene_texture_begin);
 	remember(_dispatch.gf_scene_texture_end);
 	remember(_dispatch.gf_copy_effect_texture);
 	remember(_dispatch.gf_alcubierre_lens_support);
+	remember(_dispatch.gf_stock_distortion_ready);
+	remember(_dispatch.gf_alcubierre_prepare_entry);
 	remember(_dispatch.gf_set_clear_color);
 	remember(_dispatch.gf_clear);
 	remember(_dispatch.gf_clear_states);
@@ -224,10 +476,84 @@ void EngineFrameBridge::install()
 	// previews. The scene can temporarily advertise HDR to the model packer.
 	_restore.emplace_back([hdr = High_dynamic_range] { High_dynamic_range = hdr; });
 	High_dynamic_range = false;
+	_restore.emplace_back([deferred = Deferred_lighting] { Deferred_lighting = deferred; });
+	Deferred_lighting = false;
 	_primitives->install(_dispatch);
+	// The normal mission loader resets effects even with no table manager.
+	_dispatch.gf_post_process_set_effect = [this](const char* name, int value, const vec3d* rgb) {
+		if (_tableEffects) {
+			_tableEffects->setEffect(name, value, rgb);
+		}
+	};
+	_dispatch.gf_post_process_set_defaults = [this] {
+		if (_tableEffects) {
+			_tableEffects->setDefaults();
+		}
+	};
 	_models->install(_dispatch);
+	_dispatch.gf_override_fog = [this](bool suppress) { _fogOverride = suppress; };
+	if (_shadowCaster) {
+		_dispatch.gf_shadow_map_start = [this](matrix4* view, const matrix* light, vec3d* eye, bool first) {
+			beginSharedShadowCast(view, light, eye, first);
+		};
+		_dispatch.gf_shadow_map_end = [this] { finishSharedShadowCast(); };
+		_dispatch.gf_shadow_preview_end = [this] { _previewShadowReceivable = false; };
+		_dispatch.gf_render_shadow_draw = [this](gr_buffer_handle data, std::size_t offset, std::size_t bytes,
+			vertex_buffer* mesh, indexed_vertex_source* source, std::size_t group) {
+			if (_shadowViewState && _skipped) {
+				return;
+			}
+			if (!_shadowWriting || !mesh || !source) {
+				throw std::logic_error("D3D12 stock cascade draw lacks its native caster scope");
+			}
+			// Native Default follows stock GL light-space Z, independently
+			// of the fixture camera's configured clip convention.
+			const bool gl = _shadowViewState || _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL;
+			_shadowCaster->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+				*_shadowTargets, gl, data, offset, bytes, *mesh, *source, group);
+		};
+	}
+	_dispatch.gf_render_shield_impact = [this](shield_material* material, primitive_type type, vertex_layout* layout,
+		gr_buffer_handle buffer, int count) {
+		if (!count || _skipped) {
+			return;
+		}
+		if (!material || !layout || _phase != Phase::Scene || _deferredGeometry || _bitmapTarget ||
+			!_primitives->colorWritesEnabled() || _primitives->stencilMode() != GR_STENCIL_NONE) {
+			throw std::logic_error("Native shield impact needs the active stock forward scene target");
+		}
+		if (const auto frame = primitiveTarget(true)) {
+			_shieldImpact->draw(*frame, *material, type, *layout, buffer, count);
+		}
+	};
+	_dispatch.gf_update_transform_buffer = [this](void* data, std::size_t bytes) {
+		_modelTransforms->update(data, bytes);
+	};
 	if (_deferredAmbient && _deferredModels) {
 		installDeferred();
+	}
+	if (_options.stockEnvironmentLighting) {
+		_dispatch.environment_maps_gpu_only = true;
+		_dispatch.environment_maps_need_retry = false;
+		_dispatch.environment_capture_disabled = false;
+		_dispatch.environment_irrmap_disabled_source = -1;
+		_dispatch.gf_calculate_irrmap = [this] {
+			if (ENVMAP < 0 || _dispatch.irrmap_render_target < 0) { return; }
+			if (!acquire()) {
+				_dispatch.environment_maps_need_retry = true;
+				return;
+			}
+			if (_phase != Phase::Ready || _bitmapTarget) {
+				throw std::logic_error("D3D12 irradiance generation must precede scene rendering");
+			}
+			auto& bitmaps = _primitives->bitmaps();
+			if (bitmaps.generateIrradiance(ENVMAP, _dispatch.irrmap_render_target, *_viewport.activeFrame(),
+				_viewport.transientDescriptors(), _viewport.transientUpload())) {
+				_environmentWorkRecorded = true;
+			} else {
+				_dispatch.environment_irrmap_disabled_source = ENVMAP;
+			}
+		};
 	}
 	_dispatch.gf_bm_page_in_start = [this] { _primitives->bitmaps().beginPreload(_viewport.device().graphicsQueue.Get()); };
 	_dispatch.gf_bm_page_in_end = [this] { _primitives->bitmaps().endPreload(); };
@@ -246,16 +572,9 @@ void EngineFrameBridge::install()
 		const auto draw = primitiveTarget(stencil != GR_STENCIL_NONE || material->is_stencil_enabled() ||
 			material->get_depth_mode() != ZBUFFER_TYPE_NONE);
 		if (draw) {
-			if (material->get_layer_filter() && material->get_layer_map() == EngineBatchedSprites::CurrentPrivateEntry &&
-				_phase == Phase::Scene && !_bitmapTarget && _entryReady &&
-				_adaptiveEntryMap && _adaptiveBubble) {
-				const EngineBatchedSprites::EntryLayer layer{*_adaptiveEntryMap, *_adaptiveBubble};
-				_batchedSprites->draw(*draw, *material, type, *layout, first, count, buffer,
-					stencil, _primitives->colorWritesEnabled(), &layer);
-				return;
-			}
+			const auto entry = material->get_layer_filter() ? nativeEntryLayer(material->get_layer_map()) : std::nullopt;
 			_batchedSprites->draw(*draw, *material, type, *layout, first, count, buffer,
-				stencil, _primitives->colorWritesEnabled());
+				stencil, _primitives->colorWritesEnabled(), entry ? &*entry : nullptr);
 		}
 	};
 	_dispatch.gf_render_rocket_primitives = [this](interface_material* material, primitive_type type,
@@ -313,7 +632,34 @@ void EngineFrameBridge::install()
 		return !token || (it != _syncs.end() && it->second->wait(timeoutNs));
 	};
 	_dispatch.gf_sync_delete = [this](gr_sync token) { _syncs.erase(token); };
+	if (_queries) {
+		_dispatch.gf_create_query_object = [this] { return _queries->create(); };
+		_dispatch.gf_query_value = [this](int id, QueryType type) {
+			if (_queries->invalidate(id) && type == QueryType::Timestamp && acquire()) {
+				_queries->write(id, *_viewport.activeFrame(), _viewport.transientUpload(), _viewport.synchronizationPoint());
+			}
+		};
+		_dispatch.gf_query_value_available = [this](int id) { return _queries->available(id); };
+		_dispatch.gf_get_query_value = [this](int id) { return _queries->read(id); };
+		_dispatch.gf_delete_query_object = [this](int id) { _queries->erase(id); };
+	}
 	_dispatch.gf_bm_set_render_target = [this](int handle, int face) { return setBitmapTarget(handle, face); };
+	_dispatch.gf_post_process_save_zbuffer = [this] {
+		if (_phase == Phase::Scene && !_bitmapTarget && !_skipped) {
+			_viewport.beginCockpitDepth();
+			// Preserve the stock save-depth contract without clearing the
+			// world attachment that must be restored afterward.
+			gr_zbuffering = gr_global_zbuffering = true;
+			gr_zbuffering_mode = GR_ZBUFF_FULL;
+		} else {
+			clearDepth(true);
+		}
+	};
+	_dispatch.gf_post_process_restore_zbuffer = [this] {
+		if (_phase == Phase::Scene && !_bitmapTarget && !_skipped && _viewport.cockpitDepthActive()) {
+			_viewport.endCockpitDepth();
+		}
+	};
 	// Shared debug scopes can span lazy acquisition and multiple native passes.
 	if (_options.debug) {
 		_debugGroups = std::make_unique<EngineDebugGroups>();
@@ -325,6 +671,10 @@ void EngineFrameBridge::install()
 	}
 	_dispatch.gf_setup_frame = [this] { setupFrame(); };
 	_dispatch.gf_flip = [this] { flip(); };
+	_dispatch.gf_blob_screen = [this] { return blobScreen(); };
+	_dispatch.gf_get_region = [this](int front, int width, int height, ubyte* data) {
+		getScreenRegion(front, width, height, data);
+	};
 	_dispatch.gf_save_screen = [this] {
 		if (_savedComposition && _savedComposition->discarded()) {
 			_savedComposition.reset();
@@ -384,10 +734,23 @@ void EngineFrameBridge::install()
 			_viewport.captureEffectSnapshot(batching_warp_bubbles_queued(), mode == EffectSnapshotMode::LensRefresh);
 		}
 	};
-	_dispatch.gf_alcubierre_lens_support = [this] {
-		return _directLens && _phase == Phase::Scene && !_skipped && !_bitmapTarget
-			? AlcubierreLensSupport::DirectOnly : AlcubierreLensSupport::Unavailable;
+	_dispatch.gf_stock_distortion_ready = [this] {
+		return _ordinaryDistortion && _phase == Phase::Scene && !_skipped && !_bitmapTarget;
 	};
+	_dispatch.gf_alcubierre_lens_support = [this] {
+		// Bubbles and sprites are queued even during deferred geometry.
+		// Native map writes are gated separately on forward scene outputs.
+		if (!_directLens || _phase != Phase::Scene || _skipped || _bitmapTarget) {
+			return AlcubierreLensSupport::Unavailable;
+		}
+		return _options.sharedAlcubierreLayers ? AlcubierreLensSupport::NativeLayered : AlcubierreLensSupport::DirectOnly;
+	};
+	if (_options.sharedAlcubierreLayers) {
+		_dispatch.gf_alcubierre_prepare_entry = [this](int slot, distortion_material* material, vertex_layout* layout,
+			gr_buffer_handle buffer) {
+			return material && layout && prepareNativeEntry(slot, *material, *layout, buffer);
+		};
+	}
 	if (_directLens || _ordinaryDistortion) {
 		_dispatch.gf_render_primitives_distortion = [this](distortion_material* material, primitive_type type,
 			vertex_layout* layout, int first, int count, gr_buffer_handle buffer) {
@@ -405,19 +768,37 @@ void EngineFrameBridge::install()
 				_primitives->stencilMode() != GR_STENCIL_NONE || !_primitives->colorWritesEnabled()) {
 				throw std::logic_error("D3D12 development direct lens requires a captured full scene");
 			}
-			const auto scissor = clip(views->width, views->height);
+			auto scissor = clip(views->width, views->height);
 			const bool glClip = _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL;
 			if (material->get_warp_bubble() && _directLens) {
-				if (_adaptiveLensMap && material->get_lens_pass() == 0) {
-					const auto divisor = _options.adaptiveLensMapDivisor;
+				if (_dispatch.max_h > 0 && views->height != static_cast<UINT>(_dispatch.max_h) &&
+					_dispatch.clip_height > 0 && scissor.left == 0 && scissor.right == static_cast<LONG>(views->width)) {
+					// The shared batcher submits full-width horizontal bands.
+					// Unlike the conservative UI scissor, they must form a partition:
+					// scaling top down and bottom up would blend shared rows twice.
+					const auto top = static_cast<std::int64_t>(_dispatch.offset_y) + _dispatch.clip_top;
+					scissor.top = nativeLensBandEdge(top, _dispatch.max_h, views->height);
+					scissor.bottom = nativeLensBandEdge(top + _dispatch.clip_height, _dispatch.max_h, views->height);
+				}
+				const auto* sharedEntry = _options.sharedAlcubierreLayers ? nativeEntryFor(material->get_warp_bubble()) : nullptr;
+				auto matchedMaterial = *material;
+				if (sharedEntry) {
+					// The entry map is full effort; do not shorten just the
+					// optical trace, including when transport creation fails.
+					matchedMaterial.set_lens_effort(0);
+				}
+				if (_adaptiveLensMap && material->get_lens_pass() == 0 &&
+					(!_options.sharedAlcubierreLayers || alcubierre_lens_config().mode == 3)) {
+					const auto divisor = _options.sharedAlcubierreLayers
+						? static_cast<unsigned>(alcubierre_lens_config().map_divisor) : _options.adaptiveLensMapDivisor;
 					const int width = static_cast<int>((views->width + divisor - 1) / divisor);
 					const int height = static_cast<int>((views->height + divisor - 1) / divisor);
 					if (_adaptiveBubble != material->get_warp_bubble()) {
 						_adaptiveBubble = material->get_warp_bubble();
 						_adaptiveReady = false;
 						_entryReady = false;
-						auto writer = *material;
-						writer.set_lens_pass(1, width, height);
+						auto writer = matchedMaterial;
+						writer.set_lens_pass(1, width, height, material->get_lens_tolerance());
 						writer.set_blend_mode(ALPHA_BLEND_NONE);
 						writer.set_depth_mode(ZBUFFER_TYPE_NONE);
 						try {
@@ -443,16 +824,17 @@ void EngineFrameBridge::install()
 						}
 					}
 					if (_adaptiveReady) {
-						auto resolve = *material;
-						resolve.set_lens_pass(_entryReady ? 4 : 2, width, height);
+						const auto* entry = sharedEntry ? sharedEntry : (_entryReady ? _adaptiveEntryMap.get() : nullptr);
+						auto resolve = matchedMaterial;
+						resolve.set_lens_pass(entry ? 4 : 2, width, height, material->get_lens_tolerance());
 						_directLens->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
 							*views, scissor, glClip, *snapshot, resolve, type, *layout, first, count, buffer,
-							ENVMAP > 0 ? ENVMAP : -1, _adaptiveLensMap.get(), _entryReady ? _adaptiveEntryMap.get() : nullptr);
+							ENVMAP > 0 ? ENVMAP : -1, _adaptiveLensMap.get(), entry);
 						return;
 					}
 				}
 				_directLens->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
-					*views, scissor, glClip, *snapshot, *material, type, *layout, first, count, buffer, ENVMAP > 0 ? ENVMAP : -1);
+					*views, scissor, glClip, *snapshot, matchedMaterial, type, *layout, first, count, buffer, ENVMAP > 0 ? ENVMAP : -1);
 			} else if (!material->get_warp_bubble() && _ordinaryDistortion) {
 				_ordinaryDistortion->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
 					*views, scissor, glClip, *snapshot, *material, type, *layout, first, count, buffer);
@@ -486,12 +868,13 @@ void EngineFrameBridge::install()
 				throw std::logic_error("D3D12 soft particle draw requires a full active scene");
 			}
 			const auto views = _viewport.activeSceneGeometry().value();
-			const auto sampled = _viewport.beginParticleDepth();
+			const auto entry = material->get_layer_filter() ? nativeEntryLayer(material->get_layer_map()) : std::nullopt;
+			const auto sampled = _viewport.beginParticleDepth(!gr_scene_depth_has_forward_hulls);
 			try {
 				_particles->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
 					views, clip(views.width, views.height),
 					_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL, _sceneTone.has_value(),
-					sampled, *material, type, *layout, first, count, buffer);
+					sampled, *material, type, *layout, first, count, buffer, entry ? &*entry : nullptr);
 			} catch (...) {
 				_viewport.endParticleDepth();
 				throw;
@@ -564,10 +947,54 @@ void EngineFrameBridge::setupFrame() const
 
 void EngineFrameBridge::installDeferred()
 {
-	_dispatch.gf_update_transform_buffer = [this](void* data, std::size_t bytes) {
-		_modelTransforms->update(data, bytes);
+	// Native projected decals do not imply general instancing/independent blend.
+	_dispatch.gf_projected_decals_capable = [this] {
+		return _decals && _options.stockSceneDeferredLights && light_deferred_enabled() &&
+			(_phase != Phase::Scene || _sceneTone.has_value());
 	};
-	_dispatch.gf_deferred_lighting_begin = [this](bool clearNonColor) {
+	_dispatch.gf_start_decal_pass = [this] {
+		if (!_deferredGeometry || _drawingDecals || _phase != Phase::Scene || _bitmapTarget) {
+			throw std::logic_error("D3D12 projected decals require active G-buffer geometry");
+		}
+		if (!_skipped) {
+			_viewport.beginDecals();
+		}
+		_drawingDecals = true;
+	};
+	_dispatch.gf_stop_decal_pass = [this] {
+		if (!_drawingDecals) {
+			throw std::logic_error("D3D12 projected decals have no open pass");
+		}
+		if (!_skipped) {
+			_viewport.endDecals();
+		}
+		_drawingDecals = false;
+	};
+	_dispatch.gf_render_decals = [this](decal_material* material, primitive_type type, vertex_layout* layout,
+		int indices, const indexed_vertex_source& source, const gr_buffer_handle& instances, int count) {
+		if (_skipped || !count) {
+			return;
+		}
+		const std::array<int, 4> full{0, 0, _dispatch.max_w, _dispatch.max_h};
+		if (!_drawingDecals || !material || !layout || (_viewportRegion && *_viewportRegion != full)) {
+			throw std::logic_error("D3D12 projected decals require the full native G-buffer");
+		}
+		const auto views = _viewport.decalViews();
+		_decals->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+			views, clip(views.width, views.height), _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL,
+			*material, type, *layout, indices, source, instances, count);
+	};
+	const auto stockDeferredDisabled = [this] {
+		return _options.stockSceneDeferredLights &&
+			(!light_deferred_enabled() || (!_skipped && !_sceneTone));
+	};
+	_dispatch.gf_deferred_lighting_begin = [this, stockDeferredDisabled](bool clearNonColor) {
+		if (_shadowWriting || _shadowViewState) {
+			throw std::logic_error("Cannot begin deferred geometry during the native shadow caster scope");
+		}
+		if (stockDeferredDisabled()) {
+			return;
+		}
 		if (_phase != Phase::Scene || _bitmapTarget || (!_skipped && !_sceneTone) || _deferredGeometry || _deferredLightViews) {
 			throw std::logic_error("D3D12 private deferred geometry requires a fresh HDR scene");
 		}
@@ -575,8 +1002,20 @@ void EngineFrameBridge::installDeferred()
 			_viewport.beginDeferredGeometry(clearNonColor);
 		}
 		_deferredGeometry = true;
+		Deferred_lighting = true; // Stock model setup reads this while packing material uniforms.
 	};
-	_dispatch.gf_deferred_lighting_end = [this] {
+	_dispatch.gf_deferred_lighting_msaa = [this, stockDeferredDisabled] {
+		if (!_deferredGeometry && stockDeferredDisabled()) {
+			return;
+		}
+		if (!_deferredGeometry || Cmdline_msaa_enabled > 0) {
+			throw std::logic_error("D3D12 deferred resolve requires an active single-sample G-buffer");
+		}
+	};
+	_dispatch.gf_deferred_lighting_end = [this, stockDeferredDisabled] {
+		if (!_deferredGeometry && stockDeferredDisabled()) {
+			return;
+		}
 		if (!_deferredGeometry) {
 			throw std::logic_error("D3D12 private deferred geometry is not active");
 		}
@@ -584,20 +1023,47 @@ void EngineFrameBridge::installDeferred()
 			_deferredLightViews = _viewport.beginDeferredLighting();
 		}
 		_deferredGeometry = false;
+		Deferred_lighting = false;
 	};
-	_dispatch.gf_deferred_lighting_finish = [this] {
-		if (_skipped) {
+	_dispatch.gf_deferred_lighting_finish = [this, stockDeferredDisabled] {
+		if (_skipped || (!_deferredLightViews && stockDeferredDisabled())) {
 			return;
 		}
 		if (!_deferredLightViews) {
 			throw std::logic_error("D3D12 private deferred lighting has no G-buffer inputs");
 		}
 		if (_options.stockSceneDeferredLights) {
-			drawStockDeferredLights(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
-				_viewport.transientUpload(), *_deferredLightViews, *_deferredAmbient, *_deferredDirectional,
-				*_deferredPoint, gr_view_matrix, gr_projection_matrix, gr_near_plane,
-				_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL);
-			_viewport.finishDeferredLighting();
+			auto& bitmaps = _primitives->bitmaps();
+			auto& upload = _viewport.transientUpload();
+			const auto& frame = *_viewport.activeFrame();
+			std::optional<DeferredEnvironment> environment;
+			if (_deferredEnvironmentAmbient && _dispatch.environment_irrmap_disabled_source != ENVMAP &&
+				bitmaps.hasIrradiance(ENVMAP, _dispatch.irrmap_render_target, upload)) {
+				const auto& reflection = bitmaps.resolveCube(ENVMAP, frame, upload);
+				const auto& irr = bitmaps.resolveCube(_dispatch.irrmap_render_target, frame, upload);
+				environment.emplace(DeferredEnvironment{{reflection.resource(), reflection.describeCube()},
+					{irr.resource(), irr.describeCube()}, gr_env_texture_matrix});
+			}
+			std::optional<DeferredDirectionalShadow> shadow;
+			if (_options.stockDeferredDirectionalCsm && Shadow_quality != ShadowQuality::Disabled &&
+				stockDeferredHasDirectionalLight()) {
+				const auto depth = stockShadowDepth();
+				if (!depth || shadows_use_raytracing()) {
+					throw std::logic_error("D3D12 directional CSM requires the current raster cascade lease");
+				}
+				shadow_cascade_params_bind_deferred();
+				const auto bytes = DeferredDirectionalShadow::stockParameterBytes(depth->view.Texture2DArray.ArraySize);
+				const auto payload = _primitives->uniforms().constants(uniform_block_type::ShadowCascadeParams, upload, bytes);
+				graphics::deferred_global_data global{};
+				shadows_fill_deferred_global_data(global);
+				shadow = DeferredDirectionalShadow::fromStock(*depth, global.inv_view_matrix, payload.cpu, bytes, true);
+			}
+			drawStockDeferredLights(frame.commands, _viewport.transientDescriptors(),
+				upload, *_deferredLightViews, environment ? *_deferredEnvironmentAmbient : *_deferredAmbient,
+				*_deferredDirectional, *_deferredPoint, gr_view_matrix, gr_projection_matrix, gr_near_plane,
+				_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL,
+				environment ? &*environment : nullptr, shadow ? &*shadow : nullptr);
+			finishDeferredScene();
 			_deferredLightViews.reset();
 			return;
 		}
@@ -637,7 +1103,7 @@ void EngineFrameBridge::installDeferred()
 					_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL);
 			}
 		}
-		_viewport.finishDeferredLighting();
+		finishDeferredScene();
 		_deferredLightViews.reset();
 	};
 	auto forward = _dispatch.gf_render_model;
@@ -660,9 +1126,64 @@ void EngineFrameBridge::installDeferred()
 		if (vp && nonempty(area)) {
 			_deferredModels->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
 				views, *vp, area, _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL,
-				_options.modelFrontCounterClockwise, *material, *source, *mesh, group);
+				_options.modelFrontCounterClockwise, *material, *source, *mesh, group, _options.stockDeferredDirectionalCsm);
 		}
 	};
+}
+
+void EngineFrameBridge::finishDeferredScene()
+{
+	if (_fogOverride) {
+		_viewport.finishDeferredLighting();
+		return;
+	}
+	using Fog = graphics::generic_data::fog_data;
+	static_assert(sizeof(Fog) == 48 && offsetof(Fog, clip_dist) == 32);
+	std::optional<Fog> fog;
+	if (The_mission.flags[Mission::Mission_Flags::Fullneb] && Neb2_render_mode != NEB2_RENDER_NONE) {
+		fog.emplace();
+		neb2_get_adjusted_fog_values(&fog->fog_start, &fog->fog_density);
+		unsigned char red = 0, green = 0, blue = 0;
+		neb2_get_fog_color(&red, &green, &blue);
+		fog->fog_color.xyz.x = red / 255.0f;
+		fog->fog_color.xyz.y = green / 255.0f;
+		fog->fog_color.xyz.z = blue / 255.0f;
+		fog->zNear = Min_draw_distance;
+		fog->zFar = Max_draw_distance;
+		fog->clip_dist = Neb2_fog_clip_distance;
+		fog->clip_inf_dist = Neb2_fog_skybox_clip_distance;
+		if (!_deferredFog) {
+			const auto pair = requireShader(StockShader::DeferredSceneFog);
+			_deferredFog = std::make_unique<FullscreenPass>(_viewport.device().gpu.Get(),
+				SceneTargets::colorFormat(SceneTargets::Color::Scene), sizeof(Fog), pair.vertex, pair.pixel,
+				D3D12_SRV_DIMENSION_TEXTURE2D, false, true);
+		}
+	}
+	const auto* fogPass = fog ? _deferredFog.get() : nullptr;
+	const auto* fogData = fog ? &*fog : nullptr;
+	if (!The_mission.volumetrics || !The_mission.volumetrics->get_enabled()) {
+		_viewport.finishDeferredLighting(fogPass, fogData);
+		return;
+	}
+	const auto& nebula = *The_mission.volumetrics;
+	if (!_volumetrics || !nebula.isVolumeBitmapValid()) {
+		throw std::logic_error("DX12 volumetric fog requires the private stock option and initialized 3D bitmaps");
+	}
+	const auto* frame = _viewport.activeFrame();
+	auto& upload = _viewport.transientUpload();
+	auto& bitmaps = _primitives->bitmaps();
+	const auto densityImage = bitmaps.resolveVolume(nebula.getVolumeBitmapHandle(), *frame, upload);
+	const SceneTargets::SampledColor density{densityImage.image, densityImage.view};
+	std::optional<SceneTargets::SampledColor> noise;
+	if (nebula.getNoiseActive()) {
+		const auto noiseImage = bitmaps.resolveVolume(nebula.getNoiseVolumeBitmapHandle(), *frame, upload);
+		noise.emplace(SceneTargets::SampledColor{noiseImage.image, noiseImage.view});
+	}
+	const auto data = EngineVolumetrics::stockData(nebula);
+	_viewport.finishDeferredLighting(fogPass, fogData, [&](const SceneTargets::VolumetricViews& target) {
+		_volumetrics->draw(*frame, upload, _viewport.transientDescriptors(), target, density, noise ? &*noise : nullptr,
+			nebula.getEdgeSmoothing(), data, *_copy);
+	});
 }
 
 bool EngineFrameBridge::acquire()
@@ -682,11 +1203,17 @@ bool EngineFrameBridge::acquire()
 void EngineFrameBridge::beginScene(bool clear)
 {
 	const bool drawable = acquire();
-	if (_phase != Phase::Ready || _bitmapTarget) {
+	if (_phase != Phase::Ready || _bitmapTarget || _shadowWriting) {
 		throw std::logic_error("D3D12 scene start follows rendering already routed in this frame");
 	}
 	if (drawable) {
-		_sceneTone = _options.toneMapping ? _options.toneMapping() : std::nullopt;
+		const bool stockPostAllowed = !_options.stockSceneDeferredLights ||
+			(Gr_post_processing_enabled && !PostProcessing_override);
+		_sceneTone = stockPostAllowed && _options.toneMapping ? _options.toneMapping() : std::nullopt;
+		_sceneAA = stockPostAllowed && _options.antiAliasing ? _options.antiAliasing() : AntiAliasMode::None;
+		if (_ordinaryDistortion && Gr_framebuffer_effects.any_set()) {
+			_ordinaryDistortion->advanceNoise(flFrametime);
+		}
 		_viewport.beginScene(clear);
 		// Shared model setup reads this flag when it chooses the shader
 		// material and packs its uniforms. It is scene-local, never a
@@ -711,7 +1238,7 @@ void EngineFrameBridge::beginScene(bool clear)
 
 void EngineFrameBridge::endScene()
 {
-	if (_phase != Phase::Scene || _bitmapTarget) {
+	if (_phase != Phase::Scene || _bitmapTarget || _shadowWriting || _shadowViewState) {
 		throw std::logic_error("D3D12 scene end requires a corresponding scene start");
 	}
 	if (_previousSceneHdr) {
@@ -720,6 +1247,7 @@ void EngineFrameBridge::endScene()
 	}
 	if (!_skipped) {
 		_viewport.endScene();
+		applySceneBloom();
 	}
 	_phase = Phase::Ready;
 	beginComposition();
@@ -729,7 +1257,60 @@ void EngineFrameBridge::endScene()
 		} else {
 			_viewport.compositeScene(*_copy, nullptr);
 		}
+		applySceneFxaa();
+		applySceneTableEffects();
 	}
+}
+
+void EngineFrameBridge::applySceneBloom()
+{
+	const auto intensity = _sceneTone && _options.bloomIntensity ? _options.bloomIntensity() : 0;
+	if (intensity <= 0) {
+		return;
+	}
+	constexpr std::array shaders{StockShader::BloomBright, StockShader::BloomHorizontal,
+		StockShader::BloomVertical, StockShader::BloomComposite};
+	for (std::size_t i = 0; i < shaders.size(); ++i) {
+		if (!_bloomPasses[i]) {
+			const auto pair = requireShader(shaders[i]);
+			_bloomPasses[i] = std::make_unique<FullscreenPass>(_viewport.device().gpu.Get(),
+				SceneTargets::colorFormat(SceneTargets::Color::Scene), i == 0 ? 0 : 16,
+				pair.vertex, pair.pixel, D3D12_SRV_DIMENSION_TEXTURE2D, i == shaders.size() - 1);
+		}
+	}
+	_viewport.applyBloom(*_bloomPasses[0], *_bloomPasses[1], *_bloomPasses[2], *_bloomPasses[3],
+		*_copy, static_cast<float>(intensity) / 100.0f);
+}
+
+void EngineFrameBridge::applySceneTableEffects()
+{
+	if (_tableEffects && Gr_post_processing_enabled && !PostProcessing_override) {
+		if (const auto payload = _tableEffects->activePayload()) {
+			_viewport.applyTablePostEffects(*_tableEffectsPass, *_copy, &*payload);
+		}
+	}
+}
+
+void EngineFrameBridge::applySceneFxaa()
+{
+	if (!gr_is_fxaa_mode(_sceneAA)) {
+		return;
+	}
+	const auto index = static_cast<std::size_t>(_sceneAA) - static_cast<std::size_t>(AntiAliasMode::FXAA_Low);
+	constexpr std::array variants{StockShader::FxaaLow, StockShader::FxaaMedium, StockShader::FxaaHigh};
+	const auto makePass = [this](StockShader variant, DXGI_FORMAT format, UINT constants) {
+		const auto shader = requireShader(variant);
+		return std::make_unique<FullscreenPass>(_viewport.device().gpu.Get(), format,
+			constants, shader.vertex, shader.pixel);
+	};
+	if (!_fxaaLuma) {
+		_fxaaLuma = makePass(StockShader::FxaaLuma, ViewportRenderer::FxaaLumaFormat, 0);
+	}
+	auto& edges = _fxaaEdges.at(index);
+	if (!edges) {
+		edges = makePass(variants.at(index), CompositionTarget::Format, 4 * sizeof(float));
+	}
+	_viewport.applyFxaa(*_fxaaLuma, *edges);
 }
 
 void EngineFrameBridge::beginComposition()
@@ -752,10 +1333,19 @@ void EngineFrameBridge::beginComposition()
 	_phase = Phase::Composition;
 }
 
+float EngineFrameBridge::displayGamma() const
+{
+	// Stock GL/Vulkan use an identity transfer when the command-line flag
+	// disables game gamma. Use the same policy for desktop readback and Present.
+	return Cmdline_no_set_gamma ? 1.0f : (_options.gamma ? _options.gamma() : Gr_gamma);
+}
+
 bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<UINT, 2> pixelAt)
 {
+	if (_shadowWriting || _shadowViewState) {
+		throw std::logic_error("Cannot submit with an unfinished native cascade pass");
+	}
 	try {
-		auto screenshotName = std::exchange(_pendingScreenshot, {});
 		if (_phase == Phase::Scene || _bitmapTarget) {
 			throw std::logic_error("D3D12 flip cannot close an unfinished game scene");
 		}
@@ -763,10 +1353,12 @@ bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<U
 			resetFrame();
 			return false;
 		}
+		// A minimized frame has no image. Retain the request for a drawable frame.
+		auto screenshotName = std::exchange(_pendingScreenshot, {});
 		if (_phase == Phase::Ready) {
 			beginComposition();
 		}
-		const float gamma = _options.gamma ? _options.gamma() : Gr_gamma;
+		const float gamma = displayGamma();
 		const bool vsync = _options.vsync ? _options.vsync() : !Cmdline_no_vsync;
 		_viewport.endComposition(gamma);
 		if (_debugGroups) {
@@ -796,10 +1388,192 @@ bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<U
 	}
 }
 
+bool EngineFrameBridge::prepareNativeEntry(int slot, distortion_material& material, const vertex_layout& layout,
+	gr_buffer_handle buffer)
+{
+	const std::array<int, 4> full{0, 0, _dispatch.max_w, _dispatch.max_h};
+	if (slot < 0 || slot >= AlcubierreEntryMapSlots || !_nativeEntries[slot] || _phase != Phase::Scene ||
+		_skipped || _bitmapTarget || _deferredGeometry || (_viewportRegion && *_viewportRegion != full)) {
+		return false;
+	}
+	_nativeEntryBubbles[slot] = nullptr;
+	const auto views = _viewport.activeSceneGeometry();
+	const auto recording = _viewport.activeFrame();
+	if (!views || !recording || !material.get_warp_bubble()) {
+		return false;
+	}
+	auto writer = material;
+	writer.set_lens_pass(3, views->width, views->height);
+	writer.set_blend_mode(ALPHA_BLEND_NONE);
+	writer.set_depth_mode(ZBUFFER_TYPE_NONE);
+	const bool glClip = _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL;
+	const auto restore = [&] {
+		recording->commands->OMSetRenderTargets(1, &views->color, FALSE, &views->depth);
+	};
+	try {
+		_nativeEntries[slot]->write(*recording, _viewport.transientUpload(), _viewport.transientDescriptors(),
+			glClip, writer, PRIM_TYPE_TRIS, layout, 0, 6, buffer);
+	} catch (const HResultError& error) {
+		restore();
+		if (error.code() != DXGI_ERROR_UNSUPPORTED && error.code() != E_OUTOFMEMORY) {
+			throw;
+		}
+		return false;
+	} catch (...) {
+		restore();
+		throw;
+	}
+	restore();
+	_nativeEntryBubbles[slot] = material.get_warp_bubble();
+	return true;
+}
+
+std::optional<EngineBatchedSprites::EntryLayer> EngineFrameBridge::nativeEntryLayer(int token)
+{
+	if (_phase != Phase::Scene || _skipped || _bitmapTarget || _deferredGeometry) {
+		return std::nullopt;
+	}
+	const auto recording = _viewport.activeFrame();
+	const auto views = _viewport.activeSceneGeometry();
+	if (!recording || !views) {
+		return std::nullopt;
+	}
+	const auto matches = [&](const auto* map, const auto* bubble) {
+		return map && bubble && map->entryReady(*recording, _viewport.transientUpload(), *bubble, views->width, views->height);
+	};
+	for (int slot = 0; slot < AlcubierreEntryMapSlots; ++slot) {
+		if (token == gr_alcubierre_native_entry_token(slot) && matches(_nativeEntries[slot].get(), _nativeEntryBubbles[slot])) {
+			return EngineBatchedSprites::EntryLayer{*_nativeEntries[slot], *_nativeEntryBubbles[slot]};
+		}
+	}
+	if (token == EngineBatchedSprites::CurrentPrivateEntry && _entryReady &&
+		matches(_adaptiveEntryMap.get(), _adaptiveBubble)) {
+		return EngineBatchedSprites::EntryLayer{*_adaptiveEntryMap, *_adaptiveBubble};
+	}
+	return std::nullopt;
+}
+
+const EngineAdaptiveLensMap* EngineFrameBridge::nativeEntryFor(const AlcubierreBubbleView* bubble)
+{
+	for (int slot = 0; bubble && slot < AlcubierreEntryMapSlots; ++slot) {
+		if (bubble == _nativeEntryBubbles[slot]) {
+			const auto entry = nativeEntryLayer(gr_alcubierre_native_entry_token(slot));
+			if (entry) {
+				return &entry->map;
+			}
+		}
+	}
+	return nullptr;
+}
+
+void EngineFrameBridge::beginSharedShadowCast(matrix4* view, const matrix* light, const vec3d* eye, bool first)
+{
+	if (&_dispatch != &gr_screen || !view || !light || !eye || _bitmapTarget ||
+		_deferredGeometry || _deferredLightViews || _viewport.cockpitDepthActive() || !shadow_cascade_params_initialized()) {
+		throw std::logic_error("Shared native shadows need initialized cascades and a stable framebuffer");
+	}
+	if (first) {
+		const auto count = static_cast<std::int64_t>(Num_shadow_cascades) + Num_cockpit_shadow_cascades;
+		if (_shadowViewState || Num_shadow_cascades <= 0 || Num_cockpit_shadow_cascades < 0 ||
+			count > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) {
+			throw std::logic_error("Invalid first pass for native shadow cascade scope");
+		}
+		// Clear once. Viewer/cockpit subpasses share the same array and differ in view.
+		beginStockShadowCast(shadows_map_resolution(), static_cast<UINT>(count));
+		_shadowViewState = ShadowViewState{gr_env_texture_matrix, gr_htl_projection_matrix_set, Glowpoint_override};
+		gr_htl_projection_matrix_set = true;
+		Glowpoint_override = true;
+	} else {
+		if (!_shadowViewState) {
+			throw std::logic_error("Native shadow subpass has no first pass");
+		}
+		gr_end_view_matrix();
+	}
+	gr_set_view_matrix(eye, light);
+	*view = gr_view_matrix;
+}
+
+void EngineFrameBridge::restoreSharedShadowView() noexcept
+{
+	if (_shadowViewState) {
+		gr_end_view_matrix();
+		gr_env_texture_matrix = _shadowViewState->environment;
+		gr_htl_projection_matrix_set = _shadowViewState->projectionActive;
+		Glowpoint_override = _shadowViewState->glowpointsOverridden;
+		_shadowViewState.reset();
+	}
+}
+
+void EngineFrameBridge::finishSharedShadowCast()
+{
+	if (!_shadowViewState) {
+		return; // Stock may end without a sun/active shadow pass.
+	}
+	restoreSharedShadowView();
+	if (_shadowWriting) {
+		finishStockShadowCast();
+	}
+	gr_zbuffer_set(ZBUFFER_TYPE_FULL);
+}
+
+bool EngineFrameBridge::beginStockShadowCast(UINT size, UINT cascades)
+{
+	if (!_shadowCaster || _shadowWriting || _bitmapTarget || _deferredGeometry || _deferredLightViews) {
+		throw std::logic_error("Private native caster needs stable stock scene targets");
+	}
+	_previewShadowReceivable = false;
+	if (!acquire()) {
+		return false;
+	}
+	_shadowForPreview = _phase != Phase::Scene;
+	if (!_shadowTargets || _shadowSize != size || _shadowTargets->count() != cascades) {
+		_shadowTargets = std::make_unique<ShadowCascades>(_viewport.device().gpu.Get(), size, cascades);
+		_shadowSize = size;
+	}
+	_shadowTargets->begin(*_viewport.activeFrame(), _viewport.transientUpload());
+	_shadowWriting = true;
+	return true;
+}
+
+void EngineFrameBridge::finishStockShadowCast()
+{
+	if (!_shadowWriting) {
+		throw std::logic_error("No open private native caster pass");
+	}
+	const auto* recording = _viewport.activeFrame();
+	_shadowTargets->end(*recording, _viewport.transientUpload());
+	_shadowWriting = false;
+	if (const auto views = _viewport.activeSceneGeometry()) {
+		recording->commands->OMSetRenderTargets(1, &views->color, FALSE, &views->depth);
+	} else if (const auto composition = _viewport.activeComposition()) {
+		const auto depth = _viewport.activeCompositionDepth();
+		recording->commands->OMSetRenderTargets(1, &composition->rtv, FALSE, depth.ptr ? &depth : nullptr);
+	}
+	_previewShadowReceivable = _shadowForPreview;
+}
+
+std::optional<ShadowCascades::SampledDepth> EngineFrameBridge::stockShadowDepth()
+{
+	// Never reuse a world/cockpit camera on menu geometry, or a finished
+	// menu preview's cascades for an unrelated draw in the same list.
+	if (_shadowForPreview ? (!_previewShadowReceivable || _phase == Phase::Scene) : _phase != Phase::Scene) {
+		return std::nullopt;
+	}
+	const auto* recording = _viewport.activeFrame();
+	return _shadowTargets && recording ?
+		_shadowTargets->sampled(*recording, _viewport.transientUpload()) : std::nullopt;
+}
+
 void EngineFrameBridge::resetFrame() noexcept
 {
+	_shadowWriting = false;
+	_shadowForPreview = _previewShadowReceivable = false;
+	_environmentWorkRecorded = false;
 	_phase = Phase::Idle;
 	_skipped = false;
+	if (_queries) {
+		_queries->endRecording();
+	}
 	_depthClears.clear();
 	_clearStencil = false;
 	if (_previousSceneHdr) {
@@ -807,7 +1581,9 @@ void EngineFrameBridge::resetFrame() noexcept
 		_previousSceneHdr.reset();
 	}
 	_sceneTone.reset();
-	_deferredGeometry = false;
+	_nativeEntryBubbles.fill(nullptr);
+	_deferredGeometry = _drawingDecals = _fogOverride = false;
+	Deferred_lighting = false;
 	_deferredLightViews.reset();
 	_adaptiveBubble = nullptr;
 	_adaptiveReady = false;
@@ -821,6 +1597,10 @@ void EngineFrameBridge::resetFrame() noexcept
 
 void EngineFrameBridge::discardFrame()
 {
+	restoreSharedShadowView();
+	if (_environmentWorkRecorded) {
+		_dispatch.environment_maps_need_retry = true;
+	}
 	_pendingScreenshot.clear();
 	std::exception_ptr restoreError;
 	if (&_dispatch == &gr_screen && _dispatch.rendering_to_texture >= 0) {
@@ -843,19 +1623,115 @@ void EngineFrameBridge::discardFrame()
 	}
 }
 
+std::optional<SwapChain::Screenshot> EngineFrameBridge::captureCurrentRgba(const D3D12_BOX& region, bool allowBitmap)
+{
+	const auto* frame = _viewport.activeFrame();
+	if (_skipped || !frame || _phase == Phase::Scene || _shadowWriting || _shadowViewState) {
+		return std::nullopt;
+	}
+	auto& bitmaps = _primitives->bitmaps();
+	const auto bitmapHandle = _dispatch.rendering_to_texture;
+	const auto face = _dispatch.rendering_to_face;
+	ID3D12Resource* image = nullptr;
+	if (_bitmapTarget) {
+		if (!allowBitmap || !bitmaps.canRenderTo(bitmapHandle, face) || !(image = bitmaps.activeReadbackColor())) {
+			return std::nullopt;
+		}
+	} else if (_phase != Phase::Composition || !_viewport.activeComposition()) {
+		return std::nullopt;
+	}
+
+	try {
+		if (image) {
+			_bitmapTarget.reset();
+			bitmaps.endTarget(*frame, _viewport.transientDescriptors(), _viewport.transientUpload());
+		}
+		if (_debugGroups) _debugGroups->finishList();
+		if (_queries) _queries->endRecording(); // Future timestamps get the suffix's new ticket.
+		constexpr auto sample = static_cast<D3D12_RESOURCE_STATES>(
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		auto result = image ? _viewport.readbackRgba8(image, 0, sample, region) :
+			_viewport.readbackComposition(displayGamma(), region);
+		const auto* resumed = _viewport.activeFrame();
+		if (_debugGroups) _debugGroups->startList(resumed->commands);
+		if (image) {
+			_bitmapTarget = bitmaps.beginTarget(bitmapHandle, *resumed, _viewport.transientUpload(), face);
+		}
+		return result;
+	} catch (...) {
+		// A prefix may already be accepted, so only abandon the incomplete
+		// suffix; never use a previous frame or pretend that no work executed.
+		const auto failure = std::current_exception();
+		try { discardFrame(); } catch (...) {}
+		std::rethrow_exception(failure);
+	}
+}
+
+SCP_string EngineFrameBridge::blobScreen()
+{
+	const auto* frame = _viewport.activeFrame();
+	if (!frame) return {};
+	const bool bitmapCapture = _bitmapTarget.has_value();
+	const D3D12_BOX region{0, 0, 0, bitmapCapture ? _bitmapTarget->width : frame->width,
+		bitmapCapture ? _bitmapTarget->height : frame->height, 1};
+	auto result = captureCurrentRgba(region, true);
+	if (!result) return {};
+	if (!bitmapCapture) {
+		for (std::size_t i = 3; i < result->rgba.size(); i += 4) result->rgba[i] = 255;
+	}
+	// Stock OpenGL/Vulkan RTT blobs use the opposite row order from
+	// native on-screen PNGs; SCPUI icon scripts depend on that flip.
+	return "data:image/png;base64," + png_b64_bitmap(result->width, result->height, bitmapCapture, result->rgba.data());
+}
+
+void EngineFrameBridge::getScreenRegion(int front, int width, int height, ubyte* data)
+{
+	const auto* frame = _viewport.activeFrame();
+	if (_skipped || !data || width <= 0 || height <= 0) {
+		return;
+	}
+	// Exact legacy top-left 32-bit back-buffer region; no front-buffer,
+	// world-pass or logical/drawable scaling approximation.
+	if (!frame || front != 0 || _bitmapTarget || _phase != Phase::Composition ||
+		_dispatch.bits_per_pixel != 32 ||
+		_dispatch.max_w != static_cast<int>(frame->width) || _dispatch.max_h != static_cast<int>(frame->height) ||
+		width > _dispatch.max_w || height > _dispatch.max_h) {
+		throw std::logic_error("D3D12 region readback requires an active 32-bit desktop composition at drawable resolution");
+	}
+	const D3D12_BOX region{0, 0, 0, static_cast<UINT>(width), static_cast<UINT>(height), 1};
+	const auto result = captureCurrentRgba(region, false);
+	if (!result) return;
+	const auto row = static_cast<std::size_t>(width) * 4;
+	for (int y = 0; y < height; ++y) {
+		// glReadPixels visits the selected top-left region bottom-up.
+		std::memcpy(data + static_cast<std::size_t>(y) * row,
+			result->rgba.data() + static_cast<std::size_t>(height - 1 - y) * row, row);
+	}
+}
+
 int EngineFrameBridge::setBitmapTarget(int handle, int face)
 {
+	if (_shadowWriting || _shadowViewState) {
+		throw std::logic_error("Cannot replace render targets during the native shadow caster scope");
+	}
 	auto& bitmaps = _primitives->bitmaps();
-	if (handle >= 0 && (!bitmaps.canRenderTo(handle, face) || !acquire())) {
+	const bool envTarget = _options.stockEnvironmentLighting && handle >= 0 &&
+		handle == _dispatch.envmap_render_target;
+	if (handle >= 0 && !bitmaps.canRenderTo(handle, face)) {
+		return 0;
+	}
+	if (handle >= 0 && !acquire()) {
+		if (envTarget) { _dispatch.environment_maps_need_retry = true; }
 		return 0;
 	}
 	if (_bitmapTarget) {
-		bitmaps.endTarget(*_viewport.activeFrame());
 		_bitmapTarget.reset();
+		bitmaps.endTarget(*_viewport.activeFrame(), _viewport.transientDescriptors(), _viewport.transientUpload());
 	}
 	_viewportRegion.reset();
 	if (handle >= 0) {
-		_bitmapTarget = bitmaps.beginTarget(handle, *_viewport.activeFrame(), _viewport.transientUpload());
+		_bitmapTarget = bitmaps.beginTarget(handle, *_viewport.activeFrame(), _viewport.transientUpload(), face);
+		if (envTarget && _phase == Phase::Ready) { _environmentWorkRecorded = true; }
 	}
 	return 1;
 }
@@ -971,7 +1847,8 @@ void EngineFrameBridge::clearDepth(int enable)
 	}
 	_depthClears.push_back(area);
 	if (_phase == Phase::Scene) {
-		flushDepthClears(_viewport.activeSceneGeometry().value().depth);
+		flushDepthClears(_deferredGeometry ? _viewport.deferredGeometryViews().depth :
+			_viewport.activeSceneGeometry().value().depth);
 	} else if (_phase == Phase::Composition) {
 		flushDepthClears(_viewport.useCompositionDepth());
 	}
@@ -1054,11 +1931,18 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 		colorFormat = CompositionTarget::Format;
 		depthFormat = CompositionTarget::DepthFormat;
 	}
+	const bool csm = _options.stockForwardCsm && !_bitmapTarget && !_shadowWriting &&
+		(_phase == Phase::Scene || (_phase == Phase::Composition && _previewShadowReceivable));
+	// HUD and bitmap models do not inherit world/cockpit cascades. A menu
+	// preview receives only the lease published by its own completed caster.
+	const bool allowMissingShadowDepth = _phase == Phase::Composition || _bitmapTarget ||
+		(csm && Static_light.empty());
 	return EngineForwardModels::Frame{frame, _viewport.transientUpload(),
 		_viewport.transientDescriptors(), {color, depth, *vp, area},
 		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise,
 		false, _bitmapTarget.has_value(), _primitives->colorWritesEnabled(), _primitives->stencilMode(),
-		_directLens && _phase == Phase::Scene && !_bitmapTarget && _sceneTone.has_value()};
+		_directLens && _phase == Phase::Scene && !_bitmapTarget && _sceneTone.has_value(),
+		csm ? stockShadowDepth() : std::nullopt, allowMissingShadowDepth};
 }
 
 } // namespace graphics::directx12

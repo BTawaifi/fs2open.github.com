@@ -8,6 +8,8 @@
 
 namespace graphics::directx12 {
 
+class EngineModelTransforms;
+
 // Development model callback for a forward scene target. The complete
 // backend must route other material families before exposing this dispatch.
 class EngineForwardModels {
@@ -28,12 +30,15 @@ public:
 		bool colorWritesEnabled = true;
 		int globalStencilMode = GR_STENCIL_NONE;
 		bool hullOptics = false;
+		std::optional<ShadowCascades::SampledDepth> shadowDepth = std::nullopt;
+		bool allowMissingShadowDepth = false;
 	};
 	using ActiveFrame = std::function<std::optional<Frame>()>;
+	using SceneSource = std::function<std::optional<ForwardModel::SceneSample>()>;
 
 	EngineForwardModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
 		EngineBitmaps& bitmaps, ShaderPair diffuse, ShaderPair diffuseHdr, ShaderPair lit, ShaderPair litHdr,
-		ActiveFrame activeFrame);
+		ActiveFrame activeFrame, EngineModelTransforms* transforms = nullptr, SceneSource sceneSource = {});
 	void install(screen& dispatch);
 
 private:
@@ -49,9 +54,12 @@ private:
 	BufferStore& _buffers;
 	EngineUniforms& _uniforms;
 	EngineBitmaps& _bitmaps;
+	const D3D12_FILTER _textureFilter;
 	struct ShaderStorage { std::vector<std::uint8_t> vertex, pixel; };
 	ShaderStorage _diffuse, _diffuseHdr, _lit, _litHdr;
 	ActiveFrame _activeFrame;
+	EngineModelTransforms* _transforms;
+	SceneSource _sceneSource;
 	std::vector<Cached> _pipelines;
 };
 

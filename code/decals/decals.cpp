@@ -165,6 +165,11 @@ void parse_decals_table(const char* filename) {
 		return;
 	}
 
+	if (gr_screen.gf_projected_decals_capable) {
+		Decal_system_active = gr_screen.gf_projected_decals_capable();
+		return;
+	}
+
 	if (!gr_is_capable(gr_capability::CAPABILITY_DEFERRED_LIGHTING)) {
 		// We need deferred lighting
 		Decal_system_active = false;
@@ -363,7 +368,8 @@ void pageInDecal(const creation_info& info) {
 }
 
 bool decalSystemActive() {
-	return Decal_system_active && Decal_option_active && gr_is_capable(gr_capability::CAPABILITY_INSTANCED_RENDERING);
+	return Decal_system_active && Decal_option_active && (gr_screen.gf_projected_decals_capable ?
+		gr_screen.gf_projected_decals_capable() : gr_is_capable(gr_capability::CAPABILITY_INSTANCED_RENDERING));
 }
 
 void initializeMission() {

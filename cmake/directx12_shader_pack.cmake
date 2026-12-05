@@ -19,14 +19,15 @@ function(fso_add_d3d12_shader_pack target repo_root)
 			model-forward-lit-glow model-forward-lit-glow-hdr
 			model-forward-diffuse-fog model-forward-diffuse-hdr-fog model-forward-lit-fog model-forward-lit-hdr-fog
 			model-forward-glow-fog model-forward-glow-hdr-fog model-forward-lit-glow-fog model-forward-lit-glow-hdr-fog
-			scene-tonemap scene-copy scene-gamma alcubierre-direct batched-sprites-color stock-rocket_ui
-			stock-nanovg stock-video-yuv distortion-ordinary stock-particle-soft model-deferred-diffuse-hdr deferred-ambient deferred-point
+			scene-tonemap scene-fog-depth scene-volumetric-plain scene-volumetric-edge scene-volumetric-noise scene-volumetric-edge-noise scene-bloom-bright scene-bloom-horizontal scene-bloom-vertical scene-bloom-composite scene-fxaa-luma scene-fxaa-low scene-fxaa-medium scene-fxaa-high scene-table-post-effects scene-copy environment-irradiance deferred-ambient-environment scene-gamma alcubierre-direct batched-sprites-color stock-rocket_ui
+			stock-nanovg stock-video-yuv stock-shield_decal scene-decal-derivatives scene-decal-normal distortion-ordinary stock-particle-soft model-forward-dynamic model-forward-dynamic-batched model-forward-dynamic-hull model-forward-dynamic-batched-hull model-deferred-diffuse-hdr-dynamic model-deferred-diffuse-hdr-dynamic-batched stock-particle-soft-layer distortion-thruster model-deferred-diffuse-hdr deferred-ambient deferred-point
 			model-deferred-diffuse-hdr-batched model-forward-diffuse-hdr-hull model-forward-lit-hdr-hull
 			model-forward-glow-hdr-hull model-forward-lit-glow-hdr-hull
 			deferred-directional alcubierre-lens-map model-deferred-diffuse-hdr-normal-spec
 			deferred-cone alcubierre-lens-resolve model-deferred-diffuse-hdr-normal-spec-ambient
 			alcubierre-entry-map deferred-tube model-deferred-diffuse-hdr-normal-spec-ambient-glow
-			model-deferred-diffuse-hdr-unlit batched-sprites-layer)
+			model-deferred-diffuse-hdr-unlit batched-sprites-layer
+			stock-shadow-caster deferred-directional-csm model-forward-dynamic-csm model-forward-dynamic-csm-batched)
 		foreach(stage v f)
 			list(APPEND files "${pack}/${shader}-${stage}.dxil")
 		endforeach()

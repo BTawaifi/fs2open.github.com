@@ -289,6 +289,7 @@ namespace io
 		void CursorManager::shutdown()
 		{
 			delete mSingleton;
+			mSingleton = nullptr;
 		}
 	}
 }

@@ -1859,7 +1859,9 @@ void draw_model_rotating(model_render_params *render_info, int ship_class, int m
 					shadows_start_render(&Eye_matrix, &Eye_position, Proj_fov, Proj_fov, gr_screen.clip_aspect, SCP_vector {{-closeup_pos->xyz.z + pm->rad, -closeup_pos->xyz.z + pm->rad + 200.0f, -closeup_pos->xyz.z + pm->rad + 2000.0f, -closeup_pos->xyz.z + pm->rad + 10000.0f}});
 				}
 
-				model_render_immediate(&shadow_render_info, model_id, model_instance, &model_orient, &vmd_zero_vector);
+				if (!shadows_render_native_preview(model_id, model_instance, &model_orient, &vmd_zero_vector, flags)) {
+					model_render_immediate(&shadow_render_info, model_id, model_instance, &model_orient, &vmd_zero_vector);
+				}
 				shadows_end_render();
 
 				gr_set_clip(x1, y1, x2, y2, resize_mode);
@@ -1955,7 +1957,9 @@ void draw_model_rotating(model_render_params *render_info, int ship_class, int m
 			shadow_render_info.set_flags(flags | MR_NO_TEXTURING | MR_NO_LIGHTING);
 			shadow_render_info.set_detail_level_lock(0);
 
-			model_render_immediate(&shadow_render_info, model_id, model_instance, &model_orient, &vmd_zero_vector);
+			if (!shadows_render_native_preview(model_id, model_instance, &model_orient, &vmd_zero_vector, flags)) {
+				model_render_immediate(&shadow_render_info, model_id, model_instance, &model_orient, &vmd_zero_vector);
+			}
 			shadows_end_render();
 		}
 

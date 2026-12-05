@@ -1,9 +1,10 @@
-# Direct3D 12 compatibility probe (not an in-game renderer)
+# Direct3D 12 development and validation
 
-This opt-in, Windows-only tool is the first checkpoint for the experimental
-Direct3D 12 branch. It does not add a game flag or modify any OpenGL/Vulkan path.
+The standalone probe tests the native Windows backend without starting the game.
 It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
-`--warp` explicitly selects Windows' built-in software adapter.
+`--warp` explicitly selects Windows' built-in software adapter. The engine also
+has a separate, opt-in private game validation path. Neither path registers a
+public renderer choice or replaces OpenGL/Vulkan.
 
 ## What the probe verifies when it runs
 
@@ -42,8 +43,9 @@ staged bitmap uploads with mip and array subresources. Shader-visible
 descriptors are fenced per frame, as are temporary vertices/constants. A separate
 six-target scene color/position/normal/specular/emissive/composite and typed
 depth/stencil allocation carries the stock G-buffer format/ordering contract. Draw and staged-upload
-checks are wired into the standalone Windows probe. The standard main menu
-and stock renderer have not been wired to those paths yet.
+checks are wired into the standalone Windows probe. The private validation
+build adopts the backend during normal game initialization; this path has not
+yet passed the native gameplay gates below.
 
 ## Build and run on Windows
 
@@ -104,8 +106,8 @@ binding at runtime, or visual correctness.
 
 ## Optional embedded stock shader pack
 
-Compile the twelve named families in the Windows smoke workflow. Configure the
-probe or the development engine with `-DFSO_D3D12_SHADER_PACK_DIR=<directory>`.
+Build the audited stock pack using the same shader group selection as the
+Windows smoke workflow. Configure the probe or the development engine with `-DFSO_D3D12_SHADER_PACK_DIR=<directory>`.
 The emitter validates each DXIL bytecode hash, stage profile, current expanded
 GLSL hash and the pair's interface audit before embedding the bytes. This
 does not require Python or shader tools at runtime. The smoke test uses
@@ -114,23 +116,58 @@ The Windows engine build consumes the same audited pack from that CI run.
 The native MSVC target `check_d3d12_viewport` also links the engine's `code`
 library and uses SDL3 to present and read back a tone-mapped scene and
 menu-style overlays drawn via the stock primitive dispatch before and after
-resize. It does not launch the game's menus or a mission. The game
+resize. It also exercises the stock desktop profile and checks an unlit
+model through the real shared deferred callbacks. It does not launch the
+game's menus or a mission. The game
 selector and ordinary mod shader override policy are unchanged; this is
 not a declaration of full shader coverage or reproducible release builds.
+On Windows with the optional Graphics Tools feature installed, run the built
+`fso_dx12_viewport_probe.exe --debug` directly to also check the D3D12 device
+queues for errors, corruption and dropped messages after the fixture paths
+shut down. The standard CI invocation does not require Graphics Tools.
 
-## Required before claiming in-game support
+## Private game validation on Windows
 
-1. Run the native probe under WARP and on a Windows GPU with the debug layer.
-2. Implement the common engine drawing interfaces without no-op fallbacks.
-   Verify uploads, synchronization, texture formats, material flags and model
-   draws, UI/cockpit, deferred lighting, post-processing, and presentation.
-3. Bind the actual warp graph, not just the lens pipeline: model hull optics
-   and depth markers, layered effects and per-lens entry maps, filtered scene
-   snapshots and inter-lens refresh, then the lens map and full-resolution resolve.
-4. Run the same stock and native warp missions on Windows on D3D12 and OpenGL
-   or Vulkan. Verify cockpit/chase, overlapping bubbles, foreground occlusion,
-   resize/focus recovery, and device-loss reporting. Inspect render captures
-   and compare images and depth, not just successful compilation.
+This is separate from the standalone probe and engine-linked WARP fixture above.
+Use an interactive Windows desktop with a supported hardware adapter, an audited
+pack, and a scratch copy of a working retail installation. Do not point test
+builds at the primary pilot or settings directory.
+
+1. In the engine build recipe in
+   [the native smoke workflow](../../.github/workflows/d3d12-native-smoke.yml),
+   use the audited shader folder and keep
+   `-DFSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION=ON`. This flag is off in ordinary
+   builds. For gameplay validation, also enable `-DFSO_BUILD_WITH_FFMPEG=ON`:
+   the linked CI fixture deliberately omits the decoder and cannot prove
+   retail cutscene playback. Copy the engine and its required runtime DLLs into
+   the scratch game folder, then set that folder as the working directory.
+2. Run the engine with `-portable_mode -dx12_dev_probe_warp` for the stock VFS,
+   UI setup, and menu-bitmap diagnostic on WARP. This is not the normal game
+   loop. Save the actual result separately from the next run.
+3. Run the same executable with `-portable_mode -window -dx12_dev_game` to
+   exercise normal initialization on hardware. Use SDR, deferred lighting and
+   post-processing; leave MSAA, SMAA, FSR, native-resolution HUD and VR off.
+   Do not combine the game flag with either probe flag or an explicit GL/Vulkan
+   flag. Record the hardware adapter used and retain any startup rejection from the engine log.
+4. Record startup to the main menu, retail and Alcubierre mission results, and
+   normal exit separately. In-mission checks include cockpit and chase cameras,
+   overlapping fields, particles crossing the lens, and focus/resize. Use the
+   same mission and settings on the reference backend; neither successful PSO
+   creation nor a single screenshot establishes gameplay or optical parity.
+
+## Release verification matrix
+
+Keep results tied to the exact source revision, shader pack, test assets and
+adapter. A later executable or shader pack needs its own evidence.
+
+| Gate | Required checks | What a pass does not prove |
+| --- | --- | --- |
+| Native Windows WARP | Run the final-only workflow: audited shader pack, standalone probe including embedded model and presentation passes, then the engine-linked `check_d3d12_viewport`. Run the linked fixture with `--debug` on a setup with Graphics Tools and require clean device queues. | Retail assets, physical hardware or a real playthrough. |
+| Windows game on hardware | With FFmpeg enabled and scratch retail assets, run the VFS diagnostic, then a normal private launch. Check pilot select, main hall, briefing preview, a decoded cutscene, stock FS1 and FS2 mission start/play/end/restart, cockpit, pause and screenshot, window resize/minimize/restore, and clean exit. | Alcubierre visual parity or performance. |
+| Same-mission renderer comparison | Compare against OpenGL or Vulkan with matching assets and settings: raster shadows on/off, stock post/FXAA, moving and overlapping Alcubierre fields in cockpit and chase views, near-side occlusion, layered particles, crowded field limits and scaled output. Capture matched views and record GPU pass times. | Other GPUs, settings or unsupported feature paths not included in the run. |
+
+Cross-compilation and shader ABI checks are useful prerequisites, not
+substitutes for running DXGI, the shaders and the game on native Windows.
 
 Microsoft references: [D3D12 graphics samples](https://github.com/microsoft/DirectX-Graphics-Samples),
 [Fence completion](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue),

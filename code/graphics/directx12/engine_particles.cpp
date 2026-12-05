@@ -1,4 +1,5 @@
 #include "engine_particles.h"
+#include "engine_adaptive_lens_map.h"
 
 #include "graphics/material.h"
 #include "graphics/matrix.h"
@@ -13,9 +14,10 @@ namespace {
 
 struct ParticleData {
 	float width, height, nearZ, farZ;
-	std::int32_t linearDepth, srgb, blendAlpha;
+	std::int32_t linearDepth, srgb, blendAlpha, layerFilter;
 };
-static_assert(sizeof(ParticleData) == 28 && offsetof(ParticleData, blendAlpha) == 24);
+static_assert(sizeof(ParticleData) == 32 && offsetof(ParticleData, blendAlpha) == 24 &&
+	offsetof(ParticleData, layerFilter) == 28);
 static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, projMatrix) == 64);
 
 constexpr ShaderLayout::Register Layout[]{
@@ -24,6 +26,7 @@ constexpr ShaderLayout::Register Layout[]{
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 128, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 128, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 192, 1},
 };
 
 const vertex_format_data& textureCoordinates(const vertex_layout& layout)
@@ -50,16 +53,17 @@ void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPT
 
 EngineParticles::EngineParticles(ID3D12Device* device, BufferStore& buffers, EngineBitmaps& bitmaps)
 	: _device(device), _buffers(buffers), _bitmaps(bitmaps), _layout(device, Layout, std::size(Layout)),
-	  _shader(embeddedStockShader(StockShader::SoftParticle))
+	  _shader(embeddedStockShader(StockShader::SoftParticle)),
+	  _layerShader(embeddedStockShader(StockShader::SoftParticleLayer))
 {
 	if (!_shader) {
 		throw std::runtime_error("D3D12 soft particles require an audited stock shader pair");
 	}
 }
 
-ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_alpha_blend mode)
+ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_alpha_blend mode, bool layered)
 {
-	std::vector<UINT> key{static_cast<UINT>(mode)};
+	std::vector<UINT> key{static_cast<UINT>(mode), layered ? 1u : 0u};
 	for (const auto& element : input.elements) {
 		key.insert(key.end(), {element.SemanticIndex, element.Format, element.AlignedByteOffset});
 	}
@@ -68,8 +72,12 @@ ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_al
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
 	desc.pRootSignature = _layout.signature();
-	desc.VS = _shader.vertex;
-	desc.PS = _shader.pixel;
+	const auto& shaders = layered ? _layerShader : _shader;
+	if (!shaders) {
+		throw std::logic_error("D3D12 particles require the audited layered shader pair");
+	}
+	desc.VS = shaders.vertex;
+	desc.PS = shaders.pixel;
 	desc.InputLayout = {input.elements.data(), static_cast<UINT>(input.elements.size())};
 	desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 	desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -101,15 +109,17 @@ ID3D12PipelineState* EngineParticles::pipeline(const InputAssembly& input, gr_al
 void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
 	const SceneTargets::WritableViews& target, D3D12_RECT clip, bool openGlClipDepth, bool hdr,
 	const SceneTargets::SampledColor& depth, particle_material& material, primitive_type topology,
-	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices)
+	const vertex_layout& layout, int first, int count, gr_buffer_handle vertices, const EngineBatchedSprites::EntryLayer* entryLayer)
 {
 	if (!count) {
 		return;
 	}
 	const auto mode = material.get_blend_mode();
 	const auto mask = material.get_color_mask();
+	const auto filter = material.get_layer_filter();
 	if (material.get_shader_type() != SDR_TYPE_EFFECT_PARTICLE || material.get_point_sprite_mode() ||
-		material.get_layer_filter() || material.get_clip_plane().enabled ||
+		filter < 0 || filter > 2 || ((filter != 0) != (entryLayer != nullptr)) ||
+		material.get_clip_plane().enabled ||
 		material.get_cull_mode() || material.get_fill_mode() != GR_FILL_MODE_SOLID || material.get_depth_bias() ||
 		material.get_depth_mode() != ZBUFFER_TYPE_NONE || material.is_stencil_enabled() ||
 		material.has_buffer_blend_modes() || !mask.x || !mask.y || !mask.z || !mask.w ||
@@ -118,8 +128,9 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 		first < 0 || count < 3 || (topology == PRIM_TYPE_TRIS && count % 3) || !vertices.isValid()) {
 		throw std::invalid_argument("Unsupported material or geometry for D3D12 soft particles");
 	}
+	const bool linearDepth = depth.view.Format == SceneTargets::colorFormat(SceneTargets::Color::Position);
 	if (!recording.commands || !target.color.ptr || !target.width || !target.height ||
-		!depth.image || depth.view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
+		!depth.image || (!linearDepth && depth.view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS) ||
 		depth.view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
 		depth.view.Texture2D.MostDetailedMip != 0 || depth.view.Texture2D.MipLevels != 1 ||
 		depth.image->GetDesc().Width != target.width || depth.image->GetDesc().Height != target.height ||
@@ -131,6 +142,17 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 	}
 	if (clip.left >= clip.right || clip.top >= clip.bottom) {
 		return;
+	}
+
+	std::optional<SceneTargets::SampledColor> entry;
+	if (entryLayer) {
+		if (!entryLayer->map.entryReady(recording, upload, entryLayer->bubble, target.width, target.height)) {
+			throw std::logic_error("D3D12 split particles require the current full-resolution entry map");
+		}
+		entry = entryLayer->map.sampled(recording, upload);
+		if (!entry || !entry->image) {
+			throw std::logic_error("D3D12 split particle entry map lease expired");
+		}
 	}
 
 	using V = vertex_format_data;
@@ -170,11 +192,14 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 	if (!texture.available(upload) || texture.layerCount() != layers) {
 		throw std::runtime_error("D3D12 soft particles need a resident texture-array view");
 	}
-	auto* pso = pipeline(input, mode);
+	auto* pso = pipeline(input, mode, entry.has_value());
 	upload.retain(texture.resource());
 	upload.retain(depth.image);
+	if (entry) {
+		upload.retain(entry->image);
+	}
 	const ParticleData data{static_cast<float>(target.width), static_cast<float>(target.height), Min_draw_distance,
-		Max_draw_distance, 0, hdr ? 1 : 0, mode == ALPHA_BLEND_ADDITIVE ? 0 : 1};
+		Max_draw_distance, linearDepth ? 1 : 0, hdr ? 1 : 0, mode == ALPHA_BLEND_ADDITIVE ? 0 : 1, filter};
 	matrix_uniforms matrices{gr_model_view_matrix, gr_projection_matrix};
 	if (openGlClipDepth) {
 		for (std::size_t column = 0; column < 4; ++column) {
@@ -190,6 +215,13 @@ void EngineParticles::draw(const SwapChain::Recording& recording, FrameUpload& u
 	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1), &matrices, sizeof(matrices));
 	texture.createArrayView(slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32));
 	_device->CreateShaderResourceView(depth.image, &depth.view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 128));
+	D3D12_SHADER_RESOURCE_VIEW_DESC emptyEntry{};
+	emptyEntry.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	emptyEntry.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	emptyEntry.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	emptyEntry.Texture2D.MipLevels = 1;
+	_device->CreateShaderResourceView(entry ? entry->image : nullptr, entry ? &entry->view : &emptyEntry,
+		slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 192));
 	D3D12_SAMPLER_DESC sampler{};
 	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
 	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;

@@ -189,8 +189,12 @@ software scissor, with native stencil for concave fills; RTT and animated
 NanoVG textures are still gated. The native movie path draws stock YUV420
 planes from owned streamed bitmap revisions. Recorded draws retain
 older texture revisions through the frame fence, including same-list
-replacement; file-backed texture streams remain unsupported. The linked
-fixture checks the real path renderer and two movie color revisions.
+replacement. File-backed EFF streams support single-mip, uncompressed
+still images at the original dimensions; an 8-bit file-backed mask is
+accepted only for PCX coverage. User-backed APNG HUD updates also support
+the stock packed-color to coverage conversion. Compressed and array EFF
+updates remain gated. The linked fixture checks the real path renderer,
+movie color revisions, and replacement of an ordinary file-backed frame.
 
 The linked direct-lens fixture also compares a stationary on-axis lens
 sampling a frozen red HDR snapshot against a blue no-lens control at
@@ -295,3 +299,47 @@ and tube lights without global state mutation. Shadow-enabled and
 unsupported light lists fail closed. The private unlit diffuse G-buffer
 variant sends base color to emissive while preserving depth and clearing
 albedo RGB, specular and ambient visibility to avoid relighting.
+
+## Combined recovery and desktop launch gate
+
+This development worktree extends the history above. The native stock batcher
+can prepare independent entry maps before far draws, retain them through
+lens refreshes, and schedule matching near draws. Missing maps fall back to a
+single unsplit draw for the affected field. This covers shared phase ordering
+in fixtures, not measured in-game optics. The native viewport can own
+separate world and cockpit depth/stencil attachments, and its bitmap service
+can render and mipmap independent cubemap faces.
+
+The development-only executable flags deliberately distinguish use cases:
+
+- `-dx12_dev_probe` uses a hardware adapter for the diagnostic.
+- `-dx12_dev_probe_warp` uses software rendering for the same diagnostic.
+- `-dx12_dev_game` is a private ownership path for validation. Windows builds
+  may enable it explicitly with
+  `-DFSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION=ON` alongside DX12 development
+  support and the audited shader pack. It is off by default, does not register
+  a public renderer choice, and still checks the selected desktop profile.
+
+The executable probe exercises the stock VFS and desktop UI setup, then
+verifies a retail player-menu bitmap by readback. It does not load a mission.
+`tools/directx12/desktop_preflight.py --require-validated-launch` is expected
+to reject normal release readiness until there is native test evidence.
+An assigned callback or a successful build is not proof a renderer can play
+a mission. Use a scratch retail installation and `-portable_mode` for a
+private launch, since an ordinary game session can write pilot and settings
+data. Do not enable VR, editor windows, HDR10, or unimplemented upscalers in
+the stock test profile. The private menu offers only None and FXAA for
+post-process anti-aliasing, and hides MSAA, HDR and raytraced-shadow controls.
+
+The current-frame PNG callback can capture an active RGBA8 2D target or
+desktop composition without presenting. It does not substitute an earlier
+frame for an unsupported capture. The classic POF nebula thumbnail asks for
+world-pass region pixels and is outside the private desktop readback scope.
+Stock full-nebula missions and the nebula SEXP use HTL instead; the POF
+thumbnail is legacy debug/editor-only and normally not compiled in.
+
+During implementation, run focused Windows cross-compiles, generated shader
+ABI checks, and the small standalone native probe. Reserve the opt-in linked
+Windows workflow for the whole implementation candidate. Verify linked WARP,
+stock mission and Alcubierre gameplay, and a physical Windows adapter as
+separate results; say explicitly when a test environment is unavailable.

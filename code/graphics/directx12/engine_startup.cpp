@@ -1,8 +1,12 @@
 #include "engine_startup.h"
+#include "deferred_directional_pass.h"
 #include "shader_pack.h"
 
 #include "bmpman/bmpman.h"
 #include "graphics/grinternal.h"
+#include "graphics/render.h"
+#include "graphics/shadows.h"
+#include "mod_table/mod_table.h"
 #include "graphics/paths/PathRenderer.h"
 #include "graphics/util/primitives.h"
 #include "render/batching.h"
@@ -10,6 +14,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
 #include <stdexcept>
@@ -47,6 +53,28 @@ constexpr std::array<AuditedVariant, 16> ForwardVariants{{
 	{StockShader::ForwardGlowHdrFog, "forward diffuse/glow HDR fog"},
 	{StockShader::ForwardLitGlowHdrFog, "forward lit diffuse/glow HDR fog"},
 }};
+constexpr AuditedVariant ForwardDynamic{StockShader::ForwardDynamic, "forward dynamic model"};
+constexpr AuditedVariant ForwardDynamicBatched{StockShader::ForwardDynamicBatched, "forward dynamic batched model"};
+constexpr AuditedVariant ForwardDynamicHull{StockShader::ForwardDynamicHull, "forward dynamic HDR hull"};
+constexpr AuditedVariant ForwardDynamicBatchedHull{StockShader::ForwardDynamicBatchedHull, "forward dynamic batched HDR hull"};
+constexpr AuditedVariant DeferredDynamic{StockShader::DeferredDynamic, "deferred dynamic model"};
+constexpr AuditedVariant DeferredDynamicBatched{StockShader::DeferredDynamicBatched, "deferred dynamic batched model"};
+constexpr AuditedVariant SoftParticleLayer{StockShader::SoftParticleLayer, "entry-layer soft particle"};
+constexpr AuditedVariant ThrusterDistortion{StockShader::ThrusterDistortion, "stock thruster distortion"};
+constexpr AuditedVariant TablePostEffects{StockShader::TablePostEffects, "stock table post effects"};
+constexpr AuditedVariant ShieldImpact{StockShader::ShieldImpact, "stock shield impact"};
+constexpr std::array<AuditedVariant, 4> FxaaVariants{{
+	{StockShader::FxaaLuma, "stock FXAA luma"},
+	{StockShader::FxaaLow, "stock FXAA low"},
+	{StockShader::FxaaMedium, "stock FXAA medium"},
+	{StockShader::FxaaHigh, "stock FXAA high"},
+}};
+constexpr std::array<AuditedVariant, 4> BloomVariants{{
+	{StockShader::BloomBright, "stock bloom bright"},
+	{StockShader::BloomHorizontal, "stock bloom horizontal blur"},
+	{StockShader::BloomVertical, "stock bloom vertical blur"},
+	{StockShader::BloomComposite, "stock bloom composite"},
+}};
 constexpr AuditedVariant DefaultMaterial{StockShader::DefaultMaterial, "default material"};
 constexpr AuditedVariant ToneMap{StockShader::ToneMap, "SDR tone map"};
 constexpr AuditedVariant SceneCopy{StockShader::SceneCopy, "scene copy"};
@@ -78,6 +106,15 @@ constexpr AuditedVariant LensEntryMap{StockShader::AlcubierreEntryMap, "private 
 constexpr AuditedVariant BatchedEntryLayer{StockShader::BatchedSpritesLayer, "private entry-layer sprites"};
 constexpr AuditedVariant DeferredAmbient{StockShader::DeferredAmbient, "private deferred ambient"};
 constexpr AuditedVariant DeferredPoint{StockShader::DeferredPoint, "private deferred point"};
+constexpr AuditedVariant DeferredSceneFog{StockShader::DeferredSceneFog, "stock deferred scene fog"};
+constexpr AuditedVariant DecalDerivatives{StockShader::DecalDerivatives, "stock projected decal without normal map"};
+constexpr AuditedVariant DecalSceneNormal{StockShader::DecalSceneNormal, "stock projected decal with normal map"};
+constexpr AuditedVariant ShadowCaster{StockShader::ShadowCaster, "stock shadow cascade caster"};
+constexpr AuditedVariant ForwardCsm{StockShader::ForwardDynamicCsm, "stock forward raster CSM"};
+constexpr AuditedVariant ForwardCsmBatched{StockShader::ForwardDynamicCsmBatched, "stock forward batched raster CSM"};
+constexpr AuditedVariant DeferredCsm{StockShader::DeferredDirectionalCsm, "stock deferred directional raster CSM"};
+constexpr AuditedVariant Irradiance{StockShader::Irradiance, "stock environment irradiance"};
+constexpr AuditedVariant EnvironmentAmbient{StockShader::DeferredAmbientEnvironment, "stock environment ambient resolve"};
 constexpr AuditedVariant DeferredDirectional{StockShader::DeferredDirectional, "private deferred directional"};
 
 struct ShaderOptions {
@@ -92,6 +129,14 @@ struct ShaderOptions {
 	bool deferredTube;
 	bool adaptiveLens;
 	bool adaptiveExactEntry;
+	bool fxaa;
+	bool bloom;
+	bool tablePostEffects;
+	bool volumetricNebula;
+	bool shadowCaster;
+	bool forwardCsm;
+	bool deferredCsm;
+	bool environment;
 };
 
 bool hasAuditedPair(StockShader shader)
@@ -112,7 +157,7 @@ void requireAuditedPack(const ShaderOptions& options)
 				variant.name);
 		}
 	};
-	for (const auto variant : {DefaultMaterial, ToneMap, SceneCopy, Gamma, BatchedSprites, RocketUI, NanoVG, MovieYuv}) {
+	for (const auto variant : {DefaultMaterial, ToneMap, SceneCopy, Gamma, BatchedSprites, RocketUI, NanoVG, MovieYuv, ShieldImpact, ForwardDynamic, ForwardDynamicBatched}) {
 		require(variant);
 	}
 	for (const auto& variant : ForwardVariants) {
@@ -120,6 +165,33 @@ void requireAuditedPack(const ShaderOptions& options)
 	}
 	if (options.directLens) {
 		require(DirectLens);
+	}
+	if (options.fxaa) {
+		for (const auto& variant : FxaaVariants) {
+			require(variant);
+		}
+	}
+	if (options.tablePostEffects) {
+		require(TablePostEffects);
+	}
+	if (options.shadowCaster) {
+		require(ShadowCaster);
+	}
+	if (options.forwardCsm) {
+		require(ForwardCsm);
+		require(ForwardCsmBatched);
+	}
+	if (options.deferredCsm) {
+		require(DeferredCsm);
+	}
+	if (options.environment) {
+		require(Irradiance);
+		require(EnvironmentAmbient);
+	}
+	if (options.bloom) {
+		for (const auto& variant : BloomVariants) {
+			require(variant);
+		}
 	}
 	if (options.adaptiveLens) {
 		require(LensMap);
@@ -130,20 +202,33 @@ void requireAuditedPack(const ShaderOptions& options)
 		require(BatchedEntryLayer);
 	}
 	if (options.hdrHull) {
+		require(ForwardDynamicHull);
+		require(ForwardDynamicBatchedHull);
 		for (const auto& variant : HullVariants) {
 			require(variant);
 		}
 	}
 	if (options.ordinaryDistortion) {
 		require(OrdinaryDistortion);
+		require(ThrusterDistortion);
 	}
 	if (options.softParticles) {
 		require(SoftParticle);
+		if (options.adaptiveExactEntry) {
+			require(SoftParticleLayer);
+		}
 	}
 	if (options.deferred) {
 		for (const auto variant : {DeferredDiffuse, DeferredBatched, DeferredNormalSpec, DeferredNormalSpecAmbient,
-			DeferredGlow, DeferredAmbient, DeferredUnlit}) {
+			DeferredGlow, DeferredAmbient, DeferredUnlit, DeferredDynamic, DeferredDynamicBatched, DeferredSceneFog,
+			DecalDerivatives, DecalSceneNormal}) {
 			require(variant);
+		}
+		if (options.volumetricNebula) {
+			for (const auto variant : {StockShader::VolumetricPlain, StockShader::VolumetricEdge,
+				StockShader::VolumetricNoise, StockShader::VolumetricEdgeNoise}) {
+				require({variant, "stock volumetric nebula"});
+			}
 		}
 		if (options.deferredPoint || options.deferredCone || options.deferredTube) {
 			require(DeferredPoint);
@@ -178,7 +263,35 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, const
 		return flags == SDR_FLAG_NANOVG_EDGE_AA ? std::optional{NanoVG.shader} : std::nullopt;
 	case SDR_TYPE_VIDEO_PROCESS:
 		return flags == 0 ? std::optional{MovieYuv.shader} : std::nullopt;
+	case SDR_TYPE_VOLUMETRIC_FOG: {
+		constexpr unsigned edge = SDR_FLAG_VOLUMETRICS_DO_EDGE_SMOOTHING;
+		constexpr unsigned noise = SDR_FLAG_VOLUMETRICS_NOISE;
+		if (!options.deferred || !options.volumetricNebula || (flags & ~(edge | noise))) {
+			return std::nullopt;
+		}
+		constexpr std::array variants{StockShader::VolumetricPlain, StockShader::VolumetricEdge,
+			StockShader::VolumetricNoise, StockShader::VolumetricEdgeNoise};
+		return variants[(flags & edge ? 1u : 0u) | (flags & noise ? 2u : 0u)];
+	}
+	case SDR_TYPE_SHADOW_MAP_GEN:
+		return options.shadowCaster && (flags == 0 || flags == SDR_FLAG_SHADOW_FALLBACK) ?
+			std::optional{ShadowCaster.shader} : std::nullopt;
+	case SDR_TYPE_SCENE_FOG:
+		return options.deferred && flags == 0 ? std::optional{DeferredSceneFog.shader} : std::nullopt;
+	case SDR_TYPE_DECAL:
+		if (!options.deferred) {
+			return std::nullopt;
+		}
+		if (flags == 0) {
+			return DecalDerivatives.shader;
+		}
+		return flags == SDR_FLAG_DECAL_USE_NORMAL_MAP ? std::optional{DecalSceneNormal.shader} : std::nullopt;
+	case SDR_TYPE_SHIELD_DECAL:
+		return flags == 0 ? std::optional{ShieldImpact.shader} : std::nullopt;
 	case SDR_TYPE_EFFECT_PARTICLE:
+		if (options.softParticles && options.adaptiveExactEntry && flags == SDR_FLAG_EFFECT_LAYERING) {
+			return SoftParticleLayer.shader;
+		}
 		return options.softParticles && flags == 0 ? std::optional{SoftParticle.shader} : std::nullopt;
 	case SDR_TYPE_EFFECT_DISTORTION:
 		if (options.ordinaryDistortion && flags == 0) {
@@ -187,6 +300,8 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, const
 		return options.directLens && flags == SDR_FLAG_DISTORT_ALCUBIERRE ?
 			std::optional{DirectLens.shader} : std::nullopt;
 	case SDR_TYPE_MODEL: {
+		constexpr unsigned mapped = MODEL_SDR_FLAG_SPEC | MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_AMBIENT |
+			MODEL_SDR_FLAG_MISC | MODEL_SDR_FLAG_TEAMCOLOR | MODEL_SDR_FLAG_THRUSTER | MODEL_SDR_FLAG_ALPHA_MULT;
 		if (flags & MODEL_SDR_FLAG_DEFERRED) {
 			if (!options.deferred) {
 				return std::nullopt;
@@ -202,23 +317,48 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, const
 				return DeferredNormalSpecAmbient.shader;
 			case deferred | MODEL_SDR_FLAG_NORMAL | MODEL_SDR_FLAG_SPEC | MODEL_SDR_FLAG_AMBIENT | MODEL_SDR_FLAG_GLOW:
 				return DeferredGlow.shader;
-			default: return std::nullopt;
+			default: {
+				constexpr unsigned required = MODEL_SDR_FLAG_DEFERRED | MODEL_SDR_FLAG_HDR;
+				constexpr unsigned allowed = deferred | mapped | MODEL_SDR_FLAG_GLOW | MODEL_SDR_FLAG_TRANSFORM;
+				if ((flags & required) != required || (flags & ~allowed)) {
+					return std::nullopt;
+				}
+				return flags & MODEL_SDR_FLAG_TRANSFORM ? DeferredDynamicBatched.shader : DeferredDynamic.shader;
+			}
 			}
 		}
-		if (flags & MODEL_SDR_FLAG_HULL_OPTICS) {
-			constexpr unsigned needed = MODEL_SDR_FLAG_HULL_OPTICS | MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR;
-			constexpr unsigned allowed = needed | MODEL_SDR_FLAG_LIGHT | MODEL_SDR_FLAG_GLOW;
-			if (!options.hdrHull || (flags & needed) != needed || (flags & ~allowed)) {
+		constexpr unsigned simple = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_LIGHT | MODEL_SDR_FLAG_HDR |
+			MODEL_SDR_FLAG_GLOW | MODEL_SDR_FLAG_FOG;
+		constexpr unsigned supported = simple | mapped | MODEL_SDR_FLAG_TRANSFORM;
+		if (flags & MODEL_SDR_FLAG_SHADOWS) {
+			if (!options.forwardCsm || (flags & ~(supported | MODEL_SDR_FLAG_SHADOWS))) {
 				return std::nullopt;
+			}
+			return flags & MODEL_SDR_FLAG_TRANSFORM ? ForwardCsmBatched.shader : ForwardCsm.shader;
+		}
+		if (flags & MODEL_SDR_FLAG_HULL_OPTICS) {
+			if (!options.hdrHull || !(flags & MODEL_SDR_FLAG_HDR) ||
+				(flags & ~(supported | MODEL_SDR_FLAG_HULL_OPTICS))) {
+				return std::nullopt;
+			}
+			if (flags & MODEL_SDR_FLAG_TRANSFORM) {
+				return ForwardDynamicBatchedHull.shader;
+			}
+			if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & (mapped | MODEL_SDR_FLAG_FOG))) {
+				return ForwardDynamicHull.shader;
 			}
 			const unsigned index = (flags & MODEL_SDR_FLAG_LIGHT ? 1u : 0u) |
 				(flags & MODEL_SDR_FLAG_GLOW ? 2u : 0u);
 			return HullVariants[index].shader;
 		}
-		constexpr unsigned supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_LIGHT |
-			MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_GLOW | MODEL_SDR_FLAG_FOG;
-		if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported)) {
+		if (flags & ~supported) {
 			return std::nullopt;
+		}
+		if (flags & MODEL_SDR_FLAG_TRANSFORM) {
+			return ForwardDynamicBatched.shader;
+		}
+		if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & mapped)) {
+			return ForwardDynamic.shader;
 		}
 		const unsigned index = (flags & MODEL_SDR_FLAG_LIGHT ? 1u : 0u) |
 			(flags & MODEL_SDR_FLAG_HDR ? 2u : 0u) | (flags & MODEL_SDR_FLAG_GLOW ? 4u : 0u) |
@@ -366,12 +506,21 @@ bool getProperty(gr_property property, void* destination)
 	return false;
 }
 
-bool hasCapability(gr_capability)
+// GL/Vulkan replace legacy state at a material bind. Do not use these
+// callbacks to override the material's explicit native PSO and sampler.
+template <typename Material, typename... Args, typename Track>
+auto trackMaterialSet(std::function<void(Material*, Args...)> draw, Track track)
+	-> std::function<void(Material*, Args...)>
 {
-	// The prototype must not opt gameplay into partially implemented
-	// paths. In particular the bitmap path handles some BC images, not all
-	// collections, so let stock DDS conversion handle advertised formats.
-	return false;
+	if (!draw) {
+		return {};
+	}
+	return [draw = std::move(draw), track](Material* mat, Args... args) {
+		if (mat) {
+			track(*mat);
+		}
+		draw(mat, std::forward<Args>(args)...);
+	};
 }
 
 } // namespace
@@ -407,7 +556,8 @@ std::unique_ptr<EngineStartup> EngineStartup::bootstrapGameWindow(std::unique_pt
 EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPortProperties& props,
 	EngineFrameBridge::Options options)
 {
-	if (Gr_inited || gr_screen.mode != GraphicsAPI::Default || bmpman_count_bitmaps() >= 0 || os::getMainViewport()) {
+	if (Gr_inited || gr_screen.mode != GraphicsAPI::Default || bmpman_count_bitmaps() >= 0 || os::getMainViewport() ||
+		gr_immediate_buffer_handle.isValid()) {
 		throw std::logic_error("Cannot start the D3D12 development renderer over an active graphics backend");
 	}
 	if (gr_screen.max_w <= 0 || gr_screen.max_h <= 0 || gr_screen.rendering_to_texture != -1 ||
@@ -417,12 +567,27 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	if (!props.width || !props.height || !props.display || props.enable_opengl || props.enable_vulkan) {
 		throw std::invalid_argument("D3D12 development startup requires a sized native viewport and a display");
 	}
+	const bool nativeCaster = options.stockShadowCaster;
+	if (nativeCaster) {
+		const auto count = static_cast<std::int64_t>(Num_shadow_cascades) + Num_cockpit_shadow_cascades;
+		if (Num_shadow_cascades <= 0 || Num_cockpit_shadow_cascades < 0 || count > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION ||
+			((options.stockDeferredDirectionalCsm || options.stockForwardCsm) && count > DeferredDirectionalShadow::MaxCascades) ||
+			static_cast<std::size_t>(count) != Shadow_distances.size() ||
+			static_cast<std::size_t>(count) != Shadow_smoothness_factor.size()) {
+			throw std::invalid_argument("Private stock CSM needs a supported configured cascade set");
+		}
+		if (shadow_cascade_params_initialized()) {
+			throw std::logic_error("Private native startup cannot replace active cascade parameters");
+		}
+	}
 	const ShaderOptions shaders{options.directLens, options.ordinaryDistortion, options.softParticles,
 		options.directLens && static_cast<bool>(options.toneMapping), options.deferredAmbient.has_value(),
 		options.stockSceneDeferredLights || static_cast<bool>(options.deferredPointLights),
 		options.stockSceneDeferredLights || static_cast<bool>(options.deferredDirectionalLights),
 		static_cast<bool>(options.deferredConeLights), static_cast<bool>(options.deferredTubeLights),
-		options.adaptiveLensMapDivisor > 0, options.adaptiveExactEntry};
+		options.adaptiveLensMapDivisor > 0, options.adaptiveExactEntry, static_cast<bool>(options.antiAliasing),
+		static_cast<bool>(options.bloomIntensity), options.tablePostEffects, options.stockVolumetricNebula,
+		options.stockShadowCaster, options.stockForwardCsm, options.stockDeferredDirectionalCsm, options.stockEnvironmentLighting};
 	if (options.stockSceneDeferredLights && (options.deferredPointLights || options.deferredDirectionalLights ||
 		options.deferredConeLights || options.deferredTubeLights)) {
 		throw std::invalid_argument("Private DX12 stock lights cannot mix with fixture light providers");
@@ -432,6 +597,9 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	}
 	if (shaders.adaptiveLens && (!shaders.directLens || options.adaptiveLensMapDivisor > 16)) {
 		throw std::invalid_argument("Private DX12 adaptive lens requires the direct path and a valid divisor");
+	}
+	if (shaders.volumetricNebula && !shaders.deferred) {
+		throw std::invalid_argument("Private DX12 stock volumetric nebula requires deferred lighting");
 	}
 	if (shaders.deferred && !options.toneMapping) {
 		throw std::invalid_argument("Private DX12 deferred lighting requires an HDR scene provider");
@@ -451,12 +619,14 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	_bridge = std::make_unique<EngineFrameBridge>(_viewport->toSDLWindow(), gr_screen, std::move(options));
 	_restoreDispatch = [set = gr_screen.gf_set_clip, reset = gr_screen.gf_reset_clip,
 			property = gr_screen.gf_get_property, capable = gr_screen.gf_is_capable,
-			warmup = gr_screen.gf_maybe_create_shader, coordinates = clipValues(ClipCoordinates), measures = clipValues(ClipMeasures)]() mutable noexcept {
+			warmup = gr_screen.gf_maybe_create_shader, refresh = gr_screen.gf_recompile_all_shaders,
+			coordinates = clipValues(ClipCoordinates), measures = clipValues(ClipMeasures)]() mutable noexcept {
 		gr_screen.gf_set_clip = std::move(set);
 		gr_screen.gf_reset_clip = std::move(reset);
 		gr_screen.gf_get_property = std::move(property);
 		gr_screen.gf_is_capable = std::move(capable);
 		gr_screen.gf_maybe_create_shader = std::move(warmup);
+		gr_screen.gf_recompile_all_shaders = std::move(refresh);
 		restoreClipValues(coordinates, ClipCoordinates);
 		restoreClipValues(measures, ClipMeasures);
 	};
@@ -471,16 +641,41 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		gr_screen.gf_set_clip = setClip;
 		gr_screen.gf_reset_clip = resetClip;
 		gr_screen.gf_get_property = getProperty;
-		gr_screen.gf_is_capable = hasCapability;
+		gr_screen.gf_is_capable = [this](gr_capability capability) {
+			// Do not opt into incomplete gameplay features based on hardware support.
+			return (capability == gr_capability::CAPABILITY_TIMESTAMP_QUERY && _bridge->hasTimestamps()) ||
+				(capability == gr_capability::CAPABILITY_SOFT_PARTICLES && _bridge->hasSoftParticles()) ||
+				(capability == gr_capability::CAPABILITY_DEFERRED_LIGHTING && _bridge->hasDesktopDeferredLighting()) ||
+				(capability == gr_capability::CAPABILITY_DISTORTION && _bridge->hasDesktopDistortion()) ||
+				(capability == gr_capability::CAPABILITY_S3TC && _bridge->hasDesktopS3tc()) ||
+				(capability == gr_capability::CAPABILITY_BPTC && _bridge->hasDesktopBptc()) ||
+				(capability == gr_capability::CAPABILITY_SHADOWS && _bridge->hasDesktopRasterShadows());
+		};
 		gr_screen.gf_maybe_create_shader = [shaders](shader_type type, unsigned flags) {
 			return maybeWarmStockShader(type, flags, shaders);
+		};
+		gr_screen.gf_recompile_all_shaders = [shaders](const std::function<void(std::size_t, std::size_t)>& progress) {
+			// On DX12 this request revalidates the immutable embedded pack;
+			// there is no on-disk shader compiler or silent replacement.
+			requireAuditedPack(shaders);
+			if (progress) {
+				progress(0, 1); // Stock menu treats current as the zero-based completed item.
+			}
 		};
 		gr_screen.gf_reset_clip();
 		initializingBitmaps = true;
 		bm_init();
 		installSharedGeometryHooks();
+		installLegacyDrawState();
 		initializeDevelopmentUniforms();
 		initializedUniforms = true;
+		if (nativeCaster) {
+			_ownsShadowParams = true;
+			shadow_cascade_params_init(); // Stock computes CPU frusta before beginning the first draw pass.
+			if (!shadow_cascade_params_initialized()) {
+				throw std::runtime_error("Private native startup could not allocate shadow cascade uniforms");
+			}
+		}
 		initializeDevelopmentModelHeaps();
 		initializedModelHeaps = true;
 		if (paths::PathRenderer::instance()) {
@@ -493,15 +688,21 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		}
 		batching_begin_private_renderer();
 	} catch (...) {
+		try { _bridge->discardFrame(); } catch (...) {}
+		try { _bridge->drain(); } catch (...) {}
 		if (initializingPaths) {
 			paths::PathRenderer::shutdown();
 		}
 		if (initializedModelHeaps) {
 			releaseDevelopmentModelHeaps();
 		}
+		if (_ownsShadowParams) {
+			shadow_cascade_params_shutdown();
+		}
 		if (initializedUniforms) {
 			releaseDevelopmentUniforms();
 		}
+		restoreLegacyDrawState();
 		releaseSharedGeometryHooks();
 		if (initializingBitmaps) {
 			bm_close();
@@ -521,9 +722,15 @@ EngineStartup::~EngineStartup()
 	} catch (...) {
 		// The bridge still drains the graphics queue during destruction.
 	}
+	try { _bridge->drain(); } catch (...) {}
 	batching_end_private_renderer();
+	releaseDevelopmentImmediateBuffer();
 	paths::PathRenderer::shutdown();
+	restoreLegacyDrawState();
 	releaseDevelopmentModelHeaps();
+	if (_ownsShadowParams) {
+		shadow_cascade_params_shutdown();
+	}
 	releaseDevelopmentUniforms();
 	releaseSharedGeometryHooks();
 	// bm_close still needs the renderer's live free-data callbacks.
@@ -582,6 +789,74 @@ void EngineStartup::releaseSharedGeometryHooks() noexcept
 	}
 }
 
+void EngineStartup::installLegacyDrawState()
+{
+	_restoreLegacyDrawing = [cull = gr_screen.gf_set_cull, fill = gr_screen.gf_set_fill_mode,
+			bias = gr_screen.gf_zbias, address = gr_screen.gf_set_texture_addressing, clear = gr_screen.gf_clear_states,
+			model = gr_screen.gf_render_model, primitive = gr_screen.gf_render_primitives,
+			batched = gr_screen.gf_render_primitives_batched, particle = gr_screen.gf_render_primitives_particle,
+			distortion = gr_screen.gf_render_primitives_distortion, shield = gr_screen.gf_render_shield_impact,
+			rocket = gr_screen.gf_render_rocket_primitives, nanovg = gr_screen.gf_render_nanovg,
+			movie = gr_screen.gf_render_movie]() mutable noexcept {
+		gr_screen.gf_set_cull = std::move(cull);
+		gr_screen.gf_set_fill_mode = std::move(fill);
+		gr_screen.gf_zbias = std::move(bias);
+		gr_screen.gf_set_texture_addressing = std::move(address);
+		gr_screen.gf_clear_states = std::move(clear);
+		gr_screen.gf_render_model = std::move(model);
+		gr_screen.gf_render_primitives = std::move(primitive);
+		gr_screen.gf_render_primitives_batched = std::move(batched);
+		gr_screen.gf_render_primitives_particle = std::move(particle);
+		gr_screen.gf_render_primitives_distortion = std::move(distortion);
+		gr_screen.gf_render_shield_impact = std::move(shield);
+		gr_screen.gf_render_rocket_primitives = std::move(rocket);
+		gr_screen.gf_render_nanovg = std::move(nanovg);
+		gr_screen.gf_render_movie = std::move(movie);
+	};
+	gr_screen.gf_set_cull = [this](int mode) {
+		return std::exchange(_legacyDrawState.cull, mode != 0) ? 1 : 0;
+	};
+	gr_screen.gf_set_fill_mode = [this](int mode) {
+		_legacyDrawState.fill = mode == GR_FILL_MODE_WIRE ? GR_FILL_MODE_WIRE : GR_FILL_MODE_SOLID;
+	};
+	gr_screen.gf_zbias = [this](int bias) {
+		if (bias == std::numeric_limits<int>::min()) {
+			throw std::out_of_range("D3D12 legacy depth bias cannot be safely negated");
+		}
+		_legacyDrawState.bias = bias;
+	};
+	gr_screen.gf_set_texture_addressing = [this](int mode) {
+		if (mode != TMAP_ADDRESS_WRAP && mode != TMAP_ADDRESS_CLAMP && mode != TMAP_ADDRESS_MIRROR) {
+			throw std::invalid_argument("Unknown D3D12 legacy texture addressing");
+		}
+		_legacyDrawState.addressing = mode;
+	};
+	gr_screen.gf_clear_states = [this, clear = gr_screen.gf_clear_states] {
+		_legacyDrawState = {};
+		clear();
+	};
+	const auto track = [this](const material& value) {
+		_legacyDrawState = {value.get_cull_mode(), value.get_fill_mode(), value.get_depth_bias(),
+			value.get_texture_addressing()};
+	};
+	gr_screen.gf_render_model = trackMaterialSet(gr_screen.gf_render_model, track);
+	gr_screen.gf_render_primitives = trackMaterialSet(gr_screen.gf_render_primitives, track);
+	gr_screen.gf_render_primitives_batched = trackMaterialSet(gr_screen.gf_render_primitives_batched, track);
+	gr_screen.gf_render_primitives_particle = trackMaterialSet(gr_screen.gf_render_primitives_particle, track);
+	gr_screen.gf_render_primitives_distortion = trackMaterialSet(gr_screen.gf_render_primitives_distortion, track);
+	gr_screen.gf_render_shield_impact = trackMaterialSet(gr_screen.gf_render_shield_impact, track);
+	gr_screen.gf_render_rocket_primitives = trackMaterialSet(gr_screen.gf_render_rocket_primitives, track);
+	gr_screen.gf_render_nanovg = trackMaterialSet(gr_screen.gf_render_nanovg, track);
+	gr_screen.gf_render_movie = trackMaterialSet(gr_screen.gf_render_movie, track);
+}
+
+void EngineStartup::restoreLegacyDrawState() noexcept
+{
+	if (_restoreLegacyDrawing) {
+		std::exchange(_restoreLegacyDrawing, {})();
+	}
+}
+
 void EngineStartup::drawStockSphere(material* state)
 {
 	if (!state) {
@@ -617,6 +892,91 @@ void EngineStartup::drawStockSphere(material* state)
 		_sphereBuffer = buffer;
 	}
 	gr_render_primitives(state, PRIM_TYPE_TRIS, &_sphereLayout, 0, _sphereVertexCount, _sphereBuffer, 0);
+}
+
+// Bounded normal-executable entry point, not a renderer selector. VFS and
+// initial options are ready; no gameplay or shared gr_close is entered.
+int runDevelopmentGameProbe(std::unique_ptr<os::GraphicsOperations> platform, bool warp)
+{
+	try {
+		constexpr unsigned width = 640, height = 480;
+		os::ViewPortProperties props{};
+		props.width = width;
+		props.height = height;
+		props.title = "FreeSpace Open Direct3D 12 diagnostic";
+		props.display = gr_get_preferred_display();
+		EngineFrameBridge::Options options{};
+		options.warp = warp;
+		options.gamma = [] { return 1.0f; };
+		options.vsync = [] { return false; };
+		auto startup = EngineStartup::bootstrapGameWindow(std::move(platform), props, std::move(options), width, height);
+		struct DesktopUi {
+			EngineFrameBridge& bridge;
+			std::function<void()> cleanup;
+			~DesktopUi()
+			{
+				try { bridge.discardFrame(); } catch (...) {}
+				try { bridge.drain(); } catch (...) {}
+				cleanup();
+			}
+		} desktop{startup->frameBridge(), initializeDevelopmentDesktopUi()};
+
+		if (gr_set_cull(1) != 0 || gr_set_cull(0) != 1) {
+			throw std::runtime_error("DX12 diagnostic did not preserve legacy cull state.");
+		}
+		auto bitmap = bm_load("ChoosePilot");
+		if (bitmap < 0) {
+			bitmap = bm_load("2_ChoosePilot");
+		}
+		if (bitmap < 0) {
+			throw std::runtime_error("Stock ChoosePilot menu bitmap not found in the game VFS.");
+		}
+		constexpr std::array<UINT, 2> sample{width / 2, height / 2};
+		auto render = [&](int red, int blue, bool draw) {
+			gr_setup_frame();
+			gr_set_clear_color(red, 0, blue);
+			gr_clear();
+			if (draw) {
+				gr_set_bitmap(bitmap);
+				gr_bitmap_uv(0, 0, width, height, 0.0f, 0.0f, 1.0f, 1.0f, GR_RESIZE_NONE);
+				gr_set_color(255, 255, 255);
+				gr_string(6, 6, "Direct3D 12", GR_RESIZE_NONE);
+			}
+			std::array<std::uint8_t, 4> pixel{};
+			bool presented = false;
+			struct RestoreFlip {
+				std::function<void()> previous;
+				~RestoreFlip() { gr_screen.gf_flip = std::move(previous); }
+			} restore{gr_screen.gf_flip};
+			gr_screen.gf_flip = [&] { presented = startup->frameBridge().flip(&pixel, sample); };
+			// Exercise shared desktop frame retirement without dispatching Lua
+			// game scripts. Only the native present adds diagnostic readback.
+			gr_flip(false);
+			if (!presented) {
+				throw std::runtime_error("DX12 diagnostic could not present a frame.");
+			}
+			return pixel;
+		};
+		const auto clearBlue = render(0, 255, false);
+		const auto clearRed = render(255, 0, false);
+		const auto drawnBlue = render(0, 255, true);
+		const auto drawnRed = render(255, 0, true);
+		if (clearBlue[2] <= 240 || clearBlue[0] >= 15 || clearRed[0] <= 240 || clearRed[2] >= 15 ||
+			(std::equal(clearBlue.begin(), clearBlue.begin() + 3, drawnBlue.begin()) &&
+				std::equal(clearRed.begin(), clearRed.begin() + 3, drawnRed.begin()))) {
+			throw std::runtime_error("DX12 diagnostic readback did not confirm the stock menu bitmap.");
+		}
+		bm_release(bitmap);
+		mprintf(("PASS: DX12 %s, normal game VFS, desktop UI consumers and menu bitmap readback. Not a playthrough.\n",
+			warp ? "WARP" : "hardware"));
+		std::printf("PASS: DX12 %s, normal game VFS, desktop UI consumers and menu bitmap readback. Not a playthrough.\n",
+			warp ? "WARP" : "hardware");
+		return 0;
+	} catch (const std::exception& e) {
+		mprintf(("DX12 development diagnostic failed: %s\n", e.what()));
+		std::fprintf(stderr, "DX12 development diagnostic failed: %s\n", e.what());
+		return 1;
+	}
 }
 
 } // namespace graphics::directx12

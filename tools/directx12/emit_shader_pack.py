@@ -10,6 +10,14 @@ from compile_shader_probe import shader_groups, shader_source
 
 FAMILIES = {
     "DefaultMaterial": "stock-default_material",
+    "ForwardDynamic": "model-forward-dynamic",
+    "ForwardDynamicBatched": "model-forward-dynamic-batched",
+    "ForwardDynamicHull": "model-forward-dynamic-hull",
+    "ForwardDynamicBatchedHull": "model-forward-dynamic-batched-hull",
+    "DeferredDynamic": "model-deferred-diffuse-hdr-dynamic",
+    "DeferredDynamicBatched": "model-deferred-diffuse-hdr-dynamic-batched",
+    "SoftParticleLayer": "stock-particle-soft-layer",
+    "ThrusterDistortion": "distortion-thruster",
     "ForwardDiffuse": "model-forward-diffuse",
     "ForwardDiffuseHdr": "model-forward-diffuse-hdr",
     "ForwardLit": "model-forward-lit",
@@ -19,7 +27,25 @@ FAMILIES = {
     "ForwardLitGlow": "model-forward-lit-glow",
     "ForwardLitGlowHdr": "model-forward-lit-glow-hdr",
     "ToneMap": "scene-tonemap",
+    "DeferredSceneFog": "scene-fog-depth",
+    "VolumetricPlain": "scene-volumetric-plain",
+    "VolumetricEdge": "scene-volumetric-edge",
+    "VolumetricNoise": "scene-volumetric-noise",
+    "VolumetricEdgeNoise": "scene-volumetric-edge-noise",
+    "BloomBright": "scene-bloom-bright",
+    "BloomHorizontal": "scene-bloom-horizontal",
+    "BloomVertical": "scene-bloom-vertical",
+    "BloomComposite": "scene-bloom-composite",
+    "ShieldImpact": "stock-shield_decal",
+    "DecalDerivatives": "scene-decal-derivatives",
+    "DecalSceneNormal": "scene-decal-normal",
+    "FxaaLuma": "scene-fxaa-luma",
+    "FxaaLow": "scene-fxaa-low",
+    "FxaaMedium": "scene-fxaa-medium",
+    "FxaaHigh": "scene-fxaa-high",
+    "TablePostEffects": "scene-table-post-effects",
     "SceneCopy": "scene-copy",
+    "Irradiance": "environment-irradiance",
     "Gamma": "scene-gamma",
     "BatchedSprites": "batched-sprites-color",
     "AlcubierreDirect": "alcubierre-direct",
@@ -30,6 +56,7 @@ FAMILIES = {
     "SoftParticle": "stock-particle-soft",
     "DeferredDiffuseHdr": "model-deferred-diffuse-hdr",
     "DeferredAmbient": "deferred-ambient",
+    "DeferredAmbientEnvironment": "deferred-ambient-environment",
     "DeferredPoint": "deferred-point",
     "DeferredDirectional": "deferred-directional",
     "AlcubierreLensMap": "alcubierre-lens-map",
@@ -43,10 +70,14 @@ FAMILIES = {
     "DeferredDiffuseHdrUnlit": "model-deferred-diffuse-hdr-unlit",
     "BatchedSpritesLayer": "batched-sprites-layer",
     "DeferredDiffuseHdrBatched": "model-deferred-diffuse-hdr-batched",
+    "ShadowCaster": "stock-shadow-caster",
+    "ForwardDynamicCsm": "model-forward-dynamic-csm",
+    "ForwardDynamicCsmBatched": "model-forward-dynamic-csm-batched",
+    "DeferredDirectionalCsm": "deferred-directional-csm",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"
-    for kind, group in FAMILIES.items() if group.startswith("model-forward-")
+    for kind, group in FAMILIES.items() if group.startswith("model-forward-") and "-dynamic" not in group
 })
 FAMILIES.update({
     kind + "Hull": FAMILIES[kind] + "-hull"

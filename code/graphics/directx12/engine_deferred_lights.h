@@ -7,14 +7,17 @@ struct matrix4;
 namespace graphics::directx12 {
 
 class DeferredAmbientPass;
+struct DeferredEnvironment;
+struct DeferredDirectionalShadow;
 class DeferredDirectionalPass;
 class DeferredPointPass;
 
-// Private unshadowed stock scene-light adapter. Call at deferred finish with
-// the live scene camera, outside of any model instance. No IBL, RTAO, fog,
-// or public renderer capability is provided.
+// Private stock scene-light adapter. Optional IBL and directional shadows
+// are accepted only with the matching resources. No RTAO or local shadows.
+bool stockDeferredHasDirectionalLight() noexcept;
 void drawStockDeferredLights(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const SceneTargets::DeferredLightingViews& target, DeferredAmbientPass& ambient, DeferredDirectionalPass& directional,
-	DeferredPointPass& volume, const matrix4& view, const matrix4& projection, float nearPlane, bool openGlClipDepth);
+	DeferredPointPass& volume, const matrix4& view, const matrix4& projection, float nearPlane, bool openGlClipDepth,
+	const DeferredEnvironment* environment = nullptr, const DeferredDirectionalShadow* directionalShadow = nullptr);
 
 } // namespace graphics::directx12

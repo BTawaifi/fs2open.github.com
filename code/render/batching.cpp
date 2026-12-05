@@ -8,6 +8,7 @@
 */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include "render/batching.h"
@@ -169,11 +170,42 @@ batching_emitter_scope::~batching_emitter_scope()
 // in both, and each fragment of it is kept in the draw it belongs to (alcubierre-layer.sdr). With no field in view every
 // emitter is in layer 0, which is the order of the unmodified engine. Sample points on the emitter decide the layer.
 // An entry map serves one straddled field per frame; the frame's first two straddled fields each get one.
-static constexpr int ENTRY_MAPS = 2;
+static constexpr int ENTRY_MAPS = AlcubierreEntryMapSlots;
 static int Entry_owner_ids[ENTRY_MAPS] = {-1, -1};
 static int Entry_owner_frame = -1;
 static int Layered_batch_frame = -1;
 static int Straddler_batch_frame = -1;
+// Native ownership is resolved at phase 0, after the nearest lens slots
+// are known. Record distinct owners in actual emitter enqueue order.
+static SCP_vector<int> Native_entry_candidates;
+static int Native_entry_candidate_frame = -1;
+static void batching_clear_straddlers(bool purge = false);
+
+
+static bool batching_claim_entry_owner(int transit)
+{
+	if (transit < 0) {
+		return false;
+	}
+	if (Entry_owner_frame != Framecount) {
+		Entry_owner_frame = Framecount;
+		for (auto& owner : Entry_owner_ids) {
+			owner = -1;
+		}
+	}
+	for (const int owner : Entry_owner_ids) {
+		if (owner == transit) {
+			return true;
+		}
+	}
+	for (auto& owner : Entry_owner_ids) {
+		if (owner < 0) {
+			owner = transit;
+			return true;
+		}
+	}
+	return false;
+}
 
 static batch_layer batching_layer_of_points(const vec3d* points, int count, float radius)
 {
@@ -196,25 +228,20 @@ static batch_layer batching_layer_of_points(const vec3d* points, int count, floa
 		}
 		// One entry map serves one field, so at most ENTRY_MAPS fields are split per frame; a straddler of another field is
 		// placed by its centre.
-		if ( Entry_owner_frame != Framecount ) {
-			Entry_owner_frame = Framecount;
-			for (int& owner : Entry_owner_ids) {
-				owner = -1;
+		if (lensSupport == AlcubierreLensSupport::NativeLayered && straddle >= 0) {
+			result.layer = 2;
+			result.entry_id = straddle;
+			// Clipped sprites and polygons start their sample list at a corner,
+			// not the centre. Use the visible samples' centroid for the whole
+			// primitive fallback if this transit does not receive an entry map.
+			auto centre = points[0];
+			for (int i = 1; i < count; ++i) {
+				vm_vec_add2(&centre, &points[i]);
 			}
-		}
-		int owner_index = -1;
-		for (int i = 0; i < ENTRY_MAPS && owner_index < 0; ++i) {
-			if (Entry_owner_ids[i] == straddle) {
-				owner_index = i;
-			}
-		}
-		for (int i = 0; i < ENTRY_MAPS && owner_index < 0; ++i) {
-			if (Entry_owner_ids[i] < 0) {
-				Entry_owner_ids[i] = straddle;
-				owner_index = i;
-			}
-		}
-		if ( owner_index >= 0 ) {
+			vm_vec_scale(&centre, 1.0f / count);
+			result.native_fallback_layer =
+				shipfx_alcubierre_light_crosses_field(centre, Batching_emitter_owner) ? 0 : 1;
+		} else if (batching_claim_entry_owner(straddle)) {
 			result.layer = 2;
 			result.entry_id = straddle;
 		} else {
@@ -294,10 +321,30 @@ primitive_batch* batching_find_batch(int texture, batch_info::material_type mate
 	// Use the base texture for finding the batch item since all items can reuse the same texture array
 	auto base_tex = bm_get_base_frame(texture);
 
+	if (layer.layer == 2 && gr_alcubierre_lens_support() == AlcubierreLensSupport::NativeLayered) {
+		if (layer.entry_id < 0) {
+			layer = {};
+		} else {
+			if (Native_entry_candidate_frame != Framecount) {
+				// Discard a missed previous phase 2 before accepting new
+				// layer-2 vertices; phase-0 cleanup would delete both.
+				if (Straddler_batch_frame != Framecount) {
+					batching_clear_straddlers(true);
+				}
+				Native_entry_candidates.clear();
+				Native_entry_candidate_frame = Framecount;
+			}
+			if (std::find(Native_entry_candidates.begin(), Native_entry_candidates.end(), layer.entry_id) ==
+				Native_entry_candidates.end()) {
+				Native_entry_candidates.push_back(layer.entry_id);
+			}
+		}
+	}
 	batch_info query(material_id, base_tex, prim_type, thruster);
 	query.warp_slot = warp_slot;
 	query.layer = layer.layer;
 	query.entry_id = layer.entry_id;
+	query.native_fallback_layer = layer.native_fallback_layer;
 	if (layer.layer != 0) {
 		Layered_batch_frame = Framecount;
 		if (layer.layer == 2) {
@@ -932,6 +979,17 @@ void batching_add_volume_bitmap_rotated(int texture, vertex *pnt, float angle, f
 	batch->set_motion(first_vertex, motion);
 }
 
+// Ordinary distortion can use a native scene snapshot without changing
+// the Alcubierre map and timer capabilities of the renderer.
+static bool batching_stock_distortion_supported()
+{
+	if (gr_screen.gf_stock_distortion_ready) {
+		return gr_screen.gf_stock_distortion_ready();
+	}
+	return gr_alcubierre_lens_support() == AlcubierreLensSupport::LegacyDistortion &&
+		gr_is_capable(gr_capability::CAPABILITY_DISTORTION);
+}
+
 void batching_add_distortion_bitmap_rotated(int texture, vertex *pnt, float angle, float rad, float alpha, float depth)
 {
 	Assertion((texture >= 0), "batching_add_...() attempted for invalid texture");
@@ -939,8 +997,7 @@ void batching_add_distortion_bitmap_rotated(int texture, vertex *pnt, float angl
 		return;
 	}
 
-	if (gr_alcubierre_lens_support() != AlcubierreLensSupport::LegacyDistortion ||
-		!gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+	if (!batching_stock_distortion_supported()) {
 		return;
 	}
 
@@ -959,8 +1016,7 @@ void batching_add_distortion_beam(int texture, vec3d *start, vec3d *end, float w
 		return;
 	}
 
-	if (gr_alcubierre_lens_support() != AlcubierreLensSupport::LegacyDistortion ||
-		!gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+	if (!batching_stock_distortion_supported()) {
 		return;
 	}
 
@@ -983,7 +1039,7 @@ static int Warp_bubble_frame = -1;
 
 // Slots are handed out per frame in the order bubbles ask for them. When more bubbles than slots are live, the
 // farthest bubble loses its lensing: a nearer one takes over the farthest slot and its view.
-static int batching_claim_warp_bubble_slot(int bubble_id, const AlcubierreBubbleView& view, bool& needs_quad)
+static int batching_claim_warp_bubble_slot(int bubble_id, const AlcubierreBubbleView& view, bool native, bool& needs_quad)
 {
 	needs_quad = true;
 	if (Warp_bubble_frame != Framecount) {
@@ -1012,9 +1068,21 @@ static int batching_claim_warp_bubble_slot(int bubble_id, const AlcubierreBubble
 	if (view.depth_plane >= Warp_bubble_views[farthest].depth_plane) {
 		return -1;
 	}
+	if (native) {
+		// A native entry map and the lens quad must both use the current
+		// owner's bitmap. Different fireballs can use different glow maps or
+		// animation slices, so reusing the evicted owner's quad is incorrect.
+		batch_info previous(batch_info::WARP_BUBBLE, bm_get_base_frame(Warp_bubble_textures[farthest]),
+			PRIM_TYPE_TRIS, false);
+		previous.warp_slot = farthest;
+		const auto batch = Batching_primitives.find(previous);
+		if (batch != Batching_primitives.end()) {
+			batch->second.clear();
+		}
+	}
 	Warp_bubble_ids[farthest] = bubble_id;
 	Warp_bubble_views[farthest] = view;
-	needs_quad = false;
+	needs_quad = native;
 	return farthest;
 }
 
@@ -1056,7 +1124,8 @@ void batching_add_warp_bubble(int texture, int bubble_id, const AlcubierreBubble
 	}
 
 	bool needs_quad = true;
-	const int slot = batching_claim_warp_bubble_slot(bubble_id, view, needs_quad);
+	const int slot = batching_claim_warp_bubble_slot(bubble_id, view,
+		lensSupport == AlcubierreLensSupport::NativeLayered, needs_quad);
 	if (slot < 0 || !needs_quad) {
 		return;
 	}
@@ -1110,21 +1179,14 @@ void batching_add_line(vec3d *start, vec3d *end, float widthStart, float widthEn
 
 	if (lineTexture < 0)
 	{
-		//We only need a single pixel sized texture to render as many lines as we want. 
-		//If it doesn't exist yet, then we make one!
-		auto previous_target = gr_screen.rendering_to_texture;
-
-		//The texture needs to be colored white, otherwise the line will render
-		//as black (or invisible if in translucent mode) no matter which color the user picks		
-		lineTexture = bm_make_render_target(1, 1, BMP_FLAG_RENDER_TARGET_STATIC);
-		bm_set_render_target(lineTexture);			
-		color temp = gr_screen.current_color; 			//Store our working color
-		color c;
-		gr_init_color(&c, 255, 255, 255);
-		gr_set_color_fast(&c); 							//set white as the working color
-		gr_pixel(0, 0, GR_RESIZE_NONE);					//paint the pixel to the texture
-		gr_set_color_fast(&temp);						//Reset our working color
-		bm_set_render_target(previous_target);			//Reset our render target
+		// Batches only sample this white texel. No render target or CPU
+		// readback is needed, and BMPMan borrows the backing bytes.
+		static ubyte whitePixel[4]{255, 255, 255, 255};
+		lineTexture = bm_create(32, 1, 1, whitePixel, BMP_TEX_XPARENT);
+		if (lineTexture < 0)
+		{
+			return;
+		}
 	}
 
 	const batch_layer layer = batching_layer_of(*start, *end, std::max(widthStart, widthEnd));
@@ -1428,37 +1490,59 @@ static void batching_lens_pressure_update(float frame_ms)
 	}
 }
 
-// Reads the samples that are at least two frames old and available; stops at the first one that is not.
-static void batching_lens_gpu_poll()
+static bool batching_native_lens_timestamps()
+{
+	return gr_screen.gf_is_capable && gr_is_capable(gr_capability::CAPABILITY_TIMESTAMP_QUERY) &&
+		gr_screen.gf_create_query_object && gr_screen.gf_query_value && gr_screen.gf_query_value_available &&
+		gr_screen.gf_get_query_value && gr_screen.gf_delete_query_object;
+}
+
+static void batching_delete_lens_sample(const LensGpuSample& sample)
+{
+	gr_delete_query_object(sample.begin);
+	gr_delete_query_object(sample.end);
+}
+
+// Reads frames at least two draws old without ever waiting. Native deferred
+// discard marks an expired query ready with no value, not a fast frame.
+static void batching_lens_gpu_poll(bool native = false)
 {
 	size_t used = 0;
 	int current_frame = -1;
 	float frame_ms = 0.0f;
 	for (; used < Lens_gpu_samples.size(); ++used) {
 		const LensGpuSample& sample = Lens_gpu_samples[used];
-		if (Framecount - sample.frame < 2 || !gr_query_value_available(sample.begin) || !gr_query_value_available(sample.end)) {
+		const int age = Framecount - sample.frame;
+		if (age < 2) {
 			break;
+		}
+		if (!gr_query_value_available(sample.begin) || !gr_query_value_available(sample.end)) {
+			if (native && age > 8) {
+				continue;
+			}
+			break;
+		}
+		const std::uint64_t begin = gr_get_query_value(sample.begin);
+		const std::uint64_t end = gr_get_query_value(sample.end);
+		if (native && (begin == 0 || end == 0)) {
+			continue;
 		}
 		if (current_frame >= 0 && sample.frame != current_frame) {
 			batching_lens_pressure_update(frame_ms);
 			frame_ms = 0.0f;
 		}
 		current_frame = sample.frame;
-		const std::uint64_t begin = gr_get_query_value(sample.begin);
-		const std::uint64_t end = gr_get_query_value(sample.end);
 		frame_ms += end > begin ? static_cast<float>(end - begin) * 1.0e-6f : 0.0f;
 	}
 	if (current_frame >= 0) {
 		batching_lens_pressure_update(frame_ms);
 	}
 	for (size_t i = 0; i < used; ++i) {
-		gr_delete_query_object(Lens_gpu_samples[i].begin);
-		gr_delete_query_object(Lens_gpu_samples[i].end);
+		batching_delete_lens_sample(Lens_gpu_samples[i]);
 	}
 	Lens_gpu_samples.erase(Lens_gpu_samples.begin(), Lens_gpu_samples.begin() + used);
 	while (Lens_gpu_samples.size() > 16) {
-		gr_delete_query_object(Lens_gpu_samples.front().begin);
-		gr_delete_query_object(Lens_gpu_samples.front().end);
+		batching_delete_lens_sample(Lens_gpu_samples.front());
 		Lens_gpu_samples.erase(Lens_gpu_samples.begin());
 	}
 }
@@ -1502,9 +1586,55 @@ static float batching_lens_tolerance(bool loose)
 	return alcubierre_lens_config().loose_tolerance * (Lens_pressure >= 2 ? 2.0f : 1.0f);
 }
 
-// Adaptive keeps its choice per bubble slot: it switches to the loose tolerance above the threshold and back to the
-// default below 70 % of it.
-static bool batching_lens_use_loose(int slot, const AlcubierreBubbleView* view)
+// Slots are reassigned by render traversal each frame, so native adaptive
+// hysteresis follows the warp transit, not the transient rendering slot.
+struct NativeLensHistory {
+	struct Entry { int transit = -1; bool loose = false; };
+	struct Bucket { int frame = -1; std::array<Entry, WARP_BUBBLE_SLOTS> entries{}; };
+	std::array<Bucket, 2> buckets{};
+
+	constexpr bool update(int frame, int transit, bool adaptive, float coverage, float threshold)
+	{
+		auto& current = buckets[frame & 1];
+		const auto& previous = buckets[(frame & 1) ^ 1];
+		if (current.frame != frame) {
+			current = {};
+			current.frame = frame;
+		}
+		bool wasLoose = false;
+		if (frame > 0 && previous.frame == frame - 1) {
+			for (const auto& entry : previous.entries) {
+				if (entry.transit == transit) {
+					wasLoose = entry.loose;
+					break;
+				}
+			}
+		}
+		const bool loose = adaptive && coverage > (wasLoose ? 0.7f * threshold : threshold);
+		for (auto& entry : current.entries) {
+			if (entry.transit == transit || entry.transit < 0) {
+				entry = {transit, loose};
+				break;
+			}
+		}
+		return loose;
+	}
+};
+
+static_assert([] {
+	NativeLensHistory history;
+	return history.update(4, 11, true, 0.6f, 0.5f) &&
+		!history.update(4, 12, true, 0.4f, 0.5f) &&
+		!history.update(5, 12, true, 0.4f, 0.5f) &&
+		history.update(5, 11, true, 0.4f, 0.5f) &&
+		!history.update(7, 11, true, 0.4f, 0.5f);
+}(), "Native lens hysteresis follows a transit through slot swaps and forgets missed frames");
+
+static NativeLensHistory Native_lens_history;
+
+// Adaptive switches to loose tolerance above the threshold and back to
+// default below 70% of it. Legacy keeps its original slot-based history.
+static bool batching_lens_use_loose(int slot, const AlcubierreBubbleView* view, bool native = false)
 {
 	static bool state[WARP_BUBBLE_SLOTS] = {};
 	if (view == nullptr || slot < 0 || slot >= WARP_BUBBLE_SLOTS) {
@@ -1513,7 +1643,11 @@ static bool batching_lens_use_loose(int slot, const AlcubierreBubbleView* view)
 	const int mode = batching_lens_res_mode();
 	const float coverage = batching_bubble_coverage(*view);
 	bool loose = mode == 2;
-	if (mode == 1) {
+	if (native) {
+		const bool localLoose = Native_lens_history.update(Framecount, Warp_bubble_ids[slot], mode == 1,
+			coverage, mode == 1 ? batching_lens_cover_threshold() : 0.0f);
+		loose |= mode == 1 && (localLoose || Lens_pressure > 0);
+	} else if (mode == 1) {
 		const float threshold = batching_lens_cover_threshold();
 		state[slot] = state[slot] ? coverage > 0.7f * threshold : coverage > threshold;
 		loose = state[slot] || Lens_pressure > 0;
@@ -1527,11 +1661,14 @@ static bool batching_lens_use_loose(int slot, const AlcubierreBubbleView* view)
 static int batching_get_entry_map(int index);
 static int batching_entry_index(int entry_id);
 static bool batching_entry_map_ready();
+static bool batching_layer_entry_ready(int entry_id);
+static int batching_layer_entry_handle(int entry_id);
 
 static void batching_apply_layer_filter(material* material_def, const primitive_batch_item* item)
 {
-	if (item->batch_item_info.layer == 2 && Batching_split_filter != 0) {
-		material_def->set_layer_filter(Batching_split_filter, batching_get_entry_map(batching_entry_index(item->batch_item_info.entry_id)));
+	if (item->batch_item_info.layer == 2 && Batching_split_filter != 0 &&
+		batching_layer_entry_ready(item->batch_item_info.entry_id)) {
+		material_def->set_layer_filter(Batching_split_filter, batching_layer_entry_handle(item->batch_item_info.entry_id));
 	}
 }
 
@@ -1587,7 +1724,8 @@ void batching_render_batch_item(primitive_batch_item* item,
 	primitive_type prim_type,
 	gr_buffer_handle buffer_num)
 {
-	if (item->batch_item_info.layer == 2 && batching_layer_only() != 0 && Batching_split_filter != 0 && Batching_split_filter != batching_layer_only()) {
+	if (item->batch_item_info.layer == 2 && batching_layer_only() != 0 && Batching_split_filter != 0 &&
+		Batching_split_filter != batching_layer_only() && batching_layer_entry_ready(item->batch_item_info.entry_id)) {
 		return;
 	}
 	GR_DEBUG_SCOPE("Batching render item");
@@ -1613,7 +1751,23 @@ void batching_render_batch_item(primitive_batch_item* item,
 		const AlcubierreBubbleView* view = batching_get_warp_bubble_view(item->batch_item_info.warp_slot);
 		material_def.set_warp_bubble(view);
 		alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_LENS_DRAW, alcubierre_perf::GPU_LENS);
-		if (gr_alcubierre_lens_support() == AlcubierreLensSupport::DirectOnly) {
+		const auto lensSupport = gr_alcubierre_lens_support();
+		if (lensSupport == AlcubierreLensSupport::NativeLayered) {
+			// Native targets belong to the bridge; pass 0 carries the
+			// stock fallback and the bridge may promote to resolve 2/4.
+			if (alcubierre_lens_config().mode == 3) {
+				const bool loose = batching_lens_use_loose(item->batch_item_info.warp_slot, view, true);
+				material_def.set_lens_pass(0, 0, 0, batching_lens_tolerance(loose));
+				material_def.set_lens_effort(batching_lens_effort());
+			}
+			const bool measure = alcubierre_lens_config().mode == 3 && alcubierre_lens_config().governor &&
+				batching_lens_res_mode() == 1 && batching_native_lens_timestamps();
+			const int query = measure ? batching_lens_gpu_begin() : -1;
+			batching_render_lens_tiles(&material_def, item, layout, buffer_num);
+			batching_lens_gpu_end(query);
+			return;
+		}
+		if (lensSupport == AlcubierreLensSupport::DirectOnly) {
 			// Retain the stock tiled scissor and far-to-near snapshots;
 			// pass 0 comes from the unchanged distortion material default.
 			batching_render_lens_tiles(&material_def, item, layout, buffer_num);
@@ -1674,7 +1828,8 @@ void batching_allocate_and_load_buffer(primitive_batch_buffer *draw_queue, bool 
 
 		item->offset = offset;
 		item->n_verts = item->batch->load_buffer((batch_vertex*)draw_queue->buffer_ptr, offset);
-		if ( !(retain_straddlers && item->batch_item_info.layer == 2) ) {
+		if (!(retain_straddlers && item->batch_item_info.layer == 2 &&
+			batching_layer_entry_ready(item->batch_item_info.entry_id))) {
 			item->batch->clear();
 		}
 
@@ -1694,6 +1849,9 @@ static int Entry_map_screen_w[ENTRY_MAPS] = {0, 0};
 static int Entry_map_screen_h[ENTRY_MAPS] = {0, 0};
 static bool Entry_map_failed[ENTRY_MAPS] = {false, false};
 static bool Entry_map_ready = false;
+static bool Native_entry_map_ready[ENTRY_MAPS]{};
+static gr_buffer_handle Native_entry_quad_buffer;
+static vertex_layout Native_entry_quad_layout;
 static int Straddler_frame = -1;
 
 static bool batching_entry_map_ready()
@@ -1703,12 +1861,33 @@ static bool batching_entry_map_ready()
 
 static int batching_entry_index(int entry_id)
 {
+	if (entry_id < 0) {
+		return -1;
+	}
 	for (int i = 0; i < ENTRY_MAPS; ++i) {
 		if (Entry_owner_ids[i] == entry_id) {
 			return i;
 		}
 	}
-	return 0;
+	return -1;
+}
+
+static bool batching_layer_entry_ready(int entry_id)
+{
+	const int index = batching_entry_index(entry_id);
+	if (!Entry_map_ready || index < 0) {
+		return false;
+	}
+	const auto support = gr_alcubierre_lens_support();
+	return support == AlcubierreLensSupport::LegacyDistortion ||
+		(support == AlcubierreLensSupport::NativeLayered && Native_entry_map_ready[index]);
+}
+
+static int batching_layer_entry_handle(int entry_id)
+{
+	const int index = batching_entry_index(entry_id);
+	return gr_alcubierre_lens_support() == AlcubierreLensSupport::NativeLayered
+		? gr_alcubierre_native_entry_token(index) : batching_get_entry_map(index);
 }
 
 static int batching_get_entry_map(int index)
@@ -1754,6 +1933,31 @@ static int batching_find_bubble_slot(int bubble_id)
 		}
 	}
 	return -1;
+}
+
+static bool batching_render_native_entry_map(int slot, int index)
+{
+	if (slot < 0 || Warp_bubble_textures[slot] < 0 || !gr_screen.gf_alcubierre_prepare_entry) {
+		return false;
+	}
+	if (!Native_entry_quad_buffer.isValid()) {
+		Native_entry_quad_layout = vertex_layout{};
+		batch_info info(batch_info::WARP_BUBBLE, -1, PRIM_TYPE_TRIS, false);
+		batching_setup_vertex_layout(&Native_entry_quad_layout, batching_determine_vertex_layout(&info));
+		const batch_vertex corner[4]{batching_warp_quad_vertex(1.0f, 0.0f, 0.0f), batching_warp_quad_vertex(0.0f, 0.0f, 0.0f),
+			batching_warp_quad_vertex(0.0f, 1.0f, 0.0f), batching_warp_quad_vertex(1.0f, 1.0f, 0.0f)};
+		const batch_vertex vertices[6]{corner[0], corner[1], corner[2], corner[0], corner[2], corner[3]};
+		Native_entry_quad_buffer = gr_create_buffer(BufferType::Vertex, BufferUsageHint::Static);
+		if (!Native_entry_quad_buffer.isValid()) {
+			return false;
+		}
+		gr_update_buffer_data(Native_entry_quad_buffer, sizeof(vertices), vertices);
+	}
+
+	distortion_material material_def;
+	material_set_distortion(&material_def, bm_get_base_frame(Warp_bubble_textures[slot]), false);
+	material_def.set_warp_bubble(batching_get_warp_bubble_view(slot));
+	return gr_screen.gf_alcubierre_prepare_entry(index, &material_def, &Native_entry_quad_layout, Native_entry_quad_buffer);
 }
 
 // Traces the entry of the field of one bubble into the entry map, with the pass of the lens shader that writes it.
@@ -1814,11 +2018,16 @@ static size_t batching_straddler_vertices()
 	return count;
 }
 
-static void batching_clear_straddlers()
+static void batching_clear_straddlers(bool purge)
 {
-	for (auto& bi : Batching_primitives) {
-		if (bi.first.layer == 2) {
-			bi.second.clear();
+	for (auto it = Batching_primitives.begin(); it != Batching_primitives.end();) {
+		if (it->first.layer != 2) {
+			++it;
+		} else if (purge) {
+			it = Batching_primitives.erase(it);
+		} else {
+			it->second.clear();
+			++it;
 		}
 	}
 }
@@ -1842,9 +2051,11 @@ void batching_load_buffers(int phase)
 			continue;
 		}
 		if (is_distortion) {
+			const bool ordinary = bi.first.mat_type == batch_info::DISTORTION;
 			const auto lensSupport = gr_alcubierre_lens_support();
-			if (lensSupport == AlcubierreLensSupport::Unavailable ||
-				(lensSupport == AlcubierreLensSupport::DirectOnly && bi.first.mat_type == batch_info::DISTORTION)) {
+			const bool supported = ordinary && gr_screen.gf_stock_distortion_ready ? gr_screen.gf_stock_distortion_ready() :
+				lensSupport != AlcubierreLensSupport::Unavailable && !(ordinary && lensSupport == AlcubierreLensSupport::DirectOnly);
+			if (!supported) {
 				// The native scope may have ended since enqueue. Never carry
 				// a stale unsupported draw into a later frame.
 				if (bi.second.num_verts() > 0) {
@@ -1854,8 +2065,14 @@ void batching_load_buffers(int phase)
 			}
 		}
 		if ( !is_distortion ) {
-			const int layer = bi.first.layer;
-			if ( phase == 2 ? (layer == 0 || (layer == 2 && !Entry_map_ready)) : layer == 1 ) {
+			int layer = bi.first.layer;
+			if (layer == 2 && gr_alcubierre_lens_support() == AlcubierreLensSupport::NativeLayered &&
+				batching_entry_index(bi.first.entry_id) < 0) {
+				// A straddler that cannot get a surviving native map is
+				// drawn whole on its classified centre side, exactly once.
+				layer = bi.first.native_fallback_layer;
+			}
+			if ( phase == 2 ? (layer == 0 || (layer == 2 && !batching_layer_entry_ready(bi.first.entry_id))) : layer == 1 ) {
 				continue;
 			}
 		}
@@ -1939,13 +2156,39 @@ void batching_render_buffer(primitive_batch_buffer *buffer)
 static void batching_flush_phase(int phase)
 {
 	if (phase == 0) {
-		if (Straddler_frame >= 0 && Straddler_frame != Framecount) {
-			batching_clear_straddlers();
+		if (Straddler_frame >= 0 && Straddler_frame != Framecount &&
+			(!Batching_private_renderer || Straddler_batch_frame != Framecount)) {
+			batching_clear_straddlers(Batching_private_renderer);
 		}
 		Straddler_frame = -1;
 		Entry_map_ready = false;
 		const size_t straddler_vertices = Straddler_batch_frame == Framecount ? batching_straddler_vertices() : 0;
-		if (straddler_vertices > 0 && gr_alcubierre_lens_support() == AlcubierreLensSupport::LegacyDistortion) {
+		const auto lensSupport = gr_alcubierre_lens_support();
+		if (lensSupport == AlcubierreLensSupport::NativeLayered) {
+			// Fill maps only from owners whose final lens survived the
+			// nearest-field cap. If writing a map fails, the next owner
+			// can still use its slot; successful splits are independent.
+			std::fill_n(Entry_owner_ids, ENTRY_MAPS, -1);
+			std::fill_n(Native_entry_map_ready, ENTRY_MAPS, false);
+			int next = 0;
+			if (straddler_vertices > 0 && Native_entry_candidate_frame == Framecount) {
+				for (const int owner : Native_entry_candidates) {
+					const int slot = batching_find_bubble_slot(owner);
+					if (slot >= 0 && batching_render_native_entry_map(slot, next)) {
+						Entry_owner_ids[next] = owner;
+						Native_entry_map_ready[next++] = true;
+						if (next == ENTRY_MAPS) {
+							break;
+						}
+					}
+				}
+			}
+			Entry_map_ready = next != 0;
+			if (straddler_vertices > 0) {
+				Straddler_frame = Framecount;
+			}
+		}
+		if (straddler_vertices > 0 && lensSupport == AlcubierreLensSupport::LegacyDistortion) {
 			// Every straddled field needs its map; if one cannot be traced, the straddlers are all drawn whole.
 			bool all_ready = true;
 			bool any_owner = false;
@@ -1981,13 +2224,21 @@ void batching_render_all(bool render_distortions)
 	alcubierre_perf::gpu_end(alcubierre_perf::GPU_FLUSH1, flush1_query);
 
 	if (render_distortions) {
-		if (gr_alcubierre_lens_support() == AlcubierreLensSupport::LegacyDistortion) {
+		const auto lensSupport = gr_alcubierre_lens_support();
+		if (lensSupport == AlcubierreLensSupport::LegacyDistortion) {
 			batching_lens_gpu_poll();
+		} else if (lensSupport == AlcubierreLensSupport::NativeLayered && batching_native_lens_timestamps()) {
+			batching_lens_gpu_poll(true);
 		}
 		// Emitters that are outside every field are drawn over the lenses, unbent.
 		if (Layered_batch_frame == Framecount) {
 			const int flush2_query = alcubierre_perf::gpu_begin();
 			batching_flush_phase(2);
+			if (lensSupport == AlcubierreLensSupport::NativeLayered) {
+				// Native owners include candidates that did not get a map;
+				// do not retain per-transit batch keys after both draws.
+				batching_clear_straddlers(true);
+			}
 			alcubierre_perf::gpu_end(alcubierre_perf::GPU_FLUSH2, flush2_query);
 		}
 		gr_scene_depth_has_forward_hulls = false;
@@ -2024,6 +2275,16 @@ void batching_end_private_renderer() noexcept
 	if (!Batching_private_renderer) {
 		return;
 	}
+	for (const auto& sample : Lens_gpu_samples) {
+		try { batching_delete_lens_sample(sample); } catch (...) {}
+	}
+	Lens_gpu_samples.clear();
+	Lens_pressure = Lens_calm_frames = 0;
+	Native_lens_history = {};
+	if (Native_entry_quad_buffer.isValid()) {
+		try { gr_delete_buffer(Native_entry_quad_buffer); } catch (...) {}
+		Native_entry_quad_buffer = gr_buffer_handle{};
+	}
 	for (auto& entry : Batching_buffers) {
 		const auto handle = entry.second.buffer_num;
 		if (handle.isValid()) {
@@ -2044,6 +2305,8 @@ void batching_end_private_renderer() noexcept
 		owner = -1;
 	}
 	Entry_map_ready = false;
+	Native_entry_candidates.clear();
+	Native_entry_candidate_frame = -1;
 	Batching_split_filter = 0;
 	Warp_bubble_frame = -1;
 	Warp_bubble_used = 0;

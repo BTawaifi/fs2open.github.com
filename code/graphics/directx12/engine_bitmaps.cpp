@@ -1,9 +1,12 @@
 #include "engine_bitmaps.h"
+#include "fullscreen_pass.h"
+#include "shader_pack.h"
 
 #include "graphics/2d.h"
 #include "bmpman/bmpman.h"
 #include "bmpman/bm_internal.h"
 #include "cfile/cfile.h"
+#include "ddsutils/bcdec.h"
 #include "graphics/util/pixel_swizzle.h"
 #include "pcxutils/pcxutils.h"
 
@@ -62,6 +65,71 @@ bool canArray(const bitmap_entry& entry)
 		(isAnimatedPng(entry) && entry.bm.true_bpp == 32);
 }
 
+bool supportsSampledDds(ID3D12Device* device, DXGI_FORMAT format, bool cube) noexcept
+{
+	if (!device) {
+		return false;
+	}
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT data{format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+	const auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+		D3D12_FORMAT_SUPPORT1_MIP | (cube ? D3D12_FORMAT_SUPPORT1_TEXTURECUBE : D3D12_FORMAT_SUPPORT1_NONE);
+	return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data))) &&
+		(data.Support1 & required) == required;
+}
+
+struct BlockDecoder {
+	void (*decode)(const void*, void*, int);
+	UINT bytes;
+};
+BlockDecoder blockDecoder(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_BC1_UNORM: return {bcdec_bc1, BCDEC_BC1_BLOCK_SIZE};
+	case DXGI_FORMAT_BC2_UNORM: return {bcdec_bc2, BCDEC_BC2_BLOCK_SIZE};
+	case DXGI_FORMAT_BC3_UNORM: return {bcdec_bc3, BCDEC_BC3_BLOCK_SIZE};
+	case DXGI_FORMAT_BC7_UNORM: return {bcdec_bc7, BCDEC_BC7_BLOCK_SIZE};
+	default: return {};
+	}
+}
+
+SCP_string ddsFilename(SCP_string filename)
+{
+	if (filename.size() < 4 || stricmp(filename.c_str() + filename.size() - 4, ".dds")) {
+		filename += ".dds";
+	}
+	return filename;
+}
+
+bool isPlainBc7Dds(const bitmap_entry& entry)
+{
+	// BMPMan's DDS_BC7 tag does not distinguish DX10 cubemaps or arrays
+	// from ordinary 2D images. Never treat their first face as a bitmap.
+	if (entry.type != BM_TYPE_DDS &&
+		(entry.type != BM_TYPE_EFF || entry.info.ani.eff.type != BM_TYPE_DDS)) {
+		return false;
+	}
+	const auto filename = ddsFilename(entry.type == BM_TYPE_EFF ? entry.info.ani.eff.filename : entry.filename);
+	const auto close = [](CFILE* file) { if (file) cfclose(file); };
+	const std::unique_ptr<CFILE, decltype(close)> file(cfopen(filename.c_str(), "rb", entry.dir_type), close);
+	std::array<std::uint8_t, 148> header{};
+	if (!file || cfread(header.data(), 1, static_cast<int>(header.size()), file.get()) != static_cast<int>(header.size())) {
+		return false;
+	}
+	const auto get = [&header](std::size_t at) {
+		return static_cast<UINT>(header[at]) | (static_cast<UINT>(header[at + 1]) << 8) |
+			(static_cast<UINT>(header[at + 2]) << 16) | (static_cast<UINT>(header[at + 3]) << 24);
+	};
+	const auto format = get(128);
+	return get(0) == 0x20534444 && get(4) == 124 && get(76) == 32 && (get(80) & 4) &&
+		get(84) == 0x30315844 && get(112) == 0 && !(get(8) & 0x800000) && get(24) <= 1 &&
+		get(132) == 3 && get(136) == 0 && get(140) == 1 &&
+		(format == DXGI_FORMAT_BC7_TYPELESS || format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB) &&
+		get(16) == static_cast<UINT>(entry.bm.w) && get(12) == static_cast<UINT>(entry.bm.h) &&
+		std::max(1u, get(28)) == static_cast<UINT>(std::max(1, entry.num_mipmaps)) &&
+		cfilelength(file.get()) >= static_cast<int>(header.size()) &&
+		static_cast<std::size_t>(cfilelength(file.get()) - static_cast<int>(header.size())) == entry.mem_taken;
+}
+
 std::size_t decodedBytes(const bitmap_entry& entry, const bitmap& data, std::size_t pixels)
 {
 	// bm_lock_png allocates four bytes per source pixel, even when the
@@ -115,6 +183,16 @@ struct EngineBitmaps::PreloadBatch {
 	bool encoded = false;
 };
 
+EngineBitmaps::DdsCapabilities EngineBitmaps::queryDdsCapabilities(ID3D12Device* device) noexcept
+{
+	return {
+		supportsSampledDds(device, DXGI_FORMAT_BC1_UNORM, true) &&
+			supportsSampledDds(device, DXGI_FORMAT_BC2_UNORM, true) &&
+			supportsSampledDds(device, DXGI_FORMAT_BC3_UNORM, true),
+		supportsSampledDds(device, DXGI_FORMAT_BC7_UNORM, true),
+	};
+}
+
 EngineBitmaps::EngineBitmaps(ID3D12Device* device) : _device(device)
 {
 	if (!device) {
@@ -124,6 +202,8 @@ EngineBitmaps::EngineBitmaps(ID3D12Device* device) : _device(device)
 	_white.format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	_white.bytes = {255, 255, 255, 255};
 	_white.levels = {{0, 4, 4}};
+	_neutralVolume.width = _neutralVolume.height = _neutralVolume.depth = 1;
+	_neutralVolume.bytes = {0, 0, 0, 0};
 }
 
 EngineBitmaps::~EngineBitmaps()
@@ -317,6 +397,9 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		return false;
 	}
 	const auto* slot = bm_get_slot(handle, true);
+	if (slot && slot->entry.type == BM_TYPE_3D) {
+		return stageVolume(handle, slot->entry, data);
+	}
 	if (!slot || slot->entry.type == BM_TYPE_NONE || data.d > 1 ||
 		isCubemap(slot->entry.comp_type) || (data.flags & BMP_TEX_CUBEMAP) ||
 		data.w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || data.h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
@@ -339,6 +422,9 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 	// DDS decoder resets bitmap::flags to zero even for BC1/2/3/7;
 	// comp_type is the authoritative format of those on-disk bytes.
 	if (c.bytesPerBlock) {
+		if (slot->entry.comp_type == BM_TYPE_BC7 && !isPlainBc7Dds(slot->entry)) {
+			return false;
+		}
 		image.format = c.format;
 		const auto count = std::max(1, bm_get_num_mipmaps(handle));
 		int maxLevels = 1;
@@ -362,6 +448,9 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 			h = std::max(1u, h >> 1);
 		}
 		image.bytes.assign(pixels, pixels + total);
+		if (image.width % 4 || image.height % 4 || !supportsSampledDds(_device.Get(), image.format, false)) {
+			image = expandCompressed(image, 1, false);
+		}
 	} else {
 		// Unsupported compressed formats (for example ETC2) are not BGRA.
 		if (bm_is_compressed(handle) || (data.flags & BMP_TEX_COMP)) {
@@ -420,6 +509,71 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 	return true;
 }
 
+bool EngineBitmaps::stageVolume(int handle, const bitmap_entry& entry, const bitmap& data)
+{
+	constexpr int MaxStockExtent = 1 << 8;
+	if (entry.type != BM_TYPE_3D || entry.comp_type != BM_TYPE_NONE || !data.data ||
+		data.bpp != 32 || entry.info.user.bpp != 32 ||
+		reinterpret_cast<const void*>(data.data) != entry.info.user.data ||
+		data.w != entry.bm.w || data.h != entry.bm.h || data.d != entry.bm.d || data.rowsize != data.w ||
+		data.w <= 0 || data.h <= 0 || data.d <= 0 ||
+		data.w > MaxStockExtent || data.h > MaxStockExtent || data.d > MaxStockExtent) {
+		return false;
+	}
+	const auto count = static_cast<std::size_t>(data.w) * data.h * data.d * 4;
+	if (entry.mem_taken != count) return false;
+	const auto* input = reinterpret_cast<const std::uint8_t*>(data.data);
+	const auto previous = _volumes.find(handle);
+	if (previous != _volumes.end() && previous->second.signature == entry.signature &&
+		previous->second.bytes.size() == count && std::equal(input, input + count, previous->second.bytes.begin())) {
+		return true;
+	}
+	// Match stock Vulkan's byte order exactly, w then y then z, without BGRA swizzle.
+	VolumeImage image;
+	image.signature = entry.signature;
+	image.width = static_cast<UINT>(data.w);
+	image.height = static_cast<UINT>(data.h);
+	image.depth = static_cast<UINT16>(data.d);
+	image.bytes.assign(input, input + count);
+	_volumes.insert_or_assign(handle, std::move(image));
+	return true;
+}
+
+EngineBitmaps::VolumeSample EngineBitmaps::resolveVolume(int handle, const SwapChain::Recording& frame, FrameUpload& upload)
+{
+	VolumeImage* image = &_neutralVolume;
+	if (handle != -1) {
+		const auto* slot = handle >= 0 && bm_is_valid(handle) ? bm_get_slot(handle, true) : nullptr;
+		if (!slot || slot->entry.type != BM_TYPE_3D || slot->entry.info.user.bpp != 32) {
+			throw std::invalid_argument("D3D12 stock volume requires a live RGBA8 BMPMan 3D handle");
+		}
+		auto found = _volumes.find(handle);
+		if (found == _volumes.end() || found->second.signature != slot->entry.signature) {
+			if (!bm_lock(handle, 32, BMP_TEX_XPARENT)) {
+				throw std::runtime_error("Could not acquire stock BMPMan volume data for D3D12");
+			}
+			bm_unlock(handle);
+			found = _volumes.find(handle);
+			if (found == _volumes.end() || found->second.signature != slot->entry.signature) {
+				throw std::runtime_error("Stock BMPMan volume did not stage as native RGBA8");
+			}
+		}
+		image = &found->second;
+	}
+	if (!image->native) {
+		image->native = std::make_unique<TextureVolume>(_device.Get(), image->width, image->height, image->depth);
+	}
+	if (image->native->submitted() && !image->bytes.empty()) {
+		std::vector<std::uint8_t>().swap(image->bytes);
+	}
+	if (!image->native->available(upload)) {
+		const UINT64 row = static_cast<UINT64>(image->width) * 4;
+		image->native->recordUpload(frame.commands, upload, {image->bytes.data(), row, row * image->height, image->bytes.size()});
+	}
+	upload.retain(image->native->resource());
+	return {image->native->resource(), TextureVolume::describe()};
+}
+
 bool EngineBitmaps::remember(int handle, bool alphaMask, Image image)
 {
 	auto& variants = _images[alphaMask ? 1 : 0];
@@ -455,27 +609,63 @@ void EngineBitmaps::updateTexture(int handle, int bpp, const std::uint8_t* data,
 		return;
 	}
 	const auto& entry = slot->entry;
-	if (entry.type != BM_TYPE_USER || entry.bm.w != width || entry.bm.h != height || entry.bm.d > 1) {
+	if (entry.bm.w != width || entry.bm.h != height || entry.bm.d > 1) {
 		return;
 	}
-	const auto originalBpp = entry.info.user.bpp;
-	if (bpp != originalBpp && !(bpp >= 24 && originalBpp >= 24)) {
-		return;
+	const bool alphaMask = bpp == 8;
+	auto srcBpp = bpp;
+	if (entry.type == BM_TYPE_USER) {
+		const auto originalBpp = entry.info.user.bpp;
+		if (alphaMask && (originalBpp == 24 || originalBpp == 32)) {
+			// Generic HUD APNG streaming requests an R8 destination but
+			// supplies the packed pixels of its original user bitmap.
+			srcBpp = originalBpp;
+		} else if (bpp != originalBpp && !(bpp >= 24 && originalBpp >= 24)) {
+			return;
+		}
+	} else {
+		// EFF streaming uses a file-backed first-frame handle and feeds
+		// it decoded pixels from a separate, same-sized frame slot. Admit
+		// only single-mip still formats, not arrays or block-compressed data.
+		const bool pcx = entry.type == BM_TYPE_PCX;
+		const bool still = pcx || entry.type == BM_TYPE_JPG || entry.type == BM_TYPE_TGA ||
+			(entry.type == BM_TYPE_PNG && isStillPng(entry)) ||
+			(entry.type == BM_TYPE_DDS && entry.comp_type == BM_TYPE_DDS);
+		// The PCX AABITMAP decoder is known to emit 8-bit coverage. Other
+		// still decoders can ignore that request; don't guess their source bpp.
+		if (!still || entry.num_mipmaps > 1 || (alphaMask && !pcx)) {
+			return;
+		}
 	}
 	const auto count = static_cast<std::size_t>(width) * height;
-	const bool alphaMask = bpp == 8;
 	Image image;
 	image.signature = entry.signature;
 	image.streamed = true;
 	image.width = static_cast<UINT>(width);
 	image.height = static_cast<UINT>(height);
 	image.format = alphaMask ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-	if (alphaMask || bpp == 32) {
+	if (alphaMask && srcBpp > 8) {
+		const auto stride = static_cast<std::size_t>(srcBpp / 8);
+		image.bytes.resize(count);
+		for (std::size_t i = 0; i < count; ++i) {
+			const auto* color = data + i * stride;
+			const unsigned luminance = (static_cast<unsigned>(color[0]) + color[1] + color[2]) / 3;
+			image.bytes[i] = static_cast<std::uint8_t>(stride == 4 ? luminance * color[3] / 255 : luminance);
+		}
+	} else if (alphaMask || srcBpp == 32) {
 		image.bytes.assign(data, data + count * (alphaMask ? 1 : 4));
 	} else {
 		image.bytes.resize(count * 4);
-		if (bpp == 24) {
+		if (srcBpp == 24) {
 			graphics::util::expand_BGR_to_BGRA(data, image.bytes.data(), count);
+		} else if (isStillPng(entry)) {
+			// The shared libpng decoder strips 16-bit channels; 16bpp
+			// here is gray plus alpha, not a packed 1555 texel.
+			for (std::size_t i = 0; i < count; ++i) {
+				auto* color = image.bytes.data() + i * 4;
+				color[0] = color[1] = color[2] = data[i * 2];
+				color[3] = data[i * 2 + 1];
+			}
 		} else {
 			expand1555(data, image.bytes.data(), count);
 		}
@@ -593,8 +783,8 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	if (slot->entry.type == BM_TYPE_RENDER_TARGET_DYNAMIC ||
 		slot->entry.type == BM_TYPE_RENDER_TARGET_STATIC) {
 		const auto target = _targets.find(handle);
-		if (alphaMask || target == _targets.end()) {
-			throw std::invalid_argument("Cannot resolve a missing D3D12 render target or interpret it as coverage");
+		if (alphaMask || target == _targets.end() || target->second->color->isCube()) {
+			throw std::invalid_argument("Cannot resolve this D3D12 render target as a 2D color texture");
 		}
 		target->second->color->prepareSampling(frame.commands, upload);
 		return *target->second->color;
@@ -609,7 +799,9 @@ EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
 	};
 	// Single-open read: stock DDS locks reopen the file after bmpman has
 	// chosen an allocation. Do not trust that earlier extent on a loose file.
-	std::unique_ptr<CFILE, CloseFile> file(cfopen(entry.filename, "rb", entry.dir_type));
+	// bm_reload stores the replacement's logical name without the suffix.
+	const auto filename = ddsFilename(entry.filename);
+	std::unique_ptr<CFILE, CloseFile> file(cfopen(filename.c_str(), "rb", entry.dir_type));
 	std::array<std::uint8_t, 128> header{};
 	if (!file || cfread(header.data(), 1, static_cast<int>(header.size()), file.get()) != static_cast<int>(header.size())) {
 		throw std::runtime_error("Could not read the native D3D12 cube DDS header");
@@ -672,9 +864,6 @@ EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
 			break;
 		}
 		default: throw std::invalid_argument("Unsupported compressed format for native D3D12 cube DDS");
-		}
-		if (width < 4 || width % 4) {
-			throw std::invalid_argument("D3D12 compressed cube DDS requires block-aligned base dimensions");
 		}
 	} else {
 		const auto bpp = u32(88), alpha = u32(104);
@@ -747,6 +936,15 @@ EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
 const TextureUpload& EngineBitmaps::resolveCube(int handle, const SwapChain::Recording& frame, FrameUpload& upload)
 {
 	const auto* slot = handle >= 0 && bm_is_valid(handle) ? bm_get_slot(handle, true) : nullptr;
+	if (slot && slot->entry.type == BM_TYPE_RENDER_TARGET_DYNAMIC) {
+		const auto found = _targets.find(handle);
+		if (found == _targets.end() || !found->second->color->isCube()) {
+			throw std::invalid_argument("D3D12 cubemap sampling requires a cube render target");
+		}
+		auto& target = *found->second->color;
+		target.prepareSampling(frame.commands, upload);
+		return target;
+	}
 	// Supported DX10 BC7 uses a shared bitmap compression tag for both
 	// ordinary 2D and cubes when BPTC is advertised. The reopened header
 	// must establish the complete shape before allocating any cube.
@@ -756,7 +954,12 @@ const TextureUpload& EngineBitmaps::resolveCube(int handle, const SwapChain::Rec
 	}
 	auto found = _cubes.find(handle);
 	if (found == _cubes.end() || found->second.signature != slot->entry.signature) {
-		found = _cubes.insert_or_assign(handle, decodeCube(slot->entry)).first;
+		auto cube = decodeCube(slot->entry);
+		if (blockDecoder(cube.format).decode &&
+			(cube.width % 4 || !supportsSampledDds(_device.Get(), cube.format, true))) {
+			cube = expandCompressed(cube, 6, false);
+		}
+		found = _cubes.insert_or_assign(handle, std::move(cube)).first;
 	}
 	auto& image = found->second;
 	if (!image.native) {
@@ -775,6 +978,70 @@ const TextureUpload& EngineBitmaps::resolveCube(int handle, const SwapChain::Rec
 	return *image.native;
 }
 
+EngineBitmaps::Image EngineBitmaps::expandCompressed(const Image& source, UINT faces, bool alphaMask)
+{
+	const auto decoder = blockDecoder(source.format);
+	const bool expanded = alphaMask && source.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+	if ((!decoder.decode && !expanded) || !faces || source.levels.size() % faces || source.levels.empty() ||
+		(alphaMask && faces != 1)) {
+		throw std::invalid_argument("Invalid D3D12 BC fallback texture shape");
+	}
+	const auto levels = static_cast<UINT>(source.levels.size() / faces);
+	Image result;
+	result.signature = source.signature;
+	result.width = source.width;
+	result.height = source.height;
+	result.format = alphaMask ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+	const UINT outBytes = alphaMask ? 1 : 4;
+	const auto coverage = [](const std::uint8_t* pixel) {
+		return static_cast<std::uint8_t>(((unsigned(pixel[0]) + pixel[1] + pixel[2]) / 3) * pixel[3] / 255);
+	};
+	alignas(16) std::array<std::uint8_t, 16> packed{};
+	alignas(16) std::array<std::uint8_t, 64> tile{};
+	for (UINT face = 0; face < faces; ++face) {
+		for (UINT mip = 0; mip < (alphaMask ? 1u : levels); ++mip) {
+			const auto& level = source.levels[face * levels + mip];
+			const auto width = std::max(1u, source.width >> mip), height = std::max(1u, source.height >> mip);
+			const auto cols = (width + 3u) / 4u, rows = (height + 3u) / 4u;
+			const auto sourcePitch = expanded ? width * 4u : cols * decoder.bytes;
+			const auto sourceRows = expanded ? height : rows;
+			if (level.offset > source.bytes.size() || level.size > source.bytes.size() - level.offset ||
+				level.pitch != sourcePitch || level.size != level.pitch * sourceRows) {
+				throw std::invalid_argument("Invalid D3D12 BC fallback texture footprint");
+			}
+			const auto pitch = width * outBytes;
+			const auto offset = result.bytes.size(), size = static_cast<std::size_t>(pitch) * height;
+			result.levels.push_back({offset, pitch, size});
+			result.bytes.resize(offset + size);
+			if (expanded) {
+				for (std::size_t pixel = 0; pixel < size; ++pixel) {
+					result.bytes[offset + pixel] = coverage(source.bytes.data() + level.offset + pixel * 4);
+				}
+				continue;
+			}
+			for (UINT by = 0; by < rows; ++by) {
+				for (UINT bx = 0; bx < cols; ++bx) {
+					const auto start = level.offset + by * level.pitch + bx * decoder.bytes;
+					std::memcpy(packed.data(), source.bytes.data() + start, decoder.bytes);
+					decoder.decode(packed.data(), tile.data(), 16);
+					for (UINT y = 0; y < 4 && y + by * 4 < height; ++y) {
+						for (UINT x = 0; x < 4 && x + bx * 4 < width; ++x) {
+							const auto* in = tile.data() + (y * 4 + x) * 4;
+							auto* out = result.bytes.data() + offset + (by * 4 + y) * pitch + (bx * 4 + x) * outBytes;
+							if (alphaMask) {
+								*out = coverage(in);
+							} else {
+								std::memcpy(out, in, 4);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return result;
+}
+
 EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
 {
 	const auto* slot = bm_get_slot(handle, true);
@@ -783,7 +1050,7 @@ EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
 	}
 	const auto c = compressed(slot->entry.comp_type);
 	if (slot->entry.type == BM_TYPE_3D || isCubemap(slot->entry.comp_type) ||
-		(bm_is_compressed(handle) && (!c.bytesPerBlock || alphaMask)) ||
+		(bm_is_compressed(handle) && !c.bytesPerBlock) ||
 		(alphaMask && slot->entry.type == BM_TYPE_USER && slot->entry.info.user.bpp == 16)) {
 		throw std::invalid_argument("Unsupported Direct3D bitmap format for a 2D texture or mask");
 	}
@@ -795,6 +1062,14 @@ EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
 	}
 	if (found == variants.end()) {
 		const auto& entry = slot->entry;
+		if (entry.comp_type == BM_TYPE_BC7 && !isPlainBc7Dds(entry)) {
+			throw std::invalid_argument("D3D12 BC7 2D cannot alias a cube, volume or texture array");
+		}
+		if (alphaMask && c.bytesPerBlock) {
+			auto mask = expandCompressed(decodedImage(handle, false), 1, true);
+			remember(handle, true, std::move(mask));
+			return variants.at(handle);
+		}
 		const auto color = _images[0].find(handle);
 		if (alphaMask && color != _images[0].end() && color->second.streamed &&
 			color->second.signature == entry.signature) {
@@ -848,6 +1123,102 @@ EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
 		}
 	}
 	return found->second;
+}
+
+std::uint8_t* EngineBitmaps::lookupBitmap(int handle, int* widthOut, int* heightOut)
+{
+	if (widthOut) *widthOut = 0;
+	if (heightOut) *heightOut = 0;
+	if (!widthOut || !heightOut || handle < 0 || !bm_is_valid(handle)) {
+		return nullptr;
+	}
+	const auto* slot = bm_get_slot(handle, true);
+	// BMPMan caches lookup bytes by handle. User bitmap backing memory
+	// can change before its first explicit streamed revision.
+	if (!slot || slot->entry.type == BM_TYPE_USER || slot->entry.type == BM_TYPE_RENDER_TARGET_STATIC ||
+		slot->entry.type == BM_TYPE_RENDER_TARGET_DYNAMIC || slot->entry.type == BM_TYPE_3D ||
+		isCubemap(slot->entry.comp_type) || (slot->entry.comp_type == BM_TYPE_BC7 && !isPlainBc7Dds(slot->entry))) {
+		return nullptr;
+	}
+	const bool hasAlpha = bm_has_alpha_channel(handle);
+	const Image* image;
+	try {
+		image = &decodedImage(handle, false);
+	} catch (const std::invalid_argument&) {
+		return nullptr;
+	} catch (const std::runtime_error&) {
+		return nullptr;
+	}
+	if (image->streamed || !image->width || !image->height || image->levels.empty()) {
+		return nullptr;
+	}
+	const auto w = static_cast<std::size_t>(image->width);
+	const auto h = static_cast<std::size_t>(image->height);
+	const auto& top = image->levels.front();
+	const auto channels = hasAlpha ? 4u : 3u;
+	void (*decode)(const void*, void*, int) = nullptr;
+	std::size_t blockBytes = 0, pixelBytes = 0;
+	switch (image->format) {
+	case DXGI_FORMAT_BC1_UNORM: decode = bcdec_bc1; blockBytes = BCDEC_BC1_BLOCK_SIZE; break;
+	case DXGI_FORMAT_BC2_UNORM: decode = bcdec_bc2; blockBytes = BCDEC_BC2_BLOCK_SIZE; break;
+	case DXGI_FORMAT_BC3_UNORM: decode = bcdec_bc3; blockBytes = BCDEC_BC3_BLOCK_SIZE; break;
+	case DXGI_FORMAT_BC7_UNORM: decode = bcdec_bc7; blockBytes = BCDEC_BC7_BLOCK_SIZE; break;
+	case DXGI_FORMAT_R8_UNORM: pixelBytes = 1; break;
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM: pixelBytes = 4; break;
+	default: return nullptr;
+	}
+	const auto sourceRows = decode ? (h + 3) / 4 : h;
+	const auto sourceRowBytes = decode ? ((w + 3) / 4) * blockBytes : w * pixelBytes;
+	if (top.offset > image->bytes.size() || top.size > image->bytes.size() - top.offset ||
+		top.pitch < sourceRowBytes || top.size < sourceRowBytes ||
+		(sourceRows - 1) > (top.size - sourceRowBytes) / top.pitch) {
+		return nullptr;
+	}
+	auto* dst = static_cast<std::uint8_t*>(vm_malloc(w * h * channels, memory::quiet_alloc));
+	if (!dst) return nullptr;
+	const auto* src = image->bytes.data() + top.offset;
+	if (decode) {
+		// The shared BC decoder produces RGBA. Crop padded edge blocks.
+		alignas(16) std::array<std::uint8_t, 16> packed{};
+		alignas(16) std::array<std::uint8_t, 64> tile{};
+		for (std::size_t by = 0; by < sourceRows; ++by) {
+			const auto copyRows = std::min<std::size_t>(4, h - by * 4);
+			for (std::size_t bx = 0; bx < (w + 3) / 4; ++bx) {
+				const auto copyWidth = std::min<std::size_t>(4, w - bx * 4);
+				std::memcpy(packed.data(), src + by * top.pitch + bx * blockBytes, blockBytes);
+				decode(packed.data(), tile.data(), 16);
+				for (std::size_t row = 0; row < copyRows; ++row) {
+					auto* out = dst + ((by * 4 + row) * w + bx * 4) * channels;
+					const auto* in = tile.data() + row * 16;
+					if (hasAlpha) std::memcpy(out, in, copyWidth * 4);
+					else graphics::util::convert_RGBA8888_to_RGB888(in, out, copyWidth);
+				}
+			}
+		}
+	} else {
+		for (std::size_t y = 0; y < h; ++y) {
+			const auto* in = src + y * top.pitch;
+			auto* out = dst + y * w * channels;
+			switch (image->format) {
+			case DXGI_FORMAT_R8_UNORM:
+				if (hasAlpha) graphics::util::expand_R8_to_RGBA(in, out, w);
+				else graphics::util::expand_R8_to_RGB(in, out, w);
+				break;
+			case DXGI_FORMAT_B8G8R8A8_UNORM:
+				if (hasAlpha) graphics::util::convert_BGRA8888_to_RGBA8888(in, out, w);
+				else graphics::util::convert_BGRA8888_to_RGB888(in, out, w);
+				break;
+			default:
+				if (hasAlpha) std::memcpy(out, in, w * 4);
+				else graphics::util::convert_RGBA8888_to_RGB888(in, out, w);
+				break;
+			}
+		}
+	}
+	*widthOut = static_cast<int>(w);
+	*heightOut = static_cast<int>(h);
+	return dst;
 }
 
 UINT EngineBitmaps::arrayLayerCount(int handle) const
@@ -966,23 +1337,42 @@ const TextureUpload& EngineBitmaps::resolveArray(int handle, const SwapChain::Re
 
 int EngineBitmaps::makeTarget(int handle, int* width, int* height, int* bpp, int* levels, int flags)
 {
-	// Dynamic 2D targets are GPU-only. Don't silently advertise static
-	// CPU readback, cubemap faces or generated mip chains we do not support.
-	constexpr int supportedFlags = BMP_FLAG_RENDER_TARGET_DYNAMIC | BMP_FLAG_RENDER_TARGET_HDR |
+	// Dynamic targets are GPU-only. Static CPU readback is a separate feature.
+	constexpr int supportedFlags = BMP_FLAG_RENDER_TARGET_DYNAMIC | BMP_FLAG_CUBEMAP |
+		BMP_FLAG_RENDER_TARGET_MIPMAP | BMP_FLAG_RENDER_TARGET_HDR |
 		BMP_FLAG_RENDER_TARGET_FLOAT32 | BMP_FLAG_RENDER_TARGET_DEPTH_ATTACHMENT;
+	const bool cube = (flags & BMP_FLAG_CUBEMAP) != 0;
 	if (handle < 0 || !width || !height || !bpp || !levels || (flags & ~supportedFlags) ||
 		*width <= 0 || *height <= 0 || *width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-		*height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+		*height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || (cube && *width != *height)) {
 		return 0;
 	}
 	const auto format = (flags & BMP_FLAG_RENDER_TARGET_FLOAT32) ? DXGI_FORMAT_R32G32B32A32_FLOAT :
 		(flags & BMP_FLAG_RENDER_TARGET_HDR) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+	UINT16 mipCount = 1;
+	if (flags & BMP_FLAG_RENDER_TARGET_MIPMAP) {
+		for (auto extent = std::max(*width, *height); extent > 1; extent >>= 1) {
+			++mipCount;
+		}
+	}
 	try {
 		auto target = std::make_shared<TargetImage>();
+		if (mipCount > 1) {
+			auto& pass = _targetMipPasses[format];
+			if (!pass) {
+				const auto shader = embeddedStockShader(StockShader::SceneCopy);
+				if (!shader) {
+					return 0;
+				}
+				pass = std::make_unique<FullscreenPass>(_device.Get(), format, 0, shader.vertex, shader.pixel);
+			}
+			target->mipPass = pass.get();
+		}
 		target->width = static_cast<UINT>(*width);
 		target->height = static_cast<UINT>(*height);
 		target->format = format;
-		target->color = std::make_unique<TextureUpload>(_device.Get(), target->width, target->height, 1, 1, format, true);
+		target->color = std::make_unique<TextureUpload>(_device.Get(), target->width, target->height,
+			cube ? 6 : 1, mipCount, format, true, cube);
 		if (flags & BMP_FLAG_RENDER_TARGET_DEPTH_ATTACHMENT) {
 			D3D12_HEAP_PROPERTIES heap{};
 			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -991,7 +1381,8 @@ int EngineBitmaps::makeTarget(int handle, int* width, int* height, int* bpp, int
 			depth.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 			depth.Width = target->width;
 			depth.Height = target->height;
-			depth.DepthOrArraySize = depth.MipLevels = 1;
+			depth.DepthOrArraySize = cube ? 6 : 1;
+			depth.MipLevels = 1;
 			depth.Format = TargetDepthFormat;
 			depth.SampleDesc.Count = 1;
 			depth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
@@ -1002,9 +1393,18 @@ int EngineBitmaps::makeTarget(int handle, int* width, int* height, int* bpp, int
 				&clear, IID_PPV_ARGS(target->depth.GetAddressOf())), "Create D3D12 bitmap depth target");
 			D3D12_DESCRIPTOR_HEAP_DESC dsv{};
 			dsv.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-			dsv.NumDescriptors = 1;
+			dsv.NumDescriptors = depth.DepthOrArraySize;
 			check(_device->CreateDescriptorHeap(&dsv, IID_PPV_ARGS(target->dsv.GetAddressOf())), "Create D3D12 bitmap DSV heap");
-			_device->CreateDepthStencilView(target->depth.Get(), nullptr, target->dsv->GetCPUDescriptorHandleForHeapStart());
+			auto handleAtFace = target->dsv->GetCPUDescriptorHandleForHeapStart();
+			const auto stride = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+			for (UINT face = 0; face < dsv.NumDescriptors; ++face, handleAtFace.ptr += stride) {
+				D3D12_DEPTH_STENCIL_VIEW_DESC view{};
+				view.Format = TargetDepthFormat;
+				view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+				view.Texture2DArray.FirstArraySlice = face;
+				view.Texture2DArray.ArraySize = 1;
+				_device->CreateDepthStencilView(target->depth.Get(), &view, handleAtFace);
+			}
 		}
 		_targets.insert_or_assign(handle, std::move(target));
 	} catch (const HResultError&) {
@@ -1013,23 +1413,30 @@ int EngineBitmaps::makeTarget(int handle, int* width, int* height, int* bpp, int
 		return 0;
 	}
 	*bpp = format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 128 : format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 64 : 32;
-	*levels = 1;
+	*levels = mipCount;
 	return 1;
 }
 
 bool EngineBitmaps::canRenderTo(int handle, int face) const
 {
-	return (face == -1 || face == 0) && bm_is_valid(handle) &&
-		bm_is_render_target(handle) == BM_TYPE_RENDER_TARGET_DYNAMIC && _targets.find(handle) != _targets.end();
+	const auto found = _targets.find(handle);
+	if (!bm_is_valid(handle) || bm_is_render_target(handle) != BM_TYPE_RENDER_TARGET_DYNAMIC || found == _targets.end()) {
+		return false;
+	}
+	return found->second->color->isCube() ? face >= 0 && face < 6 : face == -1 || face == 0;
 }
 
-EngineBitmaps::RenderTarget EngineBitmaps::beginTarget(int handle, const SwapChain::Recording& frame, FrameUpload& upload)
+EngineBitmaps::RenderTarget EngineBitmaps::beginTarget(int handle, const SwapChain::Recording& frame,
+	FrameUpload& upload, int face)
 {
-	if (_activeTarget || !canRenderTo(handle, 0)) {
+	if (_activeTarget || !canRenderTo(handle, face)) {
 		throw std::logic_error("D3D12 requires a valid bitmap target and no open bitmap render pass");
 	}
 	const auto& target = _targets.at(handle);
-	const auto dsv = target->dsv ? target->dsv->GetCPUDescriptorHandleForHeapStart() : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	const auto layer = static_cast<UINT>(std::max(face, 0));
+	const auto start = target->dsv ? target->dsv->GetCPUDescriptorHandleForHeapStart() : D3D12_CPU_DESCRIPTOR_HANDLE{};
+	const auto stride = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsv{start.ptr ? start.ptr + static_cast<SIZE_T>(layer) * stride : 0};
 	if (target->depthInitialized &&
 		target->depthInitialized->state == FrameUpload::SubmissionState::Recording &&
 		!upload.owns(target->depthInitialized)) {
@@ -1041,23 +1448,31 @@ EngineBitmaps::RenderTarget EngineBitmaps::beginTarget(int handle, const SwapCha
 	if (target->depth) {
 		upload.retain(target->depth.Get());
 	}
-	const auto rtv = target->color->beginRendering(frame.commands, upload);
+	const auto rtv = target->color->beginRendering(frame.commands, upload, layer);
 	if (initializeDepth) {
-		frame.commands->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
-			1.0f, 0, 0, nullptr);
+		for (UINT i = 0; i < target->color->layerCount(); ++i) {
+			frame.commands->ClearDepthStencilView({start.ptr + static_cast<SIZE_T>(i) * stride},
+				D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+		}
 		target->depthInitialized = depthTicket;
 	}
+	++target->contentRevision;
+	target->irradianceTicket.reset();
 	_activeTarget = target;
+	_activeTargetFace = layer;
 	return {rtv, dsv, target->format, target->width, target->height};
 }
 
-void EngineBitmaps::endTarget(const SwapChain::Recording& frame)
+void EngineBitmaps::endTarget(const SwapChain::Recording& frame, FrameDescriptors& descriptors, FrameUpload& upload)
 {
 	if (!_activeTarget) {
 		throw std::logic_error("No active D3D12 bitmap render target");
 	}
-	_activeTarget->color->endRendering(frame.commands);
-	_activeTarget.reset();
+	const auto target = std::move(_activeTarget);
+	target->color->endRendering(frame.commands);
+	if (target->mipPass) {
+		target->color->generateMips(frame.commands, descriptors, upload, *target->mipPass, _activeTargetFace);
+	}
 }
 
 void EngineBitmaps::abandonTarget() noexcept
@@ -1066,6 +1481,83 @@ void EngineBitmaps::abandonTarget() noexcept
 		_activeTarget->color->abandonRendering();
 		_activeTarget.reset();
 	}
+}
+
+ID3D12Resource* EngineBitmaps::activeReadbackColor() const noexcept
+{
+	return _activeTarget && !_activeTarget->color->isCube() && _activeTarget->format == DXGI_FORMAT_R8G8B8A8_UNORM
+		? _activeTarget->color->resource() : nullptr;
+}
+
+bool EngineBitmaps::generateIrradiance(int environment, int target, const SwapChain::Recording& frame,
+	FrameDescriptors& descriptors, FrameUpload& upload)
+{
+	if (_activeTarget || !frame.commands || environment < 0 || environment == target || !bm_is_valid(environment) ||
+		!canRenderTo(target, 0)) {
+		return false;
+	}
+	const auto output = _targets.at(target);
+	if (!output->color->isCube() || output->width != 16 || output->height != 16 || output->depth ||
+		output->format != DXGI_FORMAT_R8G8B8A8_UNORM || !output->mipPass) {
+		return false; // Stock irrmap-f.sdr hardcodes the 16px face extent.
+	}
+	if (!_irradiancePass) {
+		const auto shader = embeddedStockShader(StockShader::Irradiance);
+		if (!shader) {
+			return false;
+		}
+		_irradiancePass = std::make_unique<FullscreenPass>(_device.Get(), output->format, sizeof(std::int32_t),
+			shader.vertex, shader.pixel, D3D12_SRV_DIMENSION_TEXTURECUBE);
+	}
+	const TextureUpload* input;
+	try {
+		input = &resolveCube(environment, frame, upload);
+	} catch (const HResultError& error) {
+		if (error.code() == DXGI_ERROR_UNSUPPORTED || error.code() == E_INVALIDARG) return false;
+		throw;
+	} catch (const std::invalid_argument&) {
+		return false;
+	} catch (const std::runtime_error&) {
+		return false; // malformed DDS payload
+	}
+	if (!input->resource() || input->resource() == output->color->resource()) {
+		return false;
+	}
+	const auto ticket = upload.ticket();
+	output->irradianceTicket.reset();
+	for (std::int32_t face = 0; face < 6; ++face) {
+		const auto view = beginTarget(target, frame, upload, face);
+		try {
+			_irradiancePass->draw(frame.commands, descriptors, upload,
+				{output->color->resource(), view.rtv, view.width, view.height},
+				{input->resource(), input->describeCube()}, &face);
+			endTarget(frame, descriptors, upload);
+		} catch (...) {
+			abandonTarget();
+			throw; // The partial recording must be dropped by its owner.
+		}
+	}
+	output->irradianceSource = environment;
+	output->irradianceSourceSignature = bm_get_slot(environment, true)->entry.signature;
+	const auto dynamicSource = _targets.find(environment);
+	output->irradianceSourceRevision = dynamicSource != _targets.end() ? dynamicSource->second->contentRevision : 0;
+	output->irradianceTicket = ticket;
+	return true;
+}
+
+bool EngineBitmaps::hasIrradiance(int environment, int target, const FrameUpload& upload) const
+{
+	const auto it = _targets.find(target);
+	if (it == _targets.end() || it->second->irradianceSource != environment || !bm_is_valid(environment)) {
+		return false;
+	}
+	const auto* slot = bm_get_slot(environment, true);
+	const auto dynamicSource = _targets.find(environment);
+	const auto revision = dynamicSource != _targets.end() ? dynamicSource->second->contentRevision : 0;
+	const auto& ticket = it->second->irradianceTicket;
+	return slot && slot->entry.signature == it->second->irradianceSourceSignature &&
+		revision == it->second->irradianceSourceRevision && ticket &&
+		(ticket->state == FrameUpload::SubmissionState::Submitted || upload.owns(ticket));
 }
 
 void EngineBitmaps::install(screen& target)
@@ -1078,6 +1570,9 @@ void EngineBitmaps::install(screen& target)
 	target.gf_update_texture = [this](int handle, int bpp, const ubyte* data, int width, int height) {
 		updateTexture(handle, bpp, data, width, height);
 	};
+	target.gf_get_bitmap_from_texture = [this](int handle, int* width, int* height) {
+		return lookupBitmap(handle, width, height);
+	};
 	target.gf_bm_make_render_target = [this](int handle, int* width, int* height, int* bpp, int* levels, int flags) {
 		return makeTarget(handle, width, height, bpp, levels, flags);
 	};
@@ -1087,6 +1582,7 @@ void EngineBitmaps::install(screen& target)
 			if (slot->entry.type != BM_TYPE_NONE) {
 				_targets.erase(slot->entry.handle);
 				_cubes.erase(slot->entry.handle);
+				_volumes.erase(slot->entry.handle);
 				if (canArray(slot->entry)) {
 					_arrays.erase(slot->entry.info.ani.first_frame);
 				}

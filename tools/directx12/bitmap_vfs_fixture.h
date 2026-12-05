@@ -3,6 +3,7 @@
 #include "cfile/cfile.h"
 #include "cmdline/cmdline.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -43,6 +44,10 @@ public:
 			write(hud / "dx12_vfs_anim_0001.png", makePalettePng(0, 0, 255));
 			write(hud / "dx12_vfs_apng.png", AnimatedPng);
 			write(hud / "dx12_vfs_cube_bc7.dds", CubeBc7);
+			write(hud / "dx12_vfs_lookup_rgba.tga", lookupTga(3, 2, 32, std::array<std::uint8_t, 24>{
+				3, 2, 1, 61, 6, 5, 4, 62, 9, 8, 7, 63, 12, 11, 10, 64, 15, 14, 13, 65, 18, 17, 16, 66}));
+			write(hud / "dx12_vfs_lookup_rgb.tga", lookupTga(2, 2, 24, std::array<std::uint8_t, 12>{
+				33, 32, 31, 36, 35, 34, 39, 38, 37, 42, 41, 40}));
 			const auto pcx = makePcx();
 			write(hud / "dx12_vfs_color.pcx", pcx);
 			write(hud / "dx12_vfs_raw.pcx", pcx);
@@ -81,6 +86,22 @@ private:
 		output.exceptions(std::ios::failbit | std::ios::badbit);
 		output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 		output.close();
+	}
+
+	template <std::size_t Size>
+	static std::array<std::uint8_t, Size + 18 + 26> lookupTga(
+		std::uint8_t width, std::uint8_t height, std::uint8_t bpp, const std::array<std::uint8_t, Size>& pixels)
+	{
+		std::array<std::uint8_t, Size + 18 + 26> bytes{};
+		bytes[2] = 2;
+		bytes[12] = width;
+		bytes[14] = height;
+		bytes[16] = bpp;
+		bytes[17] = bpp == 32 ? 0x28 : 0x20;
+		std::copy(pixels.begin(), pixels.end(), bytes.begin() + 18);
+		constexpr char signature[] = "TRUEVISION-XFILE.";
+		std::copy_n(signature, sizeof(signature), bytes.end() - sizeof(signature));
+		return bytes;
 	}
 
 	static std::array<std::uint8_t, 128 + 2 + 1 + 768> makePcx()

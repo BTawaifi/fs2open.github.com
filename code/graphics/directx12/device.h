@@ -69,6 +69,13 @@ public:
 		Submission onSubmit = nullptr, void* context = nullptr, std::array<UINT, 2> pixelAt = {},
 		Screenshot* screenshot = nullptr);
 	void discardFrame();
+	bool canRecord() const noexcept { return _recording && !_failed; }
+	// Submit the recorded prefix, synchronously read current same-list
+	// RGBA8 2D pixels and resume on the same unpresented drawable.
+	// HDR and array/cube sources are not accepted by this capture path.
+	// The owner must first stabilize every open non-swapchain attachment.
+	Screenshot readbackAndResume(ID3D12Resource* source, UINT subresource, D3D12_RESOURCE_STATES sourceState,
+		const D3D12_BOX& region, Submission onSubmit = nullptr, void* context = nullptr);
 
 	// A graphics-queue checkpoint. Requesting one while a frame is being
 	// recorded defers it to that frame's real submission fence. A discarded

@@ -3,6 +3,11 @@
 #include "cfile/cfile.h"
 #include "graphics/2d.h"
 #include "osapi/osregistry.h"
+
+#include <climits>
+#include <cstdint>
+#include <cstring>
+#include <memory>
 #ifdef USE_OPENGL_ES
 #include "graphics/opengl/es_compatibility.h"
 #endif
@@ -403,147 +408,162 @@ Done:
 	return retval;
 }
 
-static void (*decompress_dds)(const void *in, void *out, int pitch) = nullptr;
-static uint32_t BLOCK_SIZE = 0;
-
-//reads pixel info from a dds file
-int dds_read_bitmap(const char *filename, ubyte *data, ubyte *bpp, int cf_type)
+// Keep the reader's arithmetic bounded independently of the catalog pass.
+// DDS data and the existing CFILE transfer API both use int-sized lengths.
+static bool checked_bitmap_bytes(const DDS_HEADER& header, size_t limit, size_t& bytes)
 {
-	int retval;
-	size_t size = 0;
-	CFILE *cfp;
-	char real_name[MAX_FILENAME_LEN];
-	DDS_HEADER dds_header;
-
-	// this better not happen.. ever
-	Assert(filename != NULL);
-
-	// make sure there is an extension
-	strcpy_s(real_name, filename);
-	char *p = strchr(real_name, '.');
-	if (p) { *p = 0; }
-	strcat_s(real_name, ".dds");
-
-	// open it up and go to the data section
-	cfp = cfopen(real_name, "rb", cf_type);
-
-	// just in case
-	if (cfp == nullptr)
-		return DDS_ERROR_INVALID_FILENAME;
-
-	// read the header -- if its at this stage, it should be legal.
-	retval = _dds_read_header(cfp, dds_header);
-	Assert(retval == DDS_ERROR_NONE);
-
-	// this really shouldn't be needed but better safe than sorry
-	if (retval != DDS_ERROR_NONE) {
-		cfclose(cfp);
-		return retval;
+	if (!header.dwWidth || !header.dwHeight || !header.dwDepth || !header.dwMipMapCount ||
+		header.dwWidth > SHRT_MAX || header.dwHeight > SHRT_MAX || header.dwDepth > SHRT_MAX ||
+		header.dwMipMapCount > 31) {
+		return false;
 	}
+	const bool compressed = (header.ddspf.dwFlags & DDPF_FOURCC) != 0;
+	const auto pixelBytes = header.ddspf.dwRGBBitCount / 8;
+	if (!compressed && (!pixelBytes || pixelBytes > 4 || (header.ddspf.dwRGBBitCount % 8))) {
+		return false;
+	}
+	const std::uint64_t faces = (header.dwCaps2 & DDSCAPS2_CUBEMAP) ? 6 : 1;
+	const std::uint64_t block = header.ddspf.dwFourCC == FOURCC_DXT1 ? 8 : 16;
+	std::uint64_t total = 0;
+	for (uint i = 0; i < header.dwMipMapCount; ++i) {
+		const std::uint64_t w = std::max(1U, header.dwWidth >> i);
+		const std::uint64_t h = std::max(1U, header.dwHeight >> i);
+		const std::uint64_t d = std::max(1U, header.dwDepth >> i);
+		total += (compressed ? ((w + 3) / 4) * ((h + 3) / 4) * block : w * h * pixelBytes) * d * faces;
+		if (total > limit) {
+			return false;
+		}
+	}
+	bytes = static_cast<size_t>(total);
+	return true;
+}
 
-	cfseek(cfp, (dds_header.ddspf.dwFourCC == FOURCC_DX10) ? DX10_OFFSET : DDS_OFFSET, CF_SEEK_SET);
+int dds_read_bitmap(const char* filename, ubyte* data, size_t capacity, ubyte* bpp, int cf_type,
+	int expected_width, int expected_height, int expected_mips, int expected_compression)
+{
+	if (!filename || !data || !capacity || expected_width <= 0 || expected_height <= 0 || expected_mips <= 0) {
+		return DDS_ERROR_BAD_HEADER;
+	}
+	char real_name[MAX_FILENAME_LEN];
+	strcpy_s(real_name, filename);
+	if (auto* p = strchr(real_name, '.')) { *p = 0; }
+	strcat_s(real_name, ".dds");
+	std::unique_ptr<CFILE, decltype(&cfclose)> file(cfopen(real_name, "rb", cf_type), &cfclose);
+	auto* cfp = file.get();
+	if (!cfp) { return DDS_ERROR_INVALID_FILENAME; }
 
-	size = compute_dds_size(dds_header);	// don't add padding on this one!!
+	// Keep the catalog/metadata check and reads on the same open handle.
+	// Do not trust a prior header to size reads from a newly opened file.
+	const auto result = [&]() {
+		DDS_HEADER source{};
+		DDS_HEADER_DXT10 dx10{};
+		if (cfilelength(cfp) < static_cast<int>(DDS_OFFSET) || _dds_read_header(cfp, source, &dx10) != DDS_ERROR_NONE) {
+			return DDS_ERROR_BAD_HEADER;
+		}
+		const int offset = (source.ddspf.dwFourCC == FOURCC_DX10) ? DX10_OFFSET : DDS_OFFSET;
+		const auto length = cfilelength(cfp);
+		size_t sourceBytes = 0;
+		if (length < offset || !checked_bitmap_bytes(source, static_cast<size_t>(length - offset), sourceBytes)) {
+			return DDS_ERROR_BAD_HEADER;
+		}
+		const bool cube = (source.dwCaps2 & DDSCAPS2_CUBEMAP) != 0;
+		if (cube && (source.dwCaps2 & DDSCAPS2_CUBEMAP_ALLFACES) != DDSCAPS2_CUBEMAP_ALLFACES) {
+			return DDS_ERROR_CUBEMAP_FACES;
+		}
+		int comp = DDS_DXT_INVALID;
+		if (source.ddspf.dwFlags & DDPF_FOURCC) {
+			switch (source.ddspf.dwFourCC) {
+				case FOURCC_DXT1: comp = cube ? DDS_CUBEMAP_DXT1 : DDS_DXT1; break;
+				case FOURCC_DXT3: comp = cube ? DDS_CUBEMAP_DXT3 : DDS_DXT3; break;
+				case FOURCC_DXT5: comp = cube ? DDS_CUBEMAP_DXT5 : DDS_DXT5; break;
+				case FOURCC_DX10: if (valid_dx10_format(dx10)) { comp = DDS_BC7; } break;
+			}
+		} else if (source.ddspf.dwFlags & DDPF_RGB) {
+			comp = cube ? DDS_CUBEMAP_UNCOMPRESSED : DDS_UNCOMPRESSED;
+		}
+		if (comp == DDS_DXT_INVALID) { return DDS_ERROR_INVALID_FORMAT; }
 
-	// read in the data
-	if ( !conversion_needed(dds_header) ) {
-		cfread(data, 1, (int)size, cfp);
-	} else {
-		// Compression format not supported, convert to BGRA
-		ubyte *comp_data = (ubyte*)vm_malloc(size);
-
-		cfread(comp_data, 1, (int)size, cfp);
-
-		ubyte *src = comp_data;
-		ubyte *dst = data;
-
-		uint d_width, d_height, d_depth;
-		size_t data_offset = 0;
-
-		// NOTE: this alters the width, height, and depth values in the header,
-		//       so we have to jump through some hoops to get the proper values
-		const uint mipmap_offset = conversion_resize(dds_header);
-
-		const int num_faces = (dds_header.dwCaps2 & DDSCAPS2_CUBEMAP) ? 6 : 1;
-		const bool has_depth = (dds_header.dwFlags & DDSD_DEPTH) == DDSD_DEPTH;
-
-		switch (dds_header.ddspf.dwFourCC) {
-			case FOURCC_DX10:
-				decompress_dds = bcdec_bc7;
-				BLOCK_SIZE = BCDEC_BC7_BLOCK_SIZE;
-				break;
-			case FOURCC_DXT5:
-				decompress_dds = bcdec_bc3;
-				BLOCK_SIZE = BCDEC_BC3_BLOCK_SIZE;
-				break;
-			case FOURCC_DXT1:
-				decompress_dds = bcdec_bc1;
-				BLOCK_SIZE = BCDEC_BC1_BLOCK_SIZE;
-				break;
-			case FOURCC_DXT3:
-				decompress_dds = bcdec_bc2;
-				BLOCK_SIZE = BCDEC_BC2_BLOCK_SIZE;
-				break;
-			default:
-				Error(LOCATION, "Invalid FourCC (%d) for DDS decompression!", dds_header.ddspf.dwFourCC);
-				break;
+		auto output = source;
+		const bool convert = conversion_needed(source);
+		uint skip = 0;
+		if (convert) {
+			skip = conversion_resize(output);
+			output.dwMipMapCount -= skip;
+			output.ddspf.dwFlags = (output.ddspf.dwFlags & ~DDPF_FOURCC) | DDPF_RGB;
+			output.ddspf.dwRGBBitCount = 32;
+			comp = cube ? DDS_CUBEMAP_UNCOMPRESSED : DDS_UNCOMPRESSED;
+		}
+		if (output.dwWidth != static_cast<uint>(expected_width) || output.dwHeight != static_cast<uint>(expected_height) ||
+			output.dwMipMapCount != static_cast<uint>(expected_mips) || comp != expected_compression ||
+			cfseek(cfp, offset, CF_SEEK_SET) != 0) {
+			return DDS_ERROR_BAD_HEADER;
+		}
+		if (!convert) {
+			if (sourceBytes != capacity || cfread(data, 1, static_cast<int>(sourceBytes), cfp) != static_cast<int>(sourceBytes)) {
+				return DDS_ERROR_BAD_HEADER;
+			}
+			if (bpp) { *bpp = static_cast<ubyte>(get_bit_count(source)); }
+			return DDS_ERROR_NONE;
 		}
 
-		for (int f = 0; f < num_faces; ++f) {
-			// if we resized then skip over all of that data (altering values to match pre-resize)
-			for (uint x = 0; x < mipmap_offset; ++x) {
-				d_width = std::max(1U, dds_header.dwWidth << (mipmap_offset - x));
-				d_height = std::max(1U, dds_header.dwHeight << (mipmap_offset - x));
-				d_depth = has_depth ? std::max(1U, dds_header.dwDepth << (mipmap_offset - x)) : 1U;
+		// Use a bounded 4×4 tile so small mip levels never write padding
+		// past a row or into the next face. Keep the stock BGRA result.
+		void (*decode)(const void*, void*, int) = nullptr;
+		size_t blockBytes = 16;
+		switch (source.ddspf.dwFourCC) {
+			case FOURCC_DXT1: decode = bcdec_bc1; blockBytes = 8; break;
+			case FOURCC_DXT3: decode = bcdec_bc2; break;
+			case FOURCC_DXT5: decode = bcdec_bc3; break;
+			case FOURCC_DX10: decode = bcdec_bc7; break;
+			default: return DDS_ERROR_INVALID_FORMAT;
+		}
+		size_t outputBytes = 0;
+		if (!checked_bitmap_bytes(output, capacity, outputBytes)) {
+			return DDS_ERROR_BAD_HEADER;
+		}
 
-				src += ((d_width + 3) / 4) * ((d_height + 3) / 4) * d_depth * BLOCK_SIZE;
-			}
-
-			for (uint m = mipmap_offset; m < dds_header.dwMipMapCount; ++m) {
-				// width/height/depth at post-resize mipmap sizes, so compensate here
-				d_width = std::max(1U, dds_header.dwWidth >> (m - mipmap_offset));
-				d_height = std::max(1U, dds_header.dwHeight >> (m - mipmap_offset));
-				d_depth = std::max(1U, dds_header.dwDepth >> (m - mipmap_offset));
-
-				for (uint d = 0; d < d_depth; ++d) {
-					auto depth_offset = d * d_width * d_height * 4;
-
-					for (uint i = 0; i < d_height; i += 4) {
-						for (uint j = 0; j < d_width; j += 4) {
-							dst = data + data_offset + depth_offset + ((i * d_width + j) * 4);
-
-							decompress_dds(src, dst, d_width * 4);
-							src += BLOCK_SIZE;
+		SCP_vector<ubyte> encoded(sourceBytes);
+		if (cfread(encoded.data(), 1, static_cast<int>(sourceBytes), cfp) != static_cast<int>(sourceBytes)) {
+			return DDS_ERROR_BAD_HEADER;
+		}
+		size_t src = 0, dst = 0;
+		const int faces = (source.dwCaps2 & DDSCAPS2_CUBEMAP) ? 6 : 1;
+		for (int face = 0; face < faces; ++face) {
+			for (uint level = 0; level < source.dwMipMapCount; ++level) {
+				const size_t width = std::max(1U, source.dwWidth >> level);
+				const size_t height = std::max(1U, source.dwHeight >> level);
+				const size_t depth = std::max(1U, source.dwDepth >> level);
+				const size_t levelBytes = ((width + 3) / 4) * ((height + 3) / 4) * depth * blockBytes;
+				if (levelBytes > sourceBytes - src) { return DDS_ERROR_BAD_HEADER; }
+				if (level < skip) { src += levelBytes; continue; }
+				const size_t outputLevelBytes = width * height * depth * 4;
+				if (outputLevelBytes > outputBytes - dst) { return DDS_ERROR_BAD_HEADER; }
+				for (size_t z = 0; z < depth; ++z) {
+					for (size_t y = 0; y < height; y += 4) {
+						for (size_t x = 0; x < width; x += 4) {
+							alignas(16) ubyte packed[16]{};
+							alignas(16) ubyte tile[64]{};
+							std::memcpy(packed, encoded.data() + src, blockBytes);
+							decode(packed, tile, 16);
+							src += blockBytes;
+							for (size_t j = 0; j < std::min<size_t>(4, height - y); ++j) {
+								for (size_t i = 0; i < std::min<size_t>(4, width - x); ++i) {
+									const auto* in = tile + (j * 4 + i) * 4;
+									auto* out = data + dst + ((z * height + y + j) * width + x + i) * 4;
+									out[0] = in[2]; out[1] = in[1]; out[2] = in[0]; out[3] = in[3];
+								}
+							}
 						}
 					}
 				}
-
-				// we need it in bgra, XOR to the rescue
-				for (size_t x = data_offset; x < (data_offset + (d_width * d_height * d_depth * 4)); x += 4) {
-					data[x] ^= data[x+2], data[x+2] ^= data[x], data[x] ^= data[x+2];
-				}
-
-				// bump data offset to next layer
-				data_offset += (d_width * d_height * d_depth * 4);
+				dst += outputLevelBytes;
 			}
 		}
-
-		vm_free(comp_data);
-		comp_data = nullptr;
-
-		// switch to uncompressed format and reset vars (needed below to get correct bit count)
-		dds_header.ddspf.dwFlags &= ~DDPF_FOURCC;
-		dds_header.ddspf.dwFlags |= DDPF_RGB;
-		dds_header.ddspf.dwRGBBitCount = 32;
-	}
-
-	if (bpp)
-		*bpp = (ubyte)get_bit_count(dds_header);
-
-	// we look done here
-	cfclose(cfp);
-
-	return DDS_ERROR_NONE;
+		if (dst != outputBytes || src != sourceBytes) { return DDS_ERROR_BAD_HEADER; }
+		if (bpp) { *bpp = 32; }
+		return DDS_ERROR_NONE;
+	}();
+	return result;
 }
 
 int dds_decompress_top_mip_bgra(const char *filename, int cf_type,

@@ -78,7 +78,7 @@ void CompositionTarget::barrier(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_
 	list->ResourceBarrier(1, &transition);
 }
 
-void CompositionTarget::begin(ID3D12GraphicsCommandList* list)
+void CompositionTarget::begin(ID3D12GraphicsCommandList* list, bool clear)
 {
 	if (!list || _active) {
 		throw std::logic_error("D3D12 composition requires a command list and no open composition pass");
@@ -86,9 +86,18 @@ void CompositionTarget::begin(ID3D12GraphicsCommandList* list)
 	barrier(list, Sample, Write);
 	const auto handle = _heap->GetCPUDescriptorHandleForHeapStart();
 	list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
-	list->ClearRenderTargetView(handle, Clear.data(), 0, nullptr);
+	if (clear) {
+		list->ClearRenderTargetView(handle, Clear.data(), 0, nullptr);
+	}
 	_active = list;
 	_depthCleared = false;
+}
+
+void CompositionTarget::resumeAfterReadback(ID3D12GraphicsCommandList* list)
+{
+	const bool preserveDepth = _depthCleared;
+	begin(list, false);
+	_depthCleared = preserveDepth;
 }
 
 FullscreenPass::Target CompositionTarget::writable(ID3D12GraphicsCommandList* list) const

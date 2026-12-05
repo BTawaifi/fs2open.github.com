@@ -161,6 +161,11 @@ extern bool Cmdline_lua_devmode;
 extern bool Cmdline_override_data;
 extern bool Cmdline_show_imgui_debug;
 extern GraphicsAPI Cmdline_graphics_api;
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+extern bool Cmdline_dx12_dev_probe;
+extern bool Cmdline_dx12_dev_probe_warp;
+extern bool Cmdline_dx12_dev_game;
+#endif
 extern int Cmdline_multithreading;
 
 enum class WeaponSpewType { NONE = 0, STANDARD, ALL };

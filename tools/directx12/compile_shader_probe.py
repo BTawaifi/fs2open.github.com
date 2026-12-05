@@ -68,8 +68,51 @@ def stock_stages(root):
         yield "stock-" + kind.lower(), vertex, pixel, flags
 
 
-PRESENTATION_STAGES = (
+# Stock settings from graphics/shader_types.cpp.
+FXAA_STAGES = tuple(
+    (f"scene-fxaa-{level}", "post-v.sdr", "fxaa-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",
+        "FXAA_GLSL_120 0", "FXAA_GLSL_130 1", "FXAA_GATHER4_ALPHA 1",
+        f"FXAA_QUALITY_PRESET {preset}", f"FXAA_QUALITY_EDGE_THRESHOLD (1.0/{threshold}.0)",
+        f"FXAA_QUALITY_EDGE_THRESHOLD_MIN (1.0/{minimum}.0)", "FXAA_QUALITY_SUBPIX 0.33"))
+    for level, preset, threshold, minimum in (("low",12,8,16), ("medium",26,12,24), ("high",39,15,32))
+)
+
+PRESENTATION_STAGES = (*FXAA_STAGES,
+    ("scene-table-post-effects", "post-v.sdr", "post-f.sdr",
+        ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_STOCK_POST_EFFECTS")),
+    ("scene-decal-derivatives", "decal-v.sdr", "decal-f.sdr", ("FSO_D3D12_DECAL",)),
+    ("scene-decal-normal", "decal-v.sdr", "decal-f.sdr", ("FSO_D3D12_DECAL", "USE_NORMAL_MAP")),
+    ("stock-shadow-caster", "shadow_map-v.sdr", "shadow_map-f.sdr", ("FSO_D3D12_SHADOW_CASTER",)),
+    ("model-forward-dynamic-csm", "main-v.sdr", "main-f.sdr", ("LARGE_SHADER", "FSO_D3D12_FORWARD", "FSO_D3D12_FORWARD_CSM",
+        "FSO_D3D12_NATIVE_DYNAMIC", "FSO_D3D12_NATIVE_UNBATCHED", "FSO_D3D12_NATIVE_FORWARD")),
+    ("model-forward-dynamic-csm-batched", "main-v.sdr", "main-f.sdr", ("LARGE_SHADER", "FSO_D3D12_FORWARD", "FSO_D3D12_FORWARD_CSM",
+        "FSO_D3D12_NATIVE_DYNAMIC", "FSO_D3D12_NATIVE_FORWARD")),
+    ("deferred-directional-csm", "deferred-v.sdr", "deferred-f.sdr",
+        ("FSO_D3D12_DEFERRED_DIRECTIONAL", "FSO_D3D12_DEFERRED_DIRECTIONAL_CSM")),
+    ("scene-fxaa-luma", "post-v.sdr", "fxaapre-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_FXAA_SDR")),
+    ("model-forward-dynamic", "main-v.sdr", "main-f.sdr", ('LARGE_SHADER', 'FSO_D3D12_FORWARD', 'FSO_D3D12_NATIVE_DYNAMIC', 'FSO_D3D12_NATIVE_UNBATCHED', 'FSO_D3D12_NATIVE_FORWARD')),
+    ("model-forward-dynamic-batched", "main-v.sdr", "main-f.sdr", ('LARGE_SHADER', 'FSO_D3D12_FORWARD', 'FSO_D3D12_NATIVE_DYNAMIC', 'FSO_D3D12_NATIVE_FORWARD')),
+    ("model-forward-dynamic-hull", "main-v.sdr", "main-f.sdr", ('LARGE_SHADER', 'FSO_D3D12_FORWARD', 'FSO_D3D12_NATIVE_DYNAMIC', 'FSO_D3D12_NATIVE_UNBATCHED', 'FSO_D3D12_NATIVE_FORWARD', 'MODEL_SDR_FLAG_HULL_OPTICS')),
+    ("model-forward-dynamic-batched-hull", "main-v.sdr", "main-f.sdr", ('LARGE_SHADER', 'FSO_D3D12_FORWARD', 'FSO_D3D12_NATIVE_DYNAMIC', 'FSO_D3D12_NATIVE_FORWARD', 'MODEL_SDR_FLAG_HULL_OPTICS')),
+    ("model-deferred-diffuse-hdr-dynamic", "main-v.sdr", "main-f.sdr", ('LARGE_SHADER', 'FSO_D3D12_GBUFFER', 'FSO_D3D12_NATIVE_DYNAMIC', 'FSO_D3D12_NATIVE_UNBATCHED')),
+    ("model-deferred-diffuse-hdr-dynamic-batched", "main-v.sdr", "main-f.sdr", ('LARGE_SHADER', 'FSO_D3D12_GBUFFER', 'FSO_D3D12_NATIVE_DYNAMIC')),
+    ("stock-particle-soft-layer", "effect-v.sdr", "effect-f.sdr", ('FSO_D3D12_PARTICLE_COLOR', 'FLAG_ALCUBIERRE_LAYER', 'FSO_D3D12_BATCHED_ENTRY_LAYER')),
+    ("distortion-thruster", "effect-distort-v.sdr", "effect-distort-f.sdr", ()),
+    ("scene-bloom-bright", "post-v.sdr", "brightpass-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("scene-bloom-horizontal", "post-v.sdr", "blur-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "PASS_0")),
+    ("scene-bloom-vertical", "post-v.sdr", "blur-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "PASS_1")),
+    ("scene-bloom-composite", "post-v.sdr", "bloom-comp-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("scene-volumetric-plain", "post-v.sdr", "volumetric-f.sdr",
+        ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_VOLUMETRICS")),
+    ("scene-volumetric-edge", "post-v.sdr", "volumetric-f.sdr",
+        ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_VOLUMETRICS", "DO_EDGE_SMOOTHING")),
+    ("scene-volumetric-noise", "post-v.sdr", "volumetric-f.sdr",
+        ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_VOLUMETRICS", "NOISE")),
+    ("scene-volumetric-edge-noise", "post-v.sdr", "volumetric-f.sdr",
+        ("FSO_D3D12_TOP_LEFT_FULLSCREEN", "FSO_D3D12_VOLUMETRICS", "DO_EDGE_SMOOTHING", "NOISE")),
+    ("scene-fog-depth", "post-v.sdr", "fog-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-tonemap", "post-v.sdr", "tonemapping-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("environment-irradiance", "post-v.sdr", "irrmap-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-copy", "post-v.sdr", "copy-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-gamma", "post-v.sdr", "gamma-correct-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("batched-sprites-color", "batched-v.sdr", "batched-f.sdr", ("FSO_D3D12_BATCHED_COLOR",)),
@@ -82,6 +125,7 @@ PRESENTATION_STAGES = (
     ("model-deferred-diffuse-hdr", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER",
         "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT")),
     ("deferred-ambient", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_AMBIENT",)),
+    ("deferred-ambient-environment", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_AMBIENT", "ENV_MAP")),
     ("deferred-point", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_POINT",)),
     ("deferred-directional", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_DIRECTIONAL",)),
     ("alcubierre-lens-map", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS", "FSO_D3D12_LENS_MAP")),
@@ -264,22 +308,30 @@ FORWARD_MODEL_OFFSETS = (
     1012, 1016, 1020, 1024, 1028, 1032, 1036, 1040, 1044, 1048, 1056, 1120, 1184, 1248, 1256,
 )
 
-def verify_forward_model_resources(actual, fragment, hull=False, batched=False):
+def verify_forward_model_resources(actual, fragment, hull=False, batched=False, csm=False, cloak=False):
     # Match forward_model.cpp's deliberately narrow native root layout. A
     # reflected shader can agree with itself yet still need an unbound range.
     allowed = {("b", 0, 1): 1}
     required = dict(allowed)
     if not fragment and hull:
         allowed[("b", 8, 1)] = required[("b", 8, 1)] = 1
+    if csm:
+        allowed[("b", 6, 0)] = required[("b", 6, 0)] = 1
+        if fragment:
+            for key in (("t", 64, 0), ("s", 64, 0), ("t", 224, 0), ("s", 224, 0)):
+                allowed[key] = required[key] = 1
     if not fragment and batched:
         allowed[("t", 96, 1)] = required[("t", 96, 1)] = 1
     if fragment:
         material = {("t", 32, 1): 16, ("s", 32, 1): 16}
         allowed.update(material)
         required.update(material)
-        # The stock generic effect branch also keeps the scene snapshot
-        # descriptor live; this opaque subset always disables that effect.
-        allowed.update({("t", 160, 1): 1, ("s", 160, 1): 1})
+        # Effect 2 actively consumes t160/s160 in the native forward path.
+        # Deferred variants may still carry the branch but never admit it.
+        scene_color = {("t", 160, 1): 1, ("s", 160, 1): 1}
+        allowed.update(scene_color)
+        if cloak:
+            required.update(scene_color)
     if (any(allowed.get(key) != size for key, size in actual.items())
             or any(actual.get(key) != size for key, size in required.items())):
         raise RuntimeError(f"DXIL resource ranges disagree with native forward model bindings: {actual}")
@@ -305,11 +357,13 @@ def verify_forward_model_constants(info, dump, hull=False, fragment=False):
     # Match each top-level variable by the numeric member suffix emitted by
     # SPIRV-Cross. Nested light fields have different names and offsets.
     section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    candidates = re.split(r"(?m)^; cbuffer ", section)
+    model = [b for b in candidates if re.search(r"\bSize:\s*1260\b", b)]
+    if len(model) != 1:
+        raise RuntimeError("DXIL expected one stock ModelData block")
     if hull and not fragment:
-        candidates = re.split(r"(?m)^; cbuffer ", section)
-        model = [b for b in candidates if re.search(r"\bSize:\s*1260\b", b)]
         warp = [b for b in candidates if re.search(r"\bSize:\s*7152\b", b)]
-        if len(model) != 1 or len(warp) != 1 or not re.search(r"_m6\[441\]", warp[0]):
+        if len(warp) != 1 or not re.search(r"_m6\[441\]", warp[0]):
             raise RuntimeError("DXIL model warp lattice disagrees with native uniform storage")
         w = [b for b in info.get("ubos", []) if (b["set"], b["binding"]) == (1, 8)]
         if len(w) != 1 or w[0]["block_size"] != 7152:
@@ -317,7 +371,7 @@ def verify_forward_model_constants(info, dump, hull=False, fragment=False):
         m = info["types"][w[0]["type"]]["members"]
         if tuple(p["offset"] for p in m) != (0, 16, 32, 48, 64, 80, 96) or m[6].get("array_stride") != 16 or m[6].get("array") != [441]:
             raise RuntimeError("SPIR-V model warp samples disagree with native uniform storage")
-        section = model[0]
+    section = model[0]
     rows = re.findall(r"(?m)^;\s*.*?\b_\d+_m(\d+)(?:\[\d+\])?;[; ]*; Offset:\s*(\d+)", section)
     actual = {int(name): int(offset) for name, offset in rows}
     if actual != dict(enumerate(offsets)):
@@ -470,6 +524,27 @@ def verify_ui_media(group, info, dump, actual, signature, fragment):
     if not fragment and set(signature["in"]) != {"texcoord0", "texcoord2"}:
         raise RuntimeError(f"{group} does not use the stock position and UV lanes")
 
+def verify_table_post_effects(info, dump, actual, signature, fragment):
+    required = {("b", 0, 2): 1, ("t", 32, 1): 1, ("s", 32, 1): 1} if fragment else {}
+    if actual != required:
+        raise RuntimeError("Table post-processing resources disagree with native fullscreen ABI")
+    if not fragment:
+        if any(i["system"] == "NONE" for i in signature["in"].values()):
+            raise RuntimeError("Table post-processing needs a procedural fullscreen triangle")
+        return
+    blocks = info.get("ubos", [])
+    textures = info.get("textures", [])
+    if (len(blocks) != 1 or (blocks[0]["set"], blocks[0]["binding"], blocks[0]["block_size"]) != (2, 0, 84)
+            or not any((t["set"], t["binding"], t["type"]) == (1, 1, "sampler2D") for t in textures)):
+        raise RuntimeError("Table post-processing needs its 84-byte stock-plus-mask block and SDR image")
+    offsets = (0, 4, 8, 12, 16, 20, 24, 28, 32, 44, 48, 60, 64, 76, 80)
+    members = info["types"][blocks[0]["type"]]["members"]
+    section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    dxil = re.findall(r"(?m)^;\s*.*?\b_\d+_m(\d+);[; ]*; Offset:\s*(\d+)", section)
+    if (tuple(m["offset"] for m in members) != offsets or members[-1]["type"] != "uint"
+            or {int(i): int(o) for i, o in dxil} != dict(enumerate(offsets))):
+        raise RuntimeError("Table post-processing constant offsets disagree with native ABI")
+
 def verify_ordinary_distortion(info, actual, signature, fragment):
     required = {("b", 0 if fragment else 1, 2): 1}
     if fragment:
@@ -485,17 +560,19 @@ def verify_ordinary_distortion(info, actual, signature, fragment):
     if not fragment and set(signature["in"]) != {"texcoord0", "texcoord1", "texcoord2"}:
         raise RuntimeError("Ordinary distortion requires stock position, color and UV lanes")
 
-def verify_soft_particle(info, actual, signature, fragment):
+def verify_soft_particle(info, actual, signature, fragment, layered=False):
     required = {("b", 0 if fragment else 1, 2): 1}
     if fragment:
         required.update({(kind, slot, 1): 1 for kind in ("s", "t") for slot in (32, 128)})
+        if layered:
+            required[("t", 192, 1)] = 1
     blocks = info.get("ubos", [])
     if (actual != required or len(blocks) != 1 or
             (blocks[0]["set"], blocks[0]["binding"], blocks[0]["block_size"]) !=
-            (2, 0 if fragment else 1, 28 if fragment else 128)):
+            (2, 0 if fragment else 1, (32 if layered else 28) if fragment else 128)):
         raise RuntimeError("Soft particle resources disagree with the native ABI")
     members = info["types"][blocks[0]["type"]]["members"]
-    if tuple(m["offset"] for m in members) != ((0, 4, 8, 12, 16, 20, 24) if fragment else (0, 64)):
+    if tuple(m["offset"] for m in members) != (((0, 4, 8, 12, 16, 20, 24, 28) if layered else (0, 4, 8, 12, 16, 20, 24)) if fragment else (0, 64)):
         raise RuntimeError("Soft particle constant offsets disagree with native ABI")
     if not fragment and set(signature["in"]) != {"texcoord0", "texcoord1", "texcoord2", "texcoord6"}:
         raise RuntimeError("Soft particles require stock position, color, UV and radius")
@@ -562,6 +639,10 @@ def main():
     compile_spirv = compiler(args.shaderc)
     status = {}
     groups = shader_groups(src, args.stock)
+    names = [group for group, *_ in groups]
+    duplicates = {name for name in names if names.count(name) > 1}
+    if duplicates:
+        p.error(f"duplicate shader group(s): {', '.join(sorted(duplicates))}")
     if args.group:
         missing = set(args.group) - {group for group, *_ in groups}
         if missing:
@@ -596,8 +677,25 @@ def main():
                 registers = sorted(set(re.findall(r"register\(([^)]+)\)", hlsl.read_text(encoding="utf-8"))))
                 if group.startswith("model-forward-") or group.startswith("model-deferred-diffuse-hdr"):
                     verify_forward_model_constants(reflection, dump, hull=group.endswith("-hull"), fragment=name == "f")
+                    csm = "-csm" in group
                     verify_forward_model_resources(actual, fragment=name == "f", hull=group.endswith("-hull"),
-                                                   batched=group.endswith("-batched"))
+                                                   cloak=group.startswith("model-forward-"),
+                                                   batched=group.endswith(("-batched", "-batched-hull")), csm=csm)
+                    if csm:
+                        shadow = [b for b in reflection.get("ubos", []) if (b["set"], b["binding"]) == (0, 6)]
+                        offsets = (0, 4, 8, 12, 16, 20, 24, 28, 32, 96, 108, 112, 624, 656, 688)
+                        if len(shadow) != 1 or shadow[0]["block_size"] != 720 or tuple(m["offset"] for m in
+                                reflection["types"][shadow[0]["type"]]["members"]) != offsets:
+                            raise RuntimeError("Forward model CSM layout disagrees with stock cascade constants")
+                        section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+                        native = [b for b in re.split(r"(?m)^; cbuffer ", section) if re.search(r"\bSize:\s*720\b", b)]
+                        if len(native) != 1 or tuple(int(v) for v in re.findall(
+                                r"_m\d+(?:\[\d+\])?;\s*; Offset:\s*(\d+)", native[0])) != offsets:
+                            raise RuntimeError("DXIL CSM layout disagrees with native cascade constants")
+                        if name == "f":
+                            textures = {(t["set"], t["binding"]): t["type"] for t in reflection.get("textures", [])}
+                            if textures.get((0, 2)) != "sampler2DArrayShadow" or textures.get((0, 7)) != "sampler2DArray":
+                                raise RuntimeError("Forward CSM needs native comparison and raw arrays")
                 if group in ("alcubierre-direct", "alcubierre-lens-map", "alcubierre-entry-map", "alcubierre-lens-resolve"):
                     verify_direct_lens(reflection, dump, fragment=name == "f",
                                        map_only=group in ("alcubierre-lens-map", "alcubierre-entry-map"),
@@ -607,11 +705,77 @@ def main():
                     f"sv_target{i}" for i in range(5)
                 }:
                     raise RuntimeError("D3D12 G-buffer requires exactly five stock color attachments")
+                if group == "stock-shadow-caster":
+                    if name == "v":
+                        expected = {("b", 6, 0): 1, ("b", 7, 1): 1, ("t", 96, 1): 1}
+                        blocks = {(b["set"], b["binding"]): (b["block_size"], tuple(
+                            m["offset"] for m in reflection["types"][b["type"]]["members"]))
+                            for b in reflection.get("ubos", [])}
+                        if actual != expected or blocks != {(0, 6): (64, (0,)),
+                                                            (1, 7): (152, (0, 64, 128, 144, 148))}:
+                            raise RuntimeError("Stock shadow caster constants disagree with native root layout")
+                        transforms = reflection.get("ssbos", [])
+                        if len(transforms) != 1 or not transforms[0].get("readonly") or (
+                                reflection["types"][transforms[0]["type"]]["members"][0].get("array_stride") != 64):
+                            raise RuntimeError("Stock caster needs the read-only matrix transform SRV")
+                        dump_block = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+                        if sorted(int(x) for x in re.findall(r"_m\d+;\s*; Offset:\s*(\d+)", dump_block)) != [
+                                0, 0, 64, 128, 144, 148]:
+                            raise RuntimeError("DXIL shadow caster offsets disagree with std140")
+                        if set(signature["in"]) != {"texcoord0", "texcoord5"} or set(signature["out"]) != {
+                                "sv_position0", "sv_clipdistance0"}:
+                            raise RuntimeError("Stock caster requires POSITION, MODEL_ID and native clip distance")
+                    elif actual or signature["in"] or signature["out"]:
+                        raise RuntimeError("Stock caster pixel stage must be depth-only")
+                if group == "deferred-directional-csm":
+                    expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("b", 6, 0): 1,
+                                ("t", 32, 1): 4, ("s", 32, 1): 4,
+                                ("t", 64, 0): 1, ("s", 64, 0): 1, ("t", 224, 0): 1, ("s", 224, 0): 1} if name == "f" else {}
+                    if actual != expected:
+                        raise RuntimeError("Native directional CSM resources disagree with stock bindings")
+                    if name == "f":
+                        shadow = [b for b in reflection.get("ubos", []) if (b["set"], b["binding"]) == (0, 6)]
+                        offsets = (0, 4, 8, 12, 16, 20, 24, 28, 32, 96, 108, 112, 624, 656, 688)
+                        if len(shadow) != 1 or shadow[0]["block_size"] != 720 or tuple(m["offset"] for m in
+                                reflection["types"][shadow[0]["type"]]["members"]) != offsets:
+                            raise RuntimeError("Directional CSM uniform layout disagrees with native caster/receiver")
+                        dump_block = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+                        layout = [b for b in re.split(r"(?m)^; cbuffer ", dump_block) if re.search(r"\bSize:\s*720\b", b)]
+                        if len(layout) != 1 or tuple(int(v) for v in re.findall(
+                                r"_m\d+(?:\[\d+\])?;\s*; Offset:\s*(\d+)", layout[0])) != offsets:
+                            raise RuntimeError("DXIL directional CSM constants disagree with stock cascade layout")
+                        textures = {(t["set"], t["binding"]): t["type"] for t in reflection.get("textures", [])}
+                        if textures.get((0, 2)) != "sampler2DArrayShadow" or textures.get((0, 7)) != "sampler2DArray":
+                            raise RuntimeError("Directional CSM needs compare and raw array sampling")
                 if group in ("deferred-ambient", "deferred-directional"):
                     count = 3 if group == "deferred-ambient" else 4
                     expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("t", 32, 1): count, ("s", 32, 1): count} if name == "f" else {}
                     if actual != expected:
                         raise RuntimeError("D3D12 deferred ambient resources disagree with native root layout")
+                if group in ("environment-irradiance", "deferred-ambient-environment"):
+                    expected = {}
+                    if name == "f" and group == "environment-irradiance":
+                        expected = {("t", 32, 1): 1, ("s", 32, 1): 1, ("b", 0, 2): 1}
+                        blocks = reflection.get("ubos", [])
+                        if len(blocks) != 1 or blocks[0]["block_size"] != 4 or tuple(
+                                m["offset"] for m in reflection["types"][blocks[0]["type"]]["members"]) != (0,):
+                            raise RuntimeError("Irradiance face constant differs from the native CBV")
+                    elif name == "f":
+                        expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("b", 1, 2): 1,
+                                    ("t", 32, 1): 4, ("s", 32, 1): 4,
+                                    ("t", 96, 0): 1, ("s", 96, 0): 1,
+                                    ("t", 128, 0): 1, ("s", 128, 0): 1}
+                        matrix = [b for b in reflection.get("ubos", []) if b["set"] == 2 and b["binding"] == 1]
+                        if len(matrix) != 1 or matrix[0]["block_size"] != 128 or tuple(
+                                m["offset"] for m in reflection["types"][matrix[0]["type"]]["members"]) != (0, 64):
+                            raise RuntimeError("Environment matrix layout differs from stock matrix_uniforms")
+                    if name == "f":
+                        cubes = {(t["set"], t["binding"]) for t in reflection.get("textures", [])
+                                 if t["type"] == "samplerCube"}
+                        if cubes != ({(1, 1)} if group == "environment-irradiance" else {(0, 3), (0, 4)}):
+                            raise RuntimeError("Irradiance/environment input must use stock cube descriptors")
+                    if actual != expected:
+                        raise RuntimeError("D3D12 irradiance/environment resources disagree with native root layout")
                 if group in ("deferred-point", "deferred-cone", "deferred-tube"):
                     expected = {("b", 0, 0): 1, ("b", 1, 2): 1}
                     if name == "f":
@@ -622,10 +786,103 @@ def main():
                     verify_rocket_ui(reflection, dump, actual, signature, fragment=name == "f")
                 if group in ("stock-nanovg", "stock-video-yuv"):
                     verify_ui_media(group, reflection, dump, actual, signature, fragment=name == "f")
+                if group == "stock-shield_decal":
+                    expected = {("b", 0, 2): 1}
+                    if name == "v":
+                        expected[("b", 1, 2)] = 1
+                        if set(signature["in"]) != {"texcoord0", "texcoord3"}:
+                            raise RuntimeError("Shield vertex input does not match stock position and normal")
+                    else:
+                        expected.update({("t", 32, 1): 1, ("s", 32, 1): 1})
+                    if actual != expected:
+                        raise RuntimeError("Shield impact binding does not match native layout")
+                    offsets = {0: (0, 64, 128, 140, 144, 160), 1: (0, 64)}
+                    for block in reflection.get("ubos", []):
+                        members = reflection["types"][block["type"]]["members"]
+                        if block["set"] != 2 or tuple(m["offset"] for m in members) != offsets.get(block["binding"]):
+                            raise RuntimeError("Stock shield block ABI mismatch")
+                if group.startswith("scene-decal-"):
+                    expected = {("b", 2, 1): 1}
+                    if name == "f":
+                        expected.update({("b", 3, 2): 1, ("t", 32, 1): 3, ("s", 32, 1): 3, ("t", 128, 1): 1})
+                        if group.endswith("-normal"):
+                            expected[("t", 192, 1)] = 1
+                        if set(signature["out"]) != {f"sv_target{i}" for i in range(6)}:
+                            raise RuntimeError("Decal requires six stock color outputs with native masks")
+                    elif set(signature["in"]) != {"texcoord0", *(f"texcoord{i}" for i in range(8, 12))}:
+                        raise RuntimeError("Decal vertex adapter expects stock box and instance inputs")
+                    if actual != expected:
+                        raise RuntimeError("Stock decal resources disagree with native layout")
+                    layouts = {(1, 2): (0,64,128,192,256), (2, 3): (0,4,8,12,16)}
+                    for block in reflection.get("ubos", []):
+                        if tuple(m["offset"] for m in reflection["types"][block["type"]]["members"]) != layouts.get((block["set"], block["binding"])):
+                            raise RuntimeError("Stock decal uniform offsets disagree with host layout")
+                if group.startswith("scene-volumetric-"):
+                    expected = {("b", 0, 2): 1, ("t", 32, 1): 2, ("s", 32, 1): 2,
+                                ("t", 128, 1): 1, ("s", 128, 1): 1,
+                                ("t", 160, 1): 1, ("s", 160, 1): 1} if name == "f" else {}
+                    if name == "f" and group.endswith("noise"):
+                        expected.update({("t", 192, 1): 1, ("s", 192, 1): 1})
+                    if actual != expected:
+                        raise RuntimeError("Volumetric resources differ from native stock layout")
+                    if name == "f":
+                        volumes = sorted((t["binding"], t["type"]) for t in reflection.get("textures", [])
+                                         if t["binding"] in (5, 6))
+                        if volumes != ([(5, "sampler3D"), (6, "sampler3D")] if group.endswith("noise") else [(5, "sampler3D")]):
+                            raise RuntimeError("Volumetric density/noise bindings must be Texture3D")
+                        blocks = reflection.get("ubos", [])
+                        offsets = (0,64,128,140,144,156,160,172,176,188,192,204,208,
+                                   220,224,228,232,236,240,252,256,260,264,268,272,276)
+                        if len(blocks) != 1 or blocks[0]["block_size"] != 280 or tuple(
+                                m["offset"] for m in reflection["types"][blocks[0]["type"]]["members"]) != offsets:
+                            raise RuntimeError("Volumetric stock uniform ABI differs from native")
+                if group == "scene-fog-depth":
+                    expected = {("b", 0, 2): 1, ("t", 32, 1): 1, ("s", 32, 1): 1,
+                                ("t", 128, 1): 1, ("s", 128, 1): 1} if name == "f" else {}
+                    if actual != expected:
+                        raise RuntimeError("Deferred scene fog bindings differ from native fullscreen depth input")
+                    if name == "f":
+                        blocks = reflection.get("ubos", [])
+                        if len(blocks) != 1 or blocks[0]["block_size"] != 36 or tuple(
+                                m["offset"] for m in reflection["types"][blocks[0]["type"]]["members"]) != (0, 12, 16, 20, 24, 28, 32):
+                            raise RuntimeError("Deferred scene fog constants differ from stock host layout")
+                if group.startswith("scene-bloom-"):
+                    expected = {("t", 32, 1): 1, ("s", 32, 1): 1} if name == "f" else {}
+                    if name == "f" and not group.endswith("-bright"):
+                        expected[("b", 0, 2)] = 1
+                        blocks = reflection.get("ubos", [])
+                        if len(blocks) != 1 or tuple(
+                                m["offset"] for m in reflection["types"][blocks[0]["type"]]["members"][:2]) != (0, 4):
+                            raise RuntimeError("DXIL bloom constants disagree with native block")
+                    if actual != expected:
+                        raise RuntimeError("DXIL bloom resources disagree with native fullscreen layout")
+                if group.startswith("scene-fxaa-"):
+                    expected = {("t", 32, 1): 1, ("s", 32, 1): 1} if name == "f" else {}
+                    if name == "f" and not group.endswith("-luma"):
+                        expected[("b", 0, 2)] = 1
+                        blocks = reflection.get("ubos", [])
+                        if len(blocks) != 1 or blocks[0]["block_size"] != 16 or tuple(
+                                m["offset"] for m in reflection["types"][blocks[0]["type"]]["members"]) != (0, 4, 8, 12):
+                            raise RuntimeError("DXIL FXAA dimensions disagree with native data")
+                    if actual != expected:
+                        raise RuntimeError("DXIL FXAA inputs disagree with native fullscreen layout")
+                if group == "distortion-thruster":
+                    required = {("b", 0, 2): 1}
+                    if name == "v":
+                        required[("b", 1, 2)] = 1
+                        if set(signature["in"]) != {"texcoord0", "texcoord1", "texcoord2", "texcoord6"}:
+                            raise RuntimeError("Stock thruster distortion requires radius input")
+                    else:
+                        required.update({(kind, slot, 1): 1 for kind in ("s", "t") for slot in (32, 160, 192)})
+                    if actual != required:
+                        raise RuntimeError("Stock thruster distortion root layout differs from audited shader")
+                if group == "scene-table-post-effects":
+                    verify_table_post_effects(reflection, dump, actual, signature, fragment=name == "f")
                 if group == "distortion-ordinary":
                     verify_ordinary_distortion(reflection, actual, signature, fragment=name == "f")
-                if group == "stock-particle-soft":
-                    verify_soft_particle(reflection, actual, signature, fragment=name == "f")
+                if group in ("stock-particle-soft", "stock-particle-soft-layer"):
+                    verify_soft_particle(reflection, actual, signature, fragment=name == "f",
+                                         layered=group.endswith("-layer"))
                 if group in ("batched-sprites-color", "batched-sprites-layer"):
                     verify_batched_sprites(reflection, dump, signature, fragment=name == "f", layered=group == "batched-sprites-layer")
                 if group in ("alcubierre-direct", "alcubierre-lens-resolve"):

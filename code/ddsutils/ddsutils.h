@@ -304,7 +304,8 @@ int dds_read_header(const char *filename, CFILE *img_cfp = NULL, int *width = 0,
 
 //reads bitmap
 //size of the data it stored in size
-int dds_read_bitmap(const char *filename, ubyte *data, ubyte *bpp = NULL, int cf_type = CF_TYPE_ANY);
+int dds_read_bitmap(const char *filename, ubyte *data, size_t capacity, ubyte *bpp, int cf_type,
+	int expected_width, int expected_height, int expected_mips, int expected_compression);
 
 // Decompress just the top mip of a 2D FOURCC-compressed DDS (DXT1/3/5, BC7)
 // to 32-bpp BGRA, regardless of what the renderer's compression support is.

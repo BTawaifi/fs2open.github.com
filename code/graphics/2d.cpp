@@ -26,6 +26,11 @@
 #include "cmdline/cmdline.h"
 #include "debugconsole/console.h"
 #include "executor/global_executors.h"
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+#include "graphics/directx12/engine_startup.h"
+#include "lighting/lighting.h"
+#include "lighting/lighting_profiles.h"
+#endif
 #include "graphics/openxr.h"
 #include "graphics/paths/PathRenderer.h"
 #include "graphics/post_processing.h"
@@ -68,6 +73,7 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -237,6 +243,13 @@ const auto LightingOption __UNUSED = options::OptionBuilder<int>("Graphics.Light
 
 const char* gr_render_api_name(GraphicsAPI api)
 {
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	// Private DX12 owns the native window without registering a public
+	// renderer enum. Identify the active backend in the pilot/main hall UI.
+	if (api == GraphicsAPI::Default && os::hasBorrowedMainViewport()) {
+		return "Direct3D 12";
+	}
+#endif
 	switch (api) {
 	case GraphicsAPI::OpenGL:
 		return "OpenGL";
@@ -1015,6 +1028,28 @@ static void parse_anti_aliasing_func() {
 	}
 }
 
+static bool aa_mode_available(AntiAliasMode mode)
+{
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (Cmdline_dx12_dev_game) {
+		return mode == AntiAliasMode::None || gr_is_fxaa_mode(mode);
+	}
+#else
+	(void) mode;
+#endif
+	return true;
+}
+
+static SCP_vector<AntiAliasMode> aa_mode_enumerator()
+{
+	SCP_vector<AntiAliasMode> modes{AntiAliasMode::None, AntiAliasMode::FXAA_Low, AntiAliasMode::FXAA_Medium,
+		AntiAliasMode::FXAA_High, AntiAliasMode::SMAA_Low, AntiAliasMode::SMAA_Medium,
+		AntiAliasMode::SMAA_High, AntiAliasMode::SMAA_Ultra};
+	modes.erase(std::remove_if(modes.begin(), modes.end(), [](auto mode) { return !aa_mode_available(mode); }),
+		modes.end());
+	return modes;
+}
+
 // coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
 static auto AAOption __UNUSED = options::OptionBuilder<AntiAliasMode>("Graphics.AAMode",
                      std::pair<const char*, int>{"Anti Aliasing", 1752},
@@ -1029,8 +1064,17 @@ static auto AAOption __UNUSED = options::OptionBuilder<AntiAliasMode>("Graphics.
                               {AntiAliasMode::SMAA_Medium, {"SMAA Medium", 1685}},
                               {AntiAliasMode::SMAA_High, {"SMAA High", 1686}},
                               {AntiAliasMode::SMAA_Ultra, {"SMAA Ultra", 1687}}})
+                     .enumerator(aa_mode_enumerator)
                      .default_func([]() { return Gr_aa_mode; } )
-                     .bind_to(&Gr_aa_mode)
+                     .change_listener([](const AntiAliasMode& mode, bool initial) {
+                         // Preserve configured settings on startup so the private profile
+                         // can report an incompatible choice rather than silently rewrite it.
+                         if (!initial && !aa_mode_available(mode)) {
+                             return false;
+                         }
+                         Gr_aa_mode = mode;
+                         return true;
+                     })
                      .importance(79)
                      .parser(parse_anti_aliasing_func)
                      .finish();
@@ -2056,8 +2100,50 @@ bool gr_unsize_screen_posf(float *x, float *y, float *w, float *h, int resize_mo
 	return true;
 }
 
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+namespace {
+// Do not open this gate until the linked Windows and physical GPU game
+// matrix pass. A prepared shader pack or diagnostic run is not approval.
+constexpr bool PrivateDx12DesktopLaunchValidated = false;
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+constexpr bool PrivateDx12HardwareValidationBuild = true;
+#else
+constexpr bool PrivateDx12HardwareValidationBuild = false;
+#endif
+
+// The private backend owns heaps, UBOs, bitmap/path stores and the window.
+// The shared game only owns its desktop consumers, released while native
+// dispatch is still live. Neither gr_init_sub nor legacy gr_close executes.
+struct PrivateDx12GameOwner {
+	std::unique_ptr<graphics::directx12::EngineStartup> renderer;
+	std::function<void()> releaseDesktopUi;
+
+	~PrivateDx12GameOwner()
+	{
+		if (renderer) {
+			auto& bridge = renderer->frameBridge();
+			try { bridge.discardFrame(); } catch (...) {}
+			try { bridge.drain(); } catch (...) {}
+		}
+		if (releaseDesktopUi) {
+			releaseDesktopUi();
+		}
+	}
+};
+
+std::unique_ptr<PrivateDx12GameOwner> Private_dx12_game;
+}
+#endif
+
 void gr_close()
 {
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (Private_dx12_game) {
+		Private_dx12_game.reset();
+		Gr_inited = 0;
+		return;
+	}
+#endif
 	if ( !Gr_inited ) {
 		return;
 	}
@@ -2187,6 +2273,20 @@ void gr_screen_resize(int width, int height)
 
 void gr_window_to_render_pos(float& x, float& y)
 {
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (os::hasBorrowedMainViewport()) {
+		// SDL mouse events and cursor warps use logical window coordinates,
+		// not the DPI-scaled client pixels used by the native swap chain.
+		int width = 0, height = 0;
+		auto* window = os::getSDLMainWindow();
+		if (window && SDL_GetWindowSize(window, &width, &height) && width > 0 && height > 0 &&
+			gr_screen.max_w > 0 && gr_screen.max_h > 0) {
+			x *= i2fl(gr_screen.max_w) / i2fl(width);
+			y *= i2fl(gr_screen.max_h) / i2fl(height);
+		}
+		return;
+	}
+#endif
 	if (!Cmdline_window_res) {
 		// Rendering goes straight to the window, so the two spaces are the same
 		return;
@@ -2198,6 +2298,18 @@ void gr_window_to_render_pos(float& x, float& y)
 
 void gr_render_to_window_pos(float& x, float& y)
 {
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (os::hasBorrowedMainViewport()) {
+		int width = 0, height = 0;
+		auto* window = os::getSDLMainWindow();
+		if (window && SDL_GetWindowSize(window, &width, &height) && width > 0 && height > 0 &&
+			gr_screen.max_w > 0 && gr_screen.max_h > 0) {
+			x *= i2fl(width) / i2fl(gr_screen.max_w);
+			y *= i2fl(height) / i2fl(gr_screen.max_h);
+		}
+		return;
+	}
+#endif
 	if (!Cmdline_window_res) {
 		return;
 	}
@@ -2568,6 +2680,10 @@ SCP_vector<const char*> graphics::directx12::missingGameDispatch(const screen& d
 	REQUIRE_DX12_GAME_HOOK(gf_zbuffer_clear);
 	REQUIRE_DX12_GAME_HOOK(gf_scene_texture_begin);
 	REQUIRE_DX12_GAME_HOOK(gf_scene_texture_end);
+	REQUIRE_DX12_GAME_HOOK(gf_post_process_set_defaults);
+	REQUIRE_DX12_GAME_HOOK(gf_override_fog);
+	REQUIRE_DX12_GAME_HOOK(gf_post_process_set_effect);
+	REQUIRE_DX12_GAME_HOOK(gf_get_region);
 #undef REQUIRE_DX12_GAME_HOOK
 	return missing;
 }
@@ -2640,6 +2756,109 @@ static void init_window_icon() {
 	bm_release(icon_handle);
 }
 
+// Shared bootstrap stages run in their original order for GL/Vulkan.
+// A private platform owner can borrow these desktop consumers while
+// retaining sole ownership of bitmap, render path and heap services.
+static void gr_initialize_shared_palette()
+{
+	gr_set_palette_internal(Gr_current_palette_name, nullptr, 0);
+}
+
+static void gr_initialize_shared_window_ui()
+{
+	init_window_icon();
+	io::mouse::CursorManager::init();
+}
+
+static bool gr_initialize_shared_web_cursor()
+{
+	if (running_unittests || Web_cursor) {
+		return true;
+	}
+	if (Is_standalone) {
+		const auto handle = bm_load_animation("cursorweb");
+		if (handle < 0) {
+			return false;
+		}
+		bm_release(handle);
+		return true;
+	}
+	Web_cursor = io::mouse::CursorManager::get()->loadCursor("cursorweb", true);
+	return Web_cursor != nullptr;
+}
+
+static void gr_initialize_shared_draw_state()
+{
+	mprintf(("GRAPHICS: Initializing default colors...\n"));
+	gr_set_color(0, 0, 0);
+	gr_set_clear_color(0, 0, 0);
+	gr_set_shader(nullptr);
+	if (!Is_standalone) {
+		if (Using_in_game_options) {
+			gr_set_gamma(Gr_gamma);
+		} else {
+			const auto* gamma = os_config_read_string(nullptr, NOX("GammaD3D"), NOX("1.0"));
+			gr_set_gamma(static_cast<float>(atof(gamma)));
+		}
+	}
+}
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+std::function<void()> graphics::directx12::initializeDevelopmentDesktopUi(bool initializeFonts)
+{
+	if (Gr_inited || !os::hasBorrowedMainViewport() || bmpman_count_bitmaps() < 0 ||
+		!graphics::paths::PathRenderer::instance() || io::mouse::CursorManager::get() || Web_cursor ||
+		font::FontManager::numberOfFonts() || Is_standalone || Fred_running || Cmdline_enable_vr) {
+		throw std::logic_error("Private DX12 desktop consumers need a development viewport and no live game UI");
+	}
+	std::array<ubyte, sizeof(Gr_current_palette)> current{};
+	std::array<ubyte, sizeof(Gr_original_palette)> original{};
+	std::memcpy(current.data(), Gr_current_palette, current.size());
+	std::memcpy(original.data(), Gr_original_palette, original.size());
+	std::function<void()> restore = [current, original, gamma = Gr_gamma, wasVisible = SDL_CursorVisible(),
+			previousColor = gr_screen.current_color, clear = gr_screen.current_clear_color,
+			currentShader = gr_screen.current_shader]() noexcept {
+		font::close();
+		if (font::FontManager::numberOfFonts()) {
+			font::FontManager::close(); // A parse can fail before font::init completes.
+		}
+		gr_light_shutdown();
+		Web_cursor = nullptr;
+		io::mouse::CursorManager::shutdown();
+		if (wasVisible) {
+			SDL_ShowCursor();
+		} else {
+			SDL_HideCursor();
+		}
+		std::memcpy(Gr_current_palette, current.data(), current.size());
+		std::memcpy(Gr_original_palette, original.data(), original.size());
+		Gr_gamma = gamma;
+		gr_screen.current_color = previousColor;
+		gr_screen.current_clear_color = clear;
+		gr_screen.current_shader = currentShader;
+	};
+	try {
+		gr_initialize_shared_palette();
+		gr_initialize_shared_window_ui();
+		gr_light_init();
+		if (!gr_initialize_shared_web_cursor()) {
+			throw std::runtime_error("Private DX12 could not load the stock Web cursor");
+		}
+		gr_initialize_shared_draw_state();
+		if (initializeFonts) {
+			font::init();
+			if (font::FontManager::numberOfFonts() < 3) {
+				throw std::runtime_error("Private DX12 could not initialize the stock desktop fonts");
+			}
+		}
+	} catch (...) {
+		restore();
+		throw;
+	}
+	return restore;
+}
+#endif
+
 SCP_string gr_capability_to_human_readable_string(gr_capability capability)
 {
 	auto capability_it = std::find_if(&gr_capabilities[0], &gr_capabilities[gr_capabilities_num],
@@ -2651,8 +2870,156 @@ SCP_string gr_capability_to_human_readable_string(gr_capability capability)
 		return "Invalid Capability";
 }
 
+static void gr_remove_unsupported_graphics_options(bool supportsHdr)
+{
+	if (!supportsHdr) {
+		auto* options_mgr = options::OptionsManager::instance();
+		options_mgr->removeOption(HDROption);
+		options_mgr->removeOption(HDRPaperWhiteOption);
+		options_mgr->removeOption(HDRPeakOption);
+	}
+	shadows_remove_unsupported_options();
+}
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> platform,
+	int width, int height, int depth, float centerAspect)
+{
+	using namespace graphics::directx12;
+	try {
+		if (Private_dx12_game || Gr_inited || !platform) {
+			throw std::logic_error("Private DX12 requires a fresh graphics lifecycle");
+		}
+		os::ViewPortProperties props{};
+		props.title = Window_title.empty() ? Osreg_title : Window_title;
+		props.display = gr_get_preferred_display();
+		props.width = Cmdline_window_res ? Cmdline_window_res->first : width;
+		props.height = Cmdline_window_res ? Cmdline_window_res->second : height;
+		props.flags.set(os::ViewPortFlags::Resizeable);
+		if (Using_in_game_options) {
+			if (Gr_configured_window_state == os::ViewportState::Borderless) {
+				props.flags.set(os::ViewPortFlags::Borderless);
+			} else if (Gr_configured_window_state == os::ViewportState::Fullscreen) {
+				props.flags.set(os::ViewPortFlags::Fullscreen);
+			}
+		} else if (Cmdline_fullscreen_window) {
+			props.flags.set(os::ViewPortFlags::Borderless);
+		} else if (!Cmdline_window) {
+			props.flags.set(os::ViewPortFlags::Fullscreen);
+		}
+		// Limited desktop profile: refuse unsupported configured paths
+		// instead of rewriting preferences or claiming a silent fallback.
+		if (Gr_enable_hdr || Gr_hdr_output_active || Gr_fsr_mode != FsrMode::Off || Gr_native_res_hud ||
+			(Gr_aa_mode != AntiAliasMode::None && !gr_is_fxaa_mode(Gr_aa_mode))) {
+			throw std::runtime_error("Private DX12 supports SDR and stock FXAA (no HDR10, FSR, native-scale HUD or SMAA)");
+		}
+		if (Cmdline_msaa_enabled > 0) {
+			throw std::runtime_error("Private DX12 requires a single-sample G-buffer; disable MSAA");
+		}
+		if (!Gr_post_processing_enabled || !light_deferred_enabled()) {
+			throw std::runtime_error("Private DX12 desktop profile requires scene post-processing and deferred lighting");
+		}
+		const bool rasterShadows = Shadow_quality != ShadowQuality::Disabled;
+		if (rasterShadows && Shadow_render_method != ShadowRenderMethod::ShadowMap) {
+			throw std::runtime_error("Private DX12 desktop profile supports stock raster cascades, not raytraced shadows");
+		}
+
+		EngineFrameBridge::Options options{};
+		options.stockDesktopProfile = true;
+		options.imgui = true;
+		options.softParticles = Gr_enable_soft_particles;
+		options.ordinaryDistortion = options.directLens = true;
+		options.adaptiveLensMapDivisor = 4;
+		options.adaptiveExactEntry = options.sharedAlcubierreLayers = true;
+		options.stockSceneDeferredLights = true;
+		options.deferredAmbient = vmd_zero_vector; // live stock light adapter supplies ambient
+		options.stockEnvironmentLighting = Cmdline_env != 0;
+		options.stockVolumetricNebula = true;
+		options.stockShadowCaster = options.stockForwardCsm = options.stockDeferredDirectionalCsm = rasterShadows;
+		options.tablePostEffects = true;
+		// Stock command-line and table parsing set this same value even when
+		// the in-game options manager is disabled (as in GL and Vulkan).
+		options.vsync = [] { return Gr_enable_vsync; };
+		options.antiAliasing = [] {
+			if (Gr_aa_mode == AntiAliasMode::None || gr_is_fxaa_mode(Gr_aa_mode)) {
+				return Gr_aa_mode;
+			}
+			throw std::runtime_error("Private DX12 cannot switch to an unaudited anti-aliasing method");
+		};
+		options.bloomIntensity = [] { return gr_bloom_intensity(); };
+		options.toneMapping = []() -> std::optional<EngineFrameBridge::ToneMapping> {
+			namespace ltp = lighting_profiles;
+			const auto algorithm = ltp::current_tonemapper();
+			const auto exposure = ltp::current_exposure();
+			if (algorithm < ltp::TonemapperAlgorithm::Linear || algorithm > ltp::TonemapperAlgorithm::PPC_RGB ||
+				!std::isfinite(exposure) || exposure < 0.0f) {
+				throw std::runtime_error("Private DX12 does not support the active SDR tonemapping profile");
+			}
+			const auto ppc = ltp::current_piecewise_intermediates();
+			return EngineFrameBridge::ToneMapping{exposure, static_cast<int>(algorithm), ppc.x0, ppc.y0, ppc.x1,
+				ppc.toe_B, ppc.toe_lnA, ppc.sh_B, ppc.sh_lnA, ppc.sh_offsetX, ppc.sh_offsetY, 0, 0};
+		};
+
+		auto owner = std::make_unique<PrivateDx12GameOwner>();
+		owner->renderer = EngineStartup::bootstrapGameWindow(std::move(platform), props, std::move(options),
+			width, height, depth, centerAspect);
+		auto missing = missingGameDispatch(gr_screen);
+		if (rasterShadows) {
+			if (!gr_screen.gf_shadow_map_start) {
+				missing.push_back("gf_shadow_map_start");
+			}
+			if (!gr_screen.gf_shadow_map_end) {
+				missing.push_back("gf_shadow_map_end");
+			}
+			if (!gr_screen.gf_render_shadow_draw) {
+				missing.push_back("gf_render_shadow_draw");
+			}
+		}
+		if (!missing.empty()) {
+			for (const auto* name : missing) {
+				mprintf(("Missing private DX12 game hook: %s\n", name));
+			}
+			throw std::runtime_error("Private DX12 renderer has missing game hooks");
+		}
+		for (const auto capability : Required_render_ext) {
+			if (!gr_is_capable(capability)) {
+				throw std::runtime_error("Private DX12 renderer cannot satisfy the mod's required graphics profile");
+			}
+		}
+		if (Shadow_quality != ShadowQuality::Disabled && !gr_is_capable(gr_capability::CAPABILITY_SHADOWS)) {
+			throw std::runtime_error("Private DX12 renderer does not satisfy the selected shadow profile");
+		}
+		owner->releaseDesktopUi = initializeDevelopmentDesktopUi(false);
+		gr_remove_unsupported_graphics_options(false);
+		options::OptionsManager::instance()->removeOption(MSAAOption);
+		Private_dx12_game = std::move(owner);
+		Gr_inited = 1;
+		return true;
+	} catch (const std::exception& error) {
+		mprintf(("Private DX12 ownership refused: %s\n", error.what()));
+		std::fprintf(stderr, "Private DX12 ownership refused: %s\n", error.what());
+		return false;
+	}
+}
+#endif
+
 bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI d_mode, int d_width, int d_height, int d_depth)
 {
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	const bool privateDx12 = Cmdline_dx12_dev_game;
+	if (privateDx12 && (!(PrivateDx12HardwareValidationBuild || PrivateDx12DesktopLaunchValidated) ||
+		Gr_inited || Is_standalone ||
+		Fred_running || Cmdline_enable_vr || Cmdline_debug_window || Cmdline_dx12_dev_probe ||
+		d_mode != GraphicsAPI::Default || Cmdline_graphics_api != GraphicsAPI::Default)) {
+		constexpr auto detail = "Private DX12 requires a validation build and a fresh supported desktop profile; "
+			"-dx12_dev_probe is available for bounded native diagnostics.\n";
+		mprintf(("%s", detail));
+		std::fprintf(stderr, "%s", detail);
+		return false;
+	}
+#else
+	constexpr bool privateDx12 = false;
+#endif
 	// The incomplete native prototype never installs public game dispatch.
 	// Do not overwrite a development owner or silently replace its window.
 	if (os::hasBorrowedMainViewport()) {
@@ -2745,7 +3112,9 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 					SCP_string videomode;
 					sprintf(videomode, "OGL -(%dx%d)x%d bit", width, height, depth);
 
-					os_config_write_string(nullptr, NOX("VideocardFs2open"), videomode.c_str());
+					if (!privateDx12) {
+						os_config_write_string(nullptr, NOX("VideocardFs2open"), videomode.c_str());
+					}
 				}
 
 				SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -2872,7 +3241,9 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 		mode = GraphicsAPI::OpenGL;
 	}
 
-	gr_init_function_pointers(mode);
+	if (!privateDx12) {
+		gr_init_function_pointers(mode);
+	}
 
 	if (gr_get_resolution_class(width, height) != GR_640) {
 		// check for hi-res interface files so that we can verify our width/height is correct
@@ -2932,6 +3303,11 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 		center_aspect_ratio = gr_default_center_aspect(width, height);
 	}
 
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (privateDx12) {
+		return gr_adopt_private_dx12_game(std::move(graphicsOps), width, height, depth, center_aspect_ratio);
+	}
+#endif
 	// now try to actually init everything...
 	if ( gr_init_sub(std::move(graphicsOps), mode, width, height, depth, center_aspect_ratio) == false ) {
 		return false;
@@ -2939,13 +3315,11 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 
 	fsr_resolve_cmdline_setting();
 
-	gr_set_palette_internal(Gr_current_palette_name, NULL, 0);
+	gr_initialize_shared_palette();
 
 	bm_init();
 
-	init_window_icon();
-
-	io::mouse::CursorManager::init();
+	gr_initialize_shared_window_ui();
 
 	mprintf(("Initializing path renderer...\n"));
 	graphics::paths::PathRenderer::init();
@@ -2967,22 +3341,7 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 	}
 	mprintf(("  All required features are supported.\n"));
 
-	bool missing_installation = false;
-	if (!running_unittests && Web_cursor == nullptr) {
-		if (Is_standalone) {
-			// Cursors don't work in standalone mode, just check if the animation exists.
-			auto handle = bm_load_animation("cursorweb");
-			if (handle < 0) {
-				missing_installation = true;
-			} else {
-				bm_release(handle);
-			}
-		} else {
-			Web_cursor = io::mouse::CursorManager::get()->loadCursor("cursorweb", true);
-			missing_installation = Web_cursor == nullptr;
-		}
-	}
-	if (missing_installation) {
+	if (!gr_initialize_shared_web_cursor()) {
 		Error(LOCATION, "\nWeb cursor bitmap not found.  This is most likely due to one of three reasons:\n"
 			"    1) You're running FreeSpace Open from somewhere other than your FreeSpace 2 folder;\n"
 			"    2) You've somehow corrupted your FreeSpace 2 installation, e.g. by modifying or removing the retail VP files;\n"
@@ -2990,23 +3349,7 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 			"Number 1 can be fixed by simply moving the FreeSpace Open executable file to the FreeSpace 2 folder.  Numbers 2 and 3 can be fixed by installing or reinstalling FreeSpace 2.\n");
 	}
 
-	mprintf(("GRAPHICS: Initializing default colors...\n"));
-
-	gr_set_color(0,0,0);
-	gr_set_clear_color(0, 0, 0);
-
-	gr_set_shader(NULL);
-
-	if (!Is_standalone) {
-		if (Using_in_game_options) {
-			// The value should have been loaded into the variable already so we can use that here
-			gr_set_gamma(Gr_gamma);
-		} else {
-			// D3D's gamma system now works differently. 1.0 is the default value
-			ptr = os_config_read_string(nullptr, NOX("GammaD3D"), NOX("1.0"));
-			gr_set_gamma((float)atof(ptr));
-		}
-	}
+	gr_initialize_shared_draw_state();
 
 	Gr_inited = 1;
 
@@ -3019,13 +3362,7 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 	// appear in the options menu. HDR10 output is Vulkan-only; the raytraced-shadow options
 	// are gated on raytracing support (removed below). The bound globals keep their
 	// defaults, so nothing about the rendering path changes.
-	if (gr_screen.mode != GraphicsAPI::Vulkan) {
-		auto* options_mgr = options::OptionsManager::instance();
-		options_mgr->removeOption(HDROption);
-		options_mgr->removeOption(HDRPaperWhiteOption);
-		options_mgr->removeOption(HDRPeakOption);
-	}
-	shadows_remove_unsupported_options();
+	gr_remove_unsupported_graphics_options(gr_screen.mode == GraphicsAPI::Vulkan);
 
 	if(Cmdline_enable_vr)
 		openxr_init();
@@ -3047,7 +3384,18 @@ void gr_activate(bool active)
 
 	if (active) {
 		if (gr_is_viewport_window()) {
-			os::getMainViewport()->restore();
+			bool shouldRestore = true;
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+			if (os::hasBorrowedMainViewport()) {
+				// SDL_RestoreWindow also unmaximizes. A resizable DX12 window
+				// must keep its size across focus changes unless it was minimized.
+				auto* window = os::getSDLMainWindow();
+				shouldRestore = window && (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;
+			}
+#endif
+			if (shouldRestore) {
+				os::getMainViewport()->restore();
+			}
 		} else {
 			os::getMainViewport()->setState(os::ViewportState::Fullscreen);
 		}
@@ -4080,8 +4428,9 @@ void gr_flip(bool execute_scripting)
 		Pending_screenshot_filename.clear();
 	}
 
-	//Prevent a real page flip if OpenXR is on and claims that that wasn't the full image yet
-	if (!gr_openxr_flip()) {
+	// An absent OpenXR route means ordinary desktop presentation, not
+	// an incomplete stereo frame. Installed legacy handlers are unchanged.
+	if (!gr_screen.gf_openxr_flip || !gr_openxr_flip()) {
 		alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_FLIP, -1);
 		gr_screen.gf_flip();
 		gr_setup_frame();

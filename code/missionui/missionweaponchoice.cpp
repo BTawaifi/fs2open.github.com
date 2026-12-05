@@ -867,7 +867,9 @@ void draw_3d_overhead_view(int model_num,
 
 			render_info.set_flags(MR_NO_TEXTURING | MR_NO_LIGHTING | MR_AUTOCENTER);
 
-			model_render_immediate(&render_info, model_num, model_instance, &object_orient, &vmd_zero_vector);
+			if (!shadows_render_native_preview(model_num, model_instance, &object_orient, &vmd_zero_vector, MR_AUTOCENTER)) {
+				model_render_immediate(&render_info, model_num, model_instance, &object_orient, &vmd_zero_vector);
+			}
 			shadows_end_render();
 			gr_set_clip(x1, y1, x2, y2, resize_mode);
 		}

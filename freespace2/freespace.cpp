@@ -214,6 +214,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "imgui.h"
@@ -2031,6 +2033,28 @@ void game_init()
 	// initialize localization module. Make sure this is done AFTER initialzing OS.
 	lcl_init( detect_lang() );	
 	lcl_xstr_init();
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	if (Cmdline_dx12_dev_probe) {
+		int result = EXIT_FAILURE;
+		if (Is_standalone || Fred_running || Cmdline_enable_vr || Cmdline_dx12_dev_game ||
+			Cmdline_graphics_api != GraphicsAPI::Default) {
+			std::fprintf(stderr, "DX12 diagnostic cannot be combined with normal game, standalone, FRED, VR or other renderer flags.\n");
+		} else {
+			result = graphics::directx12::runDevelopmentGameProbe(
+				std::make_unique<SDLGraphicsOperations>(), Cmdline_dx12_dev_probe_warp);
+		}
+		// The regular game never started; don't run its teardown on this scope.
+		threading::shut_down_task_pool();
+		ImPlot::DestroyContext();
+		ImGui::DestroyContext();
+		os_cleanup();
+		cfile_close();
+		lcl_close();
+		std::exit(result);
+	}
+#endif
+
 
 
 	if (Is_standalone) {

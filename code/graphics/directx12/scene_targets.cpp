@@ -163,7 +163,7 @@ SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
 	desc.NumDescriptors = ColorCount;
 	check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(_rtvs.GetAddressOf())), "Create D3D12 scene color descriptor heap");
 	desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-	desc.NumDescriptors = 1;
+	desc.NumDescriptors = 4;
 	check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(_dsv.GetAddressOf())), "Create D3D12 scene depth descriptor heap");
 
 	D3D12_HEAP_PROPERTIES heap{};
@@ -196,6 +196,10 @@ SceneTargets::SceneTargets(ID3D12Device* device, UINT width, UINT height)
 	view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
 	_depthHandle = _dsv->GetCPUDescriptorHandleForHeapStart();
 	device->CreateDepthStencilView(_depth.Get(), &view, _depthHandle);
+	view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+	_readDepthHandle = _depthHandle;
+	_readDepthHandle.ptr += 2 * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+	device->CreateDepthStencilView(_depth.Get(), &view, _readDepthHandle);
 }
 
 SceneTargets::~SceneTargets() = default;
@@ -221,12 +225,16 @@ void SceneTargets::beginGeometry(ID3D12GraphicsCommandList* list, bool clear)
 	_active = list;
 	_phase = Phase::Forward;
 	_deferredFinished = false;
-	_effectReady = _lensReady = _particleDepthReading = false;
+	_cockpitDepthActive = _worldDeferredFinished = _worldPositionOverwritten = false;
+	_effectReady = _modelEffectReady = _lensReady = _particleDepthReading = _particleReadsPosition = false;
 }
 
 void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
 {
 	requirePhase(list, Phase::Forward);
+	if (_cockpitDepthActive) {
+		throw std::logic_error("Restore D3D12 world depth before closing the scene");
+	}
 	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
 	std::array<D3D12_RESOURCE_BARRIER, ColorCount + 1> barriers{};
 	for (UINT i = 0; i < ColorCount; ++i) {
@@ -235,7 +243,7 @@ void SceneTargets::endGeometry(ID3D12GraphicsCommandList* list)
 	barriers.back() = transition(_depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 	_active = nullptr;
-	_effectReady = _lensReady = false;
+	_effectReady = _modelEffectReady = _lensReady = false;
 }
 
 void SceneTargets::abandonGeometry() noexcept
@@ -243,21 +251,91 @@ void SceneTargets::abandonGeometry() noexcept
 	_active = nullptr;
 	_phase = Phase::Forward;
 	_deferredFinished = false;
-	_effectReady = _lensReady = _particleDepthReading = false;
+	_cockpitDepthActive = _worldDeferredFinished = _worldPositionOverwritten = false;
+	_effectReady = _modelEffectReady = _lensReady = _particleDepthReading = _particleReadsPosition = false;
 }
 
-SceneTargets::SampledColor SceneTargets::beginParticleDepth(ID3D12GraphicsCommandList* list)
+ID3D12Resource* SceneTargets::activeDepthImage() const noexcept
+{
+	return _cockpitDepthActive ? _cockpitDepth.Get() : _depth.Get();
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE SceneTargets::activeDepthHandle() const noexcept
+{
+	return _cockpitDepthActive ? _cockpitDepthHandle : _depthHandle;
+}
+
+void SceneTargets::allocateCockpitDepth()
+{
+	if (_cockpitDepth) {
+		return;
+	}
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+	const auto depth = texture(_width, _height, DepthResource, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+	D3D12_CLEAR_VALUE clear{};
+	clear.Format = DepthFormat;
+	clear.DepthStencil = {1.0f, 0};
+	check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depth, SamplingState, &clear,
+		IID_PPV_ARGS(_cockpitDepth.GetAddressOf())), "Allocate separate D3D12 cockpit depth/stencil");
+	D3D12_DEPTH_STENCIL_VIEW_DESC view{};
+	view.Format = DepthFormat;
+	view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+	_cockpitDepthHandle = _depthHandle;
+	_cockpitDepthHandle.ptr += _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+	_device->CreateDepthStencilView(_cockpitDepth.Get(), &view, _cockpitDepthHandle);
+	view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+	_readCockpitDepthHandle = _readDepthHandle;
+	_readCockpitDepthHandle.ptr += _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+	_device->CreateDepthStencilView(_cockpitDepth.Get(), &view, _readCockpitDepthHandle);
+}
+
+void SceneTargets::beginCockpitDepth(ID3D12GraphicsCommandList* list)
 {
 	requirePhase(list, Phase::Forward);
-	if (_deferredFinished) {
-		throw std::logic_error("D3D12 soft particles do not yet support deferred scene-depth semantics");
+	if (_cockpitDepthActive) {
+		throw std::logic_error("D3D12 cockpit depth scopes cannot nest");
+	}
+	allocateCockpitDepth();
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	const auto barrier = transition(_cockpitDepth.Get(), SamplingState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	list->ResourceBarrier(1, &barrier);
+	list->ClearDepthStencilView(_cockpitDepthHandle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+		1.0f, 0, 0, nullptr);
+	_worldDeferredFinished = _deferredFinished;
+	_deferredFinished = false;
+	_cockpitDepthActive = true;
+	restoreGeometryTargets(list);
+}
+
+void SceneTargets::endCockpitDepth(ID3D12GraphicsCommandList* list)
+{
+	requirePhase(list, Phase::Forward);
+	if (!_cockpitDepthActive) {
+		throw std::logic_error("No D3D12 cockpit depth scope to restore");
 	}
 	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-	const auto barrier = transition(_depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+	const auto barrier = transition(_cockpitDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
+	list->ResourceBarrier(1, &barrier);
+	_cockpitDepthActive = false;
+	_deferredFinished = _worldDeferredFinished;
+	_worldDeferredFinished = false;
+	restoreGeometryTargets(list);
+}
+
+SceneTargets::SampledColor SceneTargets::beginParticleDepth(ID3D12GraphicsCommandList* list, bool allowPosition)
+{
+	requirePhase(list, Phase::Forward);
+	_particleReadsPosition = allowPosition && _deferredFinished && (_cockpitDepthActive || !_worldPositionOverwritten);
+	auto source = _particleReadsPosition ? describeColor(Color::Position) : describeDepth();
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	const auto barrier = transition(source.image,
+		_particleReadsPosition ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_DEPTH_WRITE,
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 	list->ResourceBarrier(1, &barrier);
 	_particleDepthReading = true;
-	return describeDepth();
+	return source;
 }
 
 void SceneTargets::endParticleDepth(ID3D12GraphicsCommandList* list)
@@ -266,10 +344,11 @@ void SceneTargets::endParticleDepth(ID3D12GraphicsCommandList* list)
 		throw std::logic_error("D3D12 soft particle depth was not bound on this command list");
 	}
 	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-	const auto barrier = transition(_depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-		D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	const auto barrier = transition(_particleReadsPosition ? describeColor(Color::Position).image : activeDepthImage(),
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+		_particleReadsPosition ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_DEPTH_WRITE);
 	list->ResourceBarrier(1, &barrier);
-	_particleDepthReading = false;
+	_particleDepthReading = _particleReadsPosition = false;
 	restoreGeometryTargets(list);
 }
 
@@ -283,7 +362,7 @@ void SceneTargets::requirePhase(ID3D12GraphicsCommandList* list, Phase phase) co
 void SceneTargets::beginDeferredGeometry(ID3D12GraphicsCommandList* list, bool clearNonColor)
 {
 	requirePhase(list, Phase::Forward);
-	if (_deferredFinished || _effectReady || _lensReady) {
+	if (_deferredFinished || (!_cockpitDepthActive && (_effectReady || _lensReady))) {
 		throw std::logic_error("D3D12 deferred geometry must precede scene-effect captures and cannot repeat");
 	}
 	auto* scene = _colors[static_cast<UINT>(Color::Scene)].Get();
@@ -300,7 +379,8 @@ void SceneTargets::beginDeferredGeometry(ID3D12GraphicsCommandList* list, bool c
 		transition(emissive, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
 	};
 	list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
-	list->OMSetRenderTargets(DeferredOutputCount, _colorHandles.data(), FALSE, &_depthHandle);
+	const auto depth = activeDepthHandle();
+	list->OMSetRenderTargets(DeferredOutputCount, _colorHandles.data(), FALSE, &depth);
 	if (clearNonColor) {
 		// Like the stock single-sample pass, preserve incoming emissive
 		// and depth; only the optional G-buffer channels are reset here.
@@ -315,9 +395,60 @@ void SceneTargets::beginDeferredGeometry(ID3D12GraphicsCommandList* list, bool c
 SceneTargets::DeferredGeometryViews SceneTargets::deferredGeometryViews(ID3D12GraphicsCommandList* list) const
 {
 	requirePhase(list, Phase::DeferredGeometry);
-	DeferredGeometryViews result{{}, _depthHandle, _width, _height};
+	DeferredGeometryViews result{{}, activeDepthHandle(), _width, _height};
 	std::copy_n(_colorHandles.begin(), result.colors.size(), result.colors.begin());
 	return result;
+}
+
+void SceneTargets::beginDecals(ID3D12GraphicsCommandList* list)
+{
+	requirePhase(list, Phase::DeferredGeometry);
+	auto* normal = _colors[static_cast<UINT>(Color::Normal)].Get();
+	if (!_decalNormal) {
+		D3D12_HEAP_PROPERTIES heap{};
+		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+		auto desc = normal->GetDesc();
+		desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, SamplingState,
+			nullptr, IID_PPV_ARGS(_decalNormal.GetAddressOf())), "Create D3D12 pre-decal normal snapshot");
+	}
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	const D3D12_RESOURCE_BARRIER before[]{
+		transition(normal, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+		transition(_decalNormal.Get(), SamplingState, D3D12_RESOURCE_STATE_COPY_DEST),
+		transition(activeDepthImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+			D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+	};
+	list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
+	list->CopyResource(_decalNormal.Get(), normal);
+	const D3D12_RESOURCE_BARRIER after[]{
+		transition(normal, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+		transition(_decalNormal.Get(), D3D12_RESOURCE_STATE_COPY_DEST, SamplingState),
+	};
+	list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
+	_phase = Phase::Decals;
+}
+
+SceneTargets::DecalViews SceneTargets::decalViews(ID3D12GraphicsCommandList* list) const
+{
+	requirePhase(list, Phase::Decals);
+	auto normal = describeColor(Color::Normal);
+	normal.image = _decalNormal.Get();
+	return {_colorHandles, _cockpitDepthActive ? _readCockpitDepthHandle : _readDepthHandle,
+		describeDepth(), normal, _width, _height};
+}
+
+void SceneTargets::endDecals(ID3D12GraphicsCommandList* list)
+{
+	requirePhase(list, Phase::Decals);
+	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	const auto barrier = transition(activeDepthImage(),
+		D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	list->ResourceBarrier(1, &barrier);
+	const auto depth = activeDepthHandle();
+	list->OMSetRenderTargets(DeferredOutputCount, _colorHandles.data(), FALSE, &depth);
+	_phase = Phase::DeferredGeometry;
 }
 
 SceneTargets::DeferredLightingViews SceneTargets::beginDeferredLighting(ID3D12GraphicsCommandList* list)
@@ -334,7 +465,7 @@ SceneTargets::DeferredLightingViews SceneTargets::beginDeferredLighting(ID3D12Gr
 			i == emissiveIndex ? D3D12_RESOURCE_STATE_COPY_SOURCE : SamplingState);
 	}
 	before[compositeIndex] = transition(composite, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
-	before.back() = transition(_depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
+	before.back() = transition(activeDepthImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SamplingState);
 	list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
 	list->CopyResource(composite, emissive);
 	const D3D12_RESOURCE_BARRIER after[]{
@@ -352,40 +483,96 @@ SceneTargets::DeferredLightingViews SceneTargets::beginDeferredLighting(ID3D12Gr
 	return result;
 }
 
-void SceneTargets::finishDeferredLighting(ID3D12GraphicsCommandList* list)
+void SceneTargets::finishDeferredLighting(ID3D12GraphicsCommandList* list, FrameDescriptors* descriptors,
+	FrameUpload* upload, const FullscreenPass* fog, const void* fogData, const VolumetricDraw& volumetric)
 {
 	requirePhase(list, Phase::DeferredLighting);
+	if (fog && (!descriptors || !upload || !fogData)) {
+		throw std::invalid_argument("D3D12 deferred fog requires frame storage and constants");
+	}
 	const auto sceneIndex = static_cast<UINT>(Color::Scene);
 	auto* scene = _colors[sceneIndex].Get();
 	auto* composite = _colors[static_cast<UINT>(Color::Composite)].Get();
 	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	const bool hasFog = fog || volumetric;
+	const auto compositeRead = hasFog ? SamplingState : D3D12_RESOURCE_STATE_COPY_SOURCE;
+	const auto sceneWrite = hasFog ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST;
 	const D3D12_RESOURCE_BARRIER before[]{
-		transition(composite, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-		transition(scene, SamplingState, D3D12_RESOURCE_STATE_COPY_DEST),
+		transition(composite, D3D12_RESOURCE_STATE_RENDER_TARGET, compositeRead),
+		transition(scene, SamplingState, sceneWrite),
 	};
 	list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
-	list->CopyResource(scene, composite);
-	std::array<D3D12_RESOURCE_BARRIER, ColorCount + 1> after{};
-	for (UINT i = 0; i < ColorCount; ++i) {
-		const auto previous = i == sceneIndex ? D3D12_RESOURCE_STATE_COPY_DEST :
-			(i == static_cast<UINT>(Color::Composite) ? D3D12_RESOURCE_STATE_COPY_SOURCE : SamplingState);
-		after[i] = transition(_colors[i].Get(), previous, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	try {
+		if (fog) {
+			const auto color = describeColor(Color::Composite);
+			const auto sample = describeDepth();
+			const FullscreenPass::Source depth{sample.image, sample.view};
+			fog->draw(list, *descriptors, *upload, {scene, _colorHandles[sceneIndex], _width, _height},
+				{color.image, color.view}, fogData, &depth);
+			list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+			if (volumetric) {
+				// Stock ordering: volume samples the fogged scene but the
+				// original emissive. It cannot read its own RTV.
+				const D3D12_RESOURCE_BARRIER copyIn[]{
+					transition(scene, sceneWrite, D3D12_RESOURCE_STATE_COPY_SOURCE),
+					transition(composite, compositeRead, D3D12_RESOURCE_STATE_COPY_DEST),
+				};
+				list->ResourceBarrier(static_cast<UINT>(std::size(copyIn)), copyIn);
+				list->CopyResource(composite, scene);
+				const D3D12_RESOURCE_BARRIER copyOut[]{
+					transition(scene, D3D12_RESOURCE_STATE_COPY_SOURCE, sceneWrite),
+					transition(composite, D3D12_RESOURCE_STATE_COPY_DEST, compositeRead),
+				};
+				list->ResourceBarrier(static_cast<UINT>(std::size(copyOut)), copyOut);
+			}
+		}
+		if (volumetric) {
+			volumetric({_colorHandles[sceneIndex], describeColor(Color::Composite), describeColor(Color::Emissive),
+				describeDepth(), _width, _height});
+			list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+		} else if (!fog) {
+			list->CopyResource(scene, composite);
+		}
+	} catch (...) {
+		list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+		const D3D12_RESOURCE_BARRIER abort[]{
+			transition(composite, compositeRead, D3D12_RESOURCE_STATE_RENDER_TARGET),
+			transition(scene, sceneWrite, SamplingState),
+		};
+		list->ResourceBarrier(static_cast<UINT>(std::size(abort)), abort);
+		throw;
 	}
-	after.back() = transition(_depth.Get(), SamplingState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-	list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
+
+	std::array<D3D12_RESOURCE_BARRIER, ColorCount + 1> after{};
+	UINT barrierCount = 0;
+	for (UINT i = 0; i < ColorCount; ++i) {
+		const auto previous = i == sceneIndex ? sceneWrite :
+			(i == static_cast<UINT>(Color::Composite) ? compositeRead : SamplingState);
+		if (previous != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+			after[barrierCount++] = transition(_colors[i].Get(), previous, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		}
+	}
+	after[barrierCount++] = transition(activeDepthImage(), SamplingState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+	list->ResourceBarrier(barrierCount, after.data());
 	_phase = Phase::Forward;
 	_deferredFinished = true;
+	// Cockpit uses a fresh DSV but borrows and replaces the scene G-buffer.
+	_worldPositionOverwritten |= _cockpitDepthActive;
 	restoreGeometryTargets(list);
 }
 
 void SceneTargets::requireActiveSnapshotList(ID3D12GraphicsCommandList* list) const
 {
 	requirePhase(list, Phase::Forward);
+	if (_cockpitDepthActive) {
+		throw std::logic_error("Cannot overwrite the world scene snapshot inside a D3D12 cockpit depth scope");
+	}
 }
 
 void SceneTargets::restoreGeometryTargets(ID3D12GraphicsCommandList* list) const noexcept
 {
-	list->OMSetRenderTargets(_deferredFinished ? 1 : ColorCount, _colorHandles.data(), FALSE, &_depthHandle);
+	const auto depth = activeDepthHandle();
+	list->OMSetRenderTargets(_deferredFinished ? 1 : ColorCount, _colorHandles.data(), FALSE, &depth);
 }
 
 void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list)
@@ -465,6 +652,45 @@ void SceneTargets::captureEffectSnapshot(ID3D12GraphicsCommandList* list, FrameD
 	_lensReady = true;
 }
 
+std::optional<SceneTargets::SampledColor> SceneTargets::modelEffectSnapshot(ID3D12GraphicsCommandList* list)
+{
+	requirePhase(list, Phase::Forward);
+	if (!_deferredFinished || _cockpitDepthActive || (!_modelEffectReady && _worldPositionOverwritten)) {
+		// No current world composite exists in this scope. The forward
+		// model callback binds transparent black, not an earlier frame.
+		return std::nullopt;
+	}
+	if (!_modelEffectReady) {
+		auto* composite = _colors[static_cast<UINT>(Color::Composite)].Get();
+		if (!_modelEffect) {
+			D3D12_HEAP_PROPERTIES heap{};
+			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+			heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+			auto desc = composite->GetDesc();
+			desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+			check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, SamplingState,
+				nullptr, IID_PPV_ARGS(_modelEffect.GetAddressOf())), "Allocate D3D12 stock model-effect composite snapshot");
+		}
+		list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+		const D3D12_RESOURCE_BARRIER before[]{
+			transition(composite, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+			transition(_modelEffect.Get(), SamplingState, D3D12_RESOURCE_STATE_COPY_DEST),
+		};
+		list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
+		list->CopyResource(_modelEffect.Get(), composite);
+		const D3D12_RESOURCE_BARRIER after[]{
+			transition(composite, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+			transition(_modelEffect.Get(), D3D12_RESOURCE_STATE_COPY_DEST, SamplingState),
+		};
+		list->ResourceBarrier(static_cast<UINT>(std::size(after)), after);
+		restoreGeometryTargets(list);
+		_modelEffectReady = true;
+	}
+	auto view = describeColor(Color::Composite);
+	view.image = _modelEffect.Get();
+	return view;
+}
+
 std::optional<SceneTargets::SampledColor> SceneTargets::sampledEffectSnapshot(ID3D12GraphicsCommandList* list) const
 {
 	if (!list || list != _active || !_effectReady) {
@@ -489,7 +715,7 @@ DXGI_FORMAT SceneTargets::colorFormat(Color color)
 SceneTargets::WritableViews SceneTargets::sceneGeometryViews(ID3D12GraphicsCommandList* list) const
 {
 	requirePhase(list, Phase::Forward);
-	return {_colorHandles[static_cast<UINT>(Color::Scene)], _depthHandle, _width, _height};
+	return {_colorHandles[static_cast<UINT>(Color::Scene)], activeDepthHandle(), _width, _height};
 }
 
 SceneTargets::SampledColor SceneTargets::sampledColor(Color color) const
@@ -508,6 +734,31 @@ SceneTargets::SampledColor SceneTargets::describeColor(Color color) const
 	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	view.Texture2D.MipLevels = 1;
 	return {_colors.at(static_cast<UINT>(color)).Get(), view};
+}
+
+void SceneTargets::blendPostSceneColor(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors,
+	FrameUpload& upload, const FullscreenPass& pass, const SampledColor& source, const void* constants)
+{
+	const auto index = static_cast<UINT>(Color::Scene);
+	auto* scene = _colors[index].Get();
+	if (!list || _active || !source.image || source.image == scene) {
+		throw std::logic_error("D3D12 HDR post color requires a closed scene and distinct source");
+	}
+	const auto before = transition(scene, SamplingState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	const auto after = transition(scene, D3D12_RESOURCE_STATE_RENDER_TARGET, SamplingState);
+	list->ResourceBarrier(1, &before);
+	const auto restore = [&] {
+		list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+		list->ResourceBarrier(1, &after);
+	};
+	try {
+		pass.draw(list, descriptors, upload, {scene, _colorHandles[index], _width, _height},
+			{source.image, source.view}, constants);
+	} catch (...) {
+		restore();
+		throw;
+	}
+	restore();
 }
 
 void SceneTargets::colorView(Color color, D3D12_CPU_DESCRIPTOR_HANDLE slot) const
@@ -532,7 +783,7 @@ SceneTargets::SampledColor SceneTargets::describeDepth() const
 	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	view.Texture2D.MipLevels = 1;
-	return {_depth.Get(), view};
+	return {activeDepthImage(), view};
 }
 
 } // namespace graphics::directx12

@@ -153,6 +153,13 @@ OPTION(FSO_BUILD_D3D12_DEVELOPMENT "Compile the unpublished Direct3D 12 backend 
 if(FSO_BUILD_D3D12_DEVELOPMENT AND NOT WIN32)
 	message(FATAL_ERROR "The Direct3D 12 backend requires a Windows target.")
 endif()
+OPTION(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	"Allow explicit -dx12_dev_game on Windows development builds for hardware validation only" OFF)
+if(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION AND
+		(NOT WIN32 OR NOT FSO_BUILD_D3D12_DEVELOPMENT OR NOT FSO_D3D12_SHADER_PACK_DIR))
+	message(FATAL_ERROR "Private DX12 game validation requires Windows, FSO_BUILD_D3D12_DEVELOPMENT and an audited FSO_D3D12_SHADER_PACK_DIR.")
+endif()
+
 
 OPTION(FSO_BUILD_WITH_VULKAN "Enable compilation of the Vulkan renderer" ON)
 OPTION(FSO_BUILD_WITH_FFX "Enable AMD FSR in the Vulkan renderer. Downloads AMD's binaries at configure time" ON)

@@ -245,12 +245,42 @@ int main(int argc, char* argv[])
 				throw std::runtime_error("No acquired D3D12 frame for the discard test");
 			}
 			geometry.beginGeometry(frame.commands, true);
+			geometry.beginCockpitDepth(frame.commands);
 			chain.discardFrame();
 			geometry.abandonGeometry();
+			if (geometry.cockpitDepthActive()) {
+				throw std::runtime_error("Discarded D3D12 recording retained its cockpit depth scope");
+			}
 			if (!chain.beginFrame(frame)) {
 				throw std::runtime_error("No acquired D3D12 frame for geometry transitions");
 			}
 			geometry.beginGeometry(frame.commands, true);
+			const auto worldDsv = geometry.sceneGeometryViews(frame.commands).depth;
+			geometry.beginDeferredGeometry(frame.commands, true);
+			const auto worldLights = geometry.beginDeferredLighting(frame.commands);
+			geometry.finishDeferredLighting(frame.commands);
+			geometry.captureEffectSnapshot(frame.commands);
+			const auto worldEffect = geometry.sampledEffectSnapshot(frame.commands);
+			geometry.beginCockpitDepth(frame.commands);
+			const auto cockpitDsv = geometry.sceneGeometryViews(frame.commands).depth;
+			if (!worldDsv.ptr || !cockpitDsv.ptr || worldDsv.ptr == cockpitDsv.ptr) {
+				throw std::runtime_error("D3D12 cockpit and world shared a depth/stencil attachment");
+			}
+			geometry.beginDeferredGeometry(frame.commands, true);
+			if (geometry.deferredGeometryViews(frame.commands).depth.ptr != cockpitDsv.ptr) {
+				throw std::runtime_error("D3D12 cockpit deferred geometry wrote world depth");
+			}
+			const auto cockpitLights = geometry.beginDeferredLighting(frame.commands);
+			if (cockpitLights.depth.image == worldLights.depth.image) {
+				throw std::runtime_error("D3D12 cockpit deferred light samples world depth");
+			}
+			geometry.finishDeferredLighting(frame.commands);
+			geometry.endCockpitDepth(frame.commands);
+			const auto restoredEffect = geometry.sampledEffectSnapshot(frame.commands);
+			if (geometry.sceneGeometryViews(frame.commands).depth.ptr != worldDsv.ptr || !worldEffect ||
+				!restoredEffect || worldEffect->image != restoredEffect->image || geometry.cockpitDepthActive()) {
+				throw std::runtime_error("D3D12 cockpit depth restore lost world depth or effect snapshot");
+			}
 			geometry.endGeometry(frame.commands);
 			descriptors.begin(frame.slot);
 			geometry.colorView(dx::SceneTargets::Color::Scene, descriptors.allocate().cpu);
@@ -299,8 +329,112 @@ int main(int argc, char* argv[])
 				throw std::runtime_error("D3D12 screenshot row padding, order or channel conversion failed");
 			}
 			std::puts("PASS: full screenshot RGBA readback and unaligned-width row packing");
+			if (!chain.beginFrame(frame)) throw std::runtime_error("Could not acquire current-frame readback probe");
+			uploads.begin(frame.slot);
+			const auto prefixTicket = uploads.ticket();
+			const auto prefixFence = chain.checkpoint();
+			const auto previousUpload = uploads.allocate(16, 4);
+			const UINT prefixSlot = frame.slot;
+			dx::TextureUpload hdr(device.gpu.Get(), 4, 4, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+			dx::TextureUpload cube(device.gpu.Get(), 4, 4, 6, 1, DXGI_FORMAT_R8G8B8A8_UNORM, true, true);
+			constexpr auto sample = static_cast<D3D12_RESOURCE_STATES>(
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			for (auto* source : {hdr.resource(), cube.resource()}) {
+				bool unsupported = false;
+				try {
+					chain.readbackAndResume(source, 0, sample, {0, 0, 0, 1, 1, 1});
+				} catch (const std::invalid_argument&) {
+					unsupported = true;
+				}
+				if (!unsupported || !chain.canRecord() || prefixFence.wait(0)) {
+					throw std::runtime_error("Unsupported HDR or cube readback altered the active frame");
+				}
+			}
+			bool activeResizeRejected = false;
+			try {
+				chain.resize(0, 0);
+			} catch (const std::logic_error&) {
+				activeResizeRejected = true;
+			}
+			if (!activeResizeRejected || !chain.canRecord()) {
+				throw std::runtime_error("Active D3D12 recording accepted a minimize resize");
+			}
+			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
+			const std::array<float, 4> translucent{0, 1, 0, 0};
+			const D3D12_RECT secondRow{17, 40, 20, 41};
+			frame.commands->ClearRenderTargetView(frame.rtv, translucent.data(), 1, &secondRow);
+			const D3D12_BOX region{17, 39, 0, 20, 41, 1};
+			const auto current = chain.readbackAndResume(frame.color, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, region,
+				[](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->commitPrefix(); }, &uploads);
+			const auto suffixTicket = uploads.ticket();
+			const auto suffixUpload = uploads.allocate(16, 4);
+			if (current.width != 3 || current.height != 2 || current.rgba.size() != 24 || !prefixFence.wait(0) ||
+				prefixTicket->state != dx::FrameUpload::SubmissionState::Submitted ||
+				suffixTicket->state != dx::FrameUpload::SubmissionState::Recording || prefixTicket == suffixTicket ||
+				(previousUpload.resource == suffixUpload.resource && previousUpload.offset == suffixUpload.offset) ||
+				std::memcmp(current.rgba.data(), RedPixel.data(), 4) != 0 ||
+				current.rgba[12] != 0 || current.rgba[13] != 255 || current.rgba[14] != 0 || current.rgba[15] != 0) {
+				throw std::runtime_error("Current-frame region readback lost rows, alpha, or upload submission identity");
+			}
+			// Discard only the suffix. The executed prefix was not presented
+			// and must remain in the same buffer with a legal PRESENT state.
+			frame.commands->ClearRenderTargetView(frame.rtv, red.data(), 0, nullptr);
+			chain.discardFrame();
+			uploads.finish(false);
+			if (suffixTicket->state != dx::FrameUpload::SubmissionState::Discarded ||
+				!chain.beginFrame(frame) || frame.slot != prefixSlot ||
+				!chain.submitFrame(1, &drawn, nullptr, nullptr, {17, 40}) ||
+				drawn != std::array<std::uint8_t, 4>{0, 255, 0, 0}) {
+				throw std::runtime_error("Current-frame readback implicitly presented or discarded accepted prefix pixels");
+			}
+			// Minimizing after an accepted prefix must not reopen or leave
+			// stale drawable handles; resizing must use fresh image dimensions.
+			chain.resize(0, 0);
+			if (chain.beginFrame(frame) || frame.commands || frame.color) {
+				throw std::runtime_error("Minimized D3D12 readback lifecycle exposed a stale drawable");
+			}
+			chain.resize(701, 383);
+			if (!chain.beginFrame(frame) || frame.width != 701 || frame.height != 383) {
+				throw std::runtime_error("D3D12 readback lifecycle did not acquire the resized drawable");
+			}
+			frame.commands->ClearRenderTargetView(frame.rtv, green.data(), 0, nullptr);
+			const auto resized = chain.readbackAndResume(frame.color, 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+				{700, 382, 0, 701, 383, 1});
+			if (resized.width != 1 || resized.height != 1 || resized.rgba.size() != 4 ||
+				std::memcmp(resized.rgba.data(), greenPx.data(), 4) != 0 ||
+				current.rgba.size() != 24 || std::memcmp(current.rgba.data(), RedPixel.data(), 4) != 0) {
+				throw std::runtime_error("D3D12 resize readback reused stale image or changed owned CPU pixels");
+			}
+			chain.discardFrame();
 			chain.finish();
+			std::puts("PASS: scoped RGBA readback, rejected HDR/cubemap, and minimize/resize");
 		}
+		dx::SwapChain::Checkpoint abandonedAfterRestart;
+		{
+			dx::SwapChain restarted(device, window.handle, 389, 221);
+			dx::SwapChain::Recording frame{};
+			if (!restarted.beginFrame(frame)) throw std::runtime_error("Could not restart DXGI on the same HWND");
+			const std::array<float, 4> blue{0, 0, 1, 1};
+			frame.commands->ClearRenderTargetView(frame.rtv, blue.data(), 0, nullptr);
+			const auto pixels = restarted.readbackAndResume(frame.color, 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+				{388, 220, 0, 389, 221, 1});
+			if (pixels.rgba != std::vector<std::uint8_t>{0, 0, 255, 255}) {
+				throw std::runtime_error("Same-HWND restart readback returned stale pixels");
+			}
+			abandonedAfterRestart = restarted.checkpoint();
+			if (abandonedAfterRestart.wait(0)) {
+				throw std::runtime_error("Restarted suffix resolved before teardown");
+			}
+			// Destructor discards only this suffix and retires accepted work.
+		}
+		if (!abandonedAfterRestart.wait(0)) {
+			throw std::runtime_error("Swapchain teardown did not retire the discarded restart suffix");
+		}
+		{
+			dx::SwapChain reopened(device, window.handle, 389, 221);
+			checkClear(reopened, {1, 0, 0, 1}, {255, 0, 0, 255});
+		}
+		std::puts("PASS: same-HWND restart after a committed prefix and discarded suffix");
 		if (diagnostics) {
 			bool hasErrors = false;
 			const auto count = diagnostics->GetNumStoredMessagesAllowedByRetrievalFilter();

@@ -7,7 +7,7 @@ precision highp int;
 precision highp samplerBuffer;
 #else
 #extension GL_ARB_gpu_shader5: enable
-#ifndef GEOMETRY_FALLBACK
+#if !defined(GEOMETRY_FALLBACK) && !defined(FSO_D3D12_SHADOW_CASTER)
 #extension GL_ARB_shader_viewport_layer_array : enable
 #endif
 #endif
@@ -39,7 +39,13 @@ uniform shadowMapData {
 	int buffer_matrix_offset;
 };
 
+#ifdef FSO_D3D12_SHADOW_CASTER
+layout(set = 0, binding = 6, std140) uniform NativeShadowProjection {
+	mat4 native_shadow_proj;
+};
+#else
 #include "shadow_cascade_params.sdr" //! #include "shadow_cascade_params.sdr"
+#endif
 
 #ifdef VULKAN
 // Transform buffer for batched submodel rendering (matches main-v.sdr)
@@ -110,7 +116,9 @@ void main()
 	normal = normalize(mat3(modelViewMatrix) * mat3(orient) * vertNormal);
 	position = modelViewMatrix * orient * vertex;
 
-#ifdef VULKAN
+#ifdef FSO_D3D12_SHADOW_CASTER
+	// The DSV selects a single array layer.
+#elif defined(VULKAN)
 	int instanceIndex = gl_InstanceIndex;
 #else
 	#if !defined(GL_ARB_gpu_shader5) && !defined(GL_EXT_gpu_shader5)
@@ -127,7 +135,11 @@ void main()
 		gl_Position = vec4(vec3(-2.0), 1.0);
 	}
 	else {
-#ifndef GEOMETRY_FALLBACK
+#ifdef FSO_D3D12_SHADOW_CASTER
+		position = native_shadow_proj * position;
+		// Match the stock positive-height shadow viewport memory row order.
+		position.y = -position.y;
+#elif !defined(GEOMETRY_FALLBACK)
 		int cascade_id = cascade_offset + instanceIndex;
         position = shadow_proj_matrix[cascade_id] * position;
 #endif
@@ -151,7 +163,7 @@ void main()
 #ifdef GEOMETRY_FALLBACK
     vertOut.normal = normal;
 	vertOut.clipModel = clipModel ? 1.0 : 0.0;
-#else
+#elif !defined(FSO_D3D12_SHADOW_CASTER)
     gl_Layer = cascade_offset + instanceIndex;
 #endif
 }

@@ -796,8 +796,13 @@ enum class EffectSnapshotMode {
 enum class AlcubierreLensSupport {
 	LegacyDistortion, // Unchanged OpenGL/Vulkan path and capability checks.
 	Unavailable,      // No lens in the current native rendering scope.
-	DirectOnly,       // Restricted private path: direct lens, no maps or ordinary distortion.
+	DirectOnly,       // Restricted native path: no shared layer maps.
+	NativeLayered,    // Native entry maps; stock batching owns pass order.
 };
+
+inline constexpr int AlcubierreEntryMapSlots = 2;
+// Native selectors are not bmpman allocations or ordinary bitmap IDs.
+inline constexpr int gr_alcubierre_native_entry_token(int slot) { return -100 - slot; }
 
 typedef struct screen {
 	int max_w = 0, max_h = 0; // Width and height
@@ -847,6 +852,11 @@ typedef struct screen {
 
 	int envmap_render_target = 0;
 	int irrmap_render_target = -1; // Irradiance map for diffuse env lighting.
+	// Native GPU-only producers do not need generic static bitmap export.
+	bool environment_maps_gpu_only = false;
+	bool environment_maps_need_retry = false;
+	bool environment_capture_disabled = false;
+	int environment_irrmap_disabled_source = -1;
 
 	float line_width = 0.0f;
 
@@ -966,6 +976,8 @@ typedef struct screen {
 	std::function<void()> gf_scene_texture_end;
 	std::function<void(EffectSnapshotMode)> gf_copy_effect_texture;
 	std::function<AlcubierreLensSupport()> gf_alcubierre_lens_support;
+	std::function<bool()> gf_stock_distortion_ready;
+	std::function<bool(int, distortion_material*, vertex_layout*, gr_buffer_handle)> gf_alcubierre_prepare_entry;
 
 	std::function<void(int zbias)> gf_zbias;
 
@@ -988,8 +1000,11 @@ typedef struct screen {
 
 	std::function<void(matrix4* shadow_view_matrix, const matrix* light_matrix, vec3d* eye_pos, bool first_pass)> gf_shadow_map_start;
 	std::function<void()> gf_shadow_map_end;
+	// Optional: end a menu preview receiver scope, separate from the caster.
+	std::function<void()> gf_shadow_preview_end;
 
 	std::function<void()> gf_start_decal_pass;
+	std::function<bool()> gf_projected_decals_capable;
 	std::function<void()> gf_stop_decal_pass;
 
 	// new drawing functions

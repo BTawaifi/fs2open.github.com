@@ -2316,7 +2316,20 @@ void bm_lock_dds(int handle, bitmap_slot *bs, bitmap *bmp, int /*bpp*/, uint /*f
 	// this will populate filename[] whether it's EFF or not
 	EFF_FILENAME_CHECK;
 
-	error = dds_read_bitmap(filename, data, &dds_bpp, be->dir_type);
+	const int compression = be->comp_type == BM_TYPE_CUBEMAP_DDS ?
+		DDS_CUBEMAP_UNCOMPRESSED : bm_is_compressed(handle);
+	bmp->data = (ptr_u)data;
+	try {
+		error = dds_read_bitmap(filename, data, be->mem_taken, &dds_bpp, be->dir_type,
+			be->bm.w, be->bm.h, be->num_mipmaps, compression);
+	} catch (...) {
+		bm_free_pixel_data(bs);
+		throw;
+	}
+	if (error != DDS_ERROR_NONE) {
+		bm_free_pixel_data(bs);
+		return;
+	}
 
 #if BYTE_ORDER == BIG_ENDIAN
 	// same as with TGA, we need to byte swap 16 & 32-bit, uncompressed, DDS images
@@ -2342,13 +2355,7 @@ void bm_lock_dds(int handle, bitmap_slot *bs, bitmap *bmp, int /*bpp*/, uint /*f
 #endif
 
 	bmp->bpp = dds_bpp;
-	bmp->data = (ptr_u)data;
 	bmp->flags = 0;
-
-	if (error != DDS_ERROR_NONE) {
-		bm_free_pixel_data(bs);
-		return;
-	}
 
 #ifdef BMPMAN_NDEBUG
 	Assert(be->data_size > 0);

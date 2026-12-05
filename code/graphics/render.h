@@ -230,6 +230,11 @@ size_t gr_add_to_immediate_buffer(size_t size, void *data);
  * @brief Resets the immediate buffer for reuse
  */
 void gr_reset_immediate_buffer();
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+namespace graphics::directx12 {
+void releaseDevelopmentImmediateBuffer() noexcept;
+}
+#endif
 
 /**
  * @brief Renders some vertex data from an immediate memory buffer

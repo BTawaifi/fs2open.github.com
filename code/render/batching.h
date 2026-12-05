@@ -39,6 +39,7 @@ struct batch_info {
 	// the field of transit entry_id and is drawn in both, each fragment in the layer it lies in (MODEL.md section 12).
 	int layer = 0;
 	int entry_id = -1;
+	int native_fallback_layer = 0; // Draw whole on this side if no native slot is available.
 
 	batch_info(): mat_type(FLAT_EMISSIVE), texture(-1), prim_type(PRIM_TYPE_TRIS), thruster(false) {}
 	batch_info(material_type mat, int tex, primitive_type prim, bool thrust): mat_type(mat), texture(tex), prim_type(prim), thruster(thrust) {}
@@ -69,7 +70,10 @@ struct batch_info {
 			return layer < batch.layer;
 		}
 
-		return entry_id < batch.entry_id;
+		if (entry_id != batch.entry_id) {
+			return entry_id < batch.entry_id;
+		}
+		return native_fallback_layer < batch.native_fallback_layer;
 	}
 };
 
@@ -139,6 +143,7 @@ struct primitive_batch_buffer {
 struct batch_layer {
 	int layer = 0;
 	int entry_id = -1;
+	int native_fallback_layer = 0; // Draw whole on this side if no native slot is available.
 };
 
 // Layer of an emitter that reaches `radius` around a point, a segment, or the corners of a polygon. With no field in view

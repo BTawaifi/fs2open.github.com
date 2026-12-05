@@ -9,6 +9,10 @@ ADD_LIBRARY(code STATIC ${source_files} ${VOICE_REC_FILES})
 target_compile_features(code PUBLIC cxx_std_17)
 
 if(FSO_BUILD_D3D12_DEVELOPMENT)
+	target_compile_definitions(code PUBLIC FSO_WITH_D3D12_DEVELOPMENT)
+	if(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+		target_compile_definitions(code PRIVATE FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
+	endif()
 	include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/directx12_shader_pack.cmake")
 	fso_add_d3d12_shader_pack(code "${CMAKE_CURRENT_SOURCE_DIR}/..")
 	target_sources(code PRIVATE
@@ -28,6 +32,10 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/composition_target.h
 		graphics/directx12/scene_targets.cpp
 		graphics/directx12/scene_targets.h
+		graphics/directx12/shadow_cascades.cpp
+		graphics/directx12/shadow_cascades.h
+		graphics/directx12/engine_shadow_caster.cpp
+		graphics/directx12/engine_shadow_caster.h
 		graphics/directx12/buffer_store.cpp
 		graphics/directx12/buffer_store.h
 		graphics/directx12/engine_buffer_hooks.cpp
@@ -64,12 +72,20 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/engine_nanovg.h
 		graphics/directx12/engine_movies.cpp
 		graphics/directx12/engine_movies.h
+		graphics/directx12/engine_shield_impact.cpp
+		graphics/directx12/engine_shield_impact.h
+		graphics/directx12/engine_post_effects.cpp
+		graphics/directx12/engine_post_effects.h
 		graphics/directx12/engine_ordinary_distortion.cpp
 		graphics/directx12/engine_ordinary_distortion.h
 		graphics/directx12/engine_imgui.cpp
 		graphics/directx12/engine_imgui.h
 		graphics/directx12/engine_particles.cpp
 		graphics/directx12/engine_particles.h
+		graphics/directx12/engine_decals.cpp
+		graphics/directx12/engine_decals.h
+		graphics/directx12/engine_volumetrics.h
+		graphics/directx12/engine_volumetrics.cpp
 		graphics/directx12/engine_deferred_models.cpp
 		graphics/directx12/engine_deferred_models.h
 		graphics/directx12/deferred_ambient_pass.cpp
@@ -89,13 +105,13 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 	set_source_files_properties(graphics/directx12/device.cpp graphics/directx12/viewport.cpp graphics/directx12/frame_upload.cpp graphics/directx12/solid_draw.cpp graphics/directx12/texture_upload.cpp graphics/directx12/frame_descriptors.cpp graphics/directx12/scene_targets.cpp graphics/directx12/composition_target.cpp
 		graphics/directx12/buffer_store.cpp graphics/directx12/engine_buffer_hooks.cpp graphics/directx12/geometry.cpp graphics/directx12/shader_layout.cpp graphics/directx12/default_material_pass.cpp graphics/directx12/engine_bitmaps.cpp graphics/directx12/engine_primitives.cpp graphics/directx12/engine_uniforms.cpp graphics/directx12/forward_model.cpp graphics/directx12/engine_forward_models.cpp graphics/directx12/fullscreen_pass.cpp graphics/directx12/engine_frame_bridge.cpp graphics/directx12/engine_startup.cpp
 		graphics/directx12/engine_direct_lens.cpp graphics/directx12/engine_batched_sprites.cpp graphics/directx12/engine_rocket_ui.cpp graphics/directx12/engine_nanovg.cpp graphics/directx12/engine_movies.cpp
-		graphics/directx12/engine_ordinary_distortion.cpp graphics/directx12/engine_imgui.cpp
+		graphics/directx12/engine_shield_impact.cpp graphics/directx12/engine_post_effects.cpp graphics/directx12/engine_ordinary_distortion.cpp graphics/directx12/engine_imgui.cpp
 		graphics/directx12/engine_particles.cpp
-		graphics/directx12/engine_deferred_models.cpp graphics/directx12/deferred_ambient_pass.cpp
+		graphics/directx12/engine_volumetrics.cpp graphics/directx12/engine_decals.cpp graphics/directx12/engine_deferred_models.cpp graphics/directx12/deferred_ambient_pass.cpp
 		graphics/directx12/deferred_point_pass.cpp
 		graphics/directx12/engine_model_transforms.cpp
 		graphics/directx12/deferred_directional_pass.cpp graphics/directx12/engine_adaptive_lens_map.cpp
-		graphics/directx12/engine_deferred_lights.cpp
+		graphics/directx12/engine_deferred_lights.cpp graphics/directx12/shadow_cascades.cpp graphics/directx12/engine_shadow_caster.cpp
 		PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
 endif()
 

@@ -544,6 +544,12 @@ cmdline_parm override_arg("-override_data", "Enable override directory", AT_NONE
 cmdline_parm imgui_debug_arg("-imgui_debug", nullptr, AT_NONE);
 cmdline_parm vulkan("-vulkan", nullptr, AT_NONE);
 cmdline_parm opengl("-opengl", nullptr, AT_NONE);
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+// Private one-shot executable diagnostics, never launcher settings.
+cmdline_parm dx12_dev_probe("-dx12_dev_probe", nullptr, AT_NONE);
+cmdline_parm dx12_dev_probe_warp("-dx12_dev_probe_warp", nullptr, AT_NONE);
+cmdline_parm dx12_dev_game("-dx12_dev_game", nullptr, AT_NONE);
+#endif
 cmdline_parm multithreading("-threads", nullptr, AT_INT);
 
 char *Cmdline_start_mission = NULL;
@@ -589,6 +595,11 @@ bool Cmdline_lua_devmode = false;
 bool Cmdline_override_data = false;
 bool Cmdline_show_imgui_debug = false;
 GraphicsAPI Cmdline_graphics_api = GraphicsAPI::Default;
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+bool Cmdline_dx12_dev_probe = false;
+bool Cmdline_dx12_dev_probe_warp = false;
+bool Cmdline_dx12_dev_game = false;
+#endif
 int Cmdline_multithreading = 1;
 
 // Other
@@ -2517,6 +2528,12 @@ bool SetCmdlineParams()
 	{
 		Cmdline_show_video_info = true;
 	}
+
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+	Cmdline_dx12_dev_probe_warp = dx12_dev_probe_warp.found();
+	Cmdline_dx12_dev_probe = dx12_dev_probe.found() || Cmdline_dx12_dev_probe_warp;
+	Cmdline_dx12_dev_game = dx12_dev_game.found();
+#endif
 
 	if (vulkan.found()) {
 		Cmdline_graphics_api = GraphicsAPI::Vulkan;

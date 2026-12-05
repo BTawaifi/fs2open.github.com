@@ -1236,6 +1236,17 @@ static size_t immediate_buffer_offset = 0;
 static size_t immediate_buffer_size = 0;
 static const size_t IMMEDIATE_BUFFER_RESIZE_BLOCK_SIZE = 2048;
 
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+void graphics::directx12::releaseDevelopmentImmediateBuffer() noexcept
+{
+	if (gr_immediate_buffer_handle.isValid()) {
+		try { gr_delete_buffer(gr_immediate_buffer_handle); } catch (...) {}
+	}
+	gr_immediate_buffer_handle = {};
+	immediate_buffer_offset = immediate_buffer_size = 0;
+}
+#endif
+
 size_t gr_add_to_immediate_buffer(size_t size, void* data) {
 	if (gr_screen.mode == GraphicsAPI::Stub) {
 		return 0;

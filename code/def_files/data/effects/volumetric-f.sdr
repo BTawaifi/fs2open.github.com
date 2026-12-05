@@ -9,7 +9,11 @@ layout(location = 0) out vec4 fragOut0;
 
 #ifdef VULKAN
 layout(location = 0) in vec2 fragTexCoord;
+#ifdef FSO_D3D12_VOLUMETRICS
+layout(set = 1, binding = 1) uniform sampler2D tex2D[2];
+#else
 layout(set = 1, binding = 1) uniform sampler2D tex2D[16];
+#endif
 #define composite tex2D[0]
 #define emissive tex2D[1]
 layout(set = 1, binding = 4) uniform sampler2D depth_tex;

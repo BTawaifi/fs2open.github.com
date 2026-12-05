@@ -76,6 +76,7 @@ typedef enum gr_zbuffer_type {
 } gr_zbuffer_type;
 
 struct screen;
+namespace os { class GraphicsOperations; }
 
 namespace graphics {
 
@@ -83,6 +84,10 @@ namespace directx12 {
 // Private bridge to the same screen sizing/color initialization used by gr_init.
 // The returned action restores the previous screen after renderer teardown.
 std::function<void()> initializeDevelopmentScreen(int width, int height, int depth, float centerAspectRatio);
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+std::function<void()> initializeDevelopmentDesktopUi(bool initializeFonts = true);
+int runDevelopmentGameProbe(std::unique_ptr<os::GraphicsOperations> platform, bool warp);
+#endif
 void initializeDevelopmentUniforms();
 void releaseDevelopmentUniforms() noexcept;
 void initializeDevelopmentModelHeaps();

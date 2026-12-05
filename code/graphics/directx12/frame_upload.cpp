@@ -97,16 +97,24 @@ void FrameUpload::finish(bool submitted) noexcept
 	_slot = SwapChain::BufferCount;
 }
 
-void FrameUpload::retain(ID3D12Resource* resource)
+void FrameUpload::commitPrefix() noexcept
 {
-	if (_slot >= SwapChain::BufferCount || !resource) {
-		throw std::logic_error("Cannot retain a D3D12 resource outside the active frame");
+	if (_ticket) {
+		_ticket->state = SubmissionState::Submitted;
+		_ticket.reset();
+	}
+}
+
+void FrameUpload::retain(ID3D12DeviceChild* object)
+{
+	if (_slot >= SwapChain::BufferCount || !object) {
+		throw std::logic_error("Cannot retain a D3D12 object outside the active frame");
 	}
 	auto& entry = _resources[_slot];
-	const auto [where, added] = entry.seen.emplace(resource);
+	const auto [where, added] = entry.seen.emplace(object);
 	if (added) {
 		try {
-			entry.retained.emplace_back(resource);
+			entry.retained.emplace_back(object);
 		} catch (...) {
 			entry.seen.erase(where);
 			throw;

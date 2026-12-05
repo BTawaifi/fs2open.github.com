@@ -40,6 +40,8 @@ public:
 private:
 	void installSharedGeometryHooks();
 	void releaseSharedGeometryHooks() noexcept;
+	void installLegacyDrawState();
+	void restoreLegacyDrawState() noexcept;
 	void drawStockSphere(material* state);
 
 	std::unique_ptr<os::GraphicsOperations> _ownedPlatform;
@@ -48,9 +50,17 @@ private:
 	std::function<void()> _restoreDispatch;
 	std::function<void()> _restoreScreen;
 	std::function<void()> _restoreGeometry;
+	std::function<void()> _restoreLegacyDrawing;
+	struct LegacyDrawState {
+		bool cull = false;
+		int fill = GR_FILL_MODE_SOLID;
+		int bias = 0;
+		int addressing = TMAP_ADDRESS_WRAP;
+	} _legacyDrawState;
 	gr_buffer_handle _sphereBuffer;
 	vertex_layout _sphereLayout;
 	int _sphereVertexCount = 0;
+	bool _ownsShadowParams = false;
 };
 
 } // namespace graphics::directx12
