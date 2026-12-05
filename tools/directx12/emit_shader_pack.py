@@ -24,6 +24,8 @@ FAMILIES = {
     "BatchedSprites": "batched-sprites-color",
     "AlcubierreDirect": "alcubierre-direct",
     "RocketUI": "stock-rocket_ui",
+    "NanoVG": "stock-nanovg",
+    "MovieYuv": "stock-video-yuv",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"

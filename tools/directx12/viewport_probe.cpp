@@ -1,6 +1,7 @@
 #include "../../freespace2/SDLGraphicsOperations.h"
 #include "bitmap_vfs_fixture.h"
 #include "bmpman/bmpman.h"
+#include "globalincs/systemvars.h"
 #include "graphics/directx12/engine_startup.h"
 #include "graphics/directx12/engine_forward_models.h"
 #include "graphics/directx12/engine_primitives.h"
@@ -8,6 +9,7 @@
 #include "graphics/grinternal.h"
 #include "graphics/material.h"
 #include "graphics/matrix.h"
+#include "graphics/paths/PathRenderer.h"
 #include "graphics/shader_types.h"
 #include "graphics/util/uniform_structs.h"
 #include "graphics/util/UniformBufferManager.h"
@@ -349,6 +351,59 @@ void drawStockRocket(screen& dispatch, int bitmap)
 	dispatch.gf_delete_buffer(vb);
 }
 
+void checkStreamedMovie(dx::EngineFrameBridge& bridge, screen& dispatch)
+{
+	struct Vertex { float xy[2], uv[2]; };
+	const Vertex vertices[] = {
+		{{0,0}, {0,0}}, {{32,0}, {1,0}}, {{0,32}, {0,1}}, {{32,32}, {1,1}},
+	};
+	vertex_layout layout;
+	layout.add_vertex_component(vertex_format_data::POSITION2, sizeof(Vertex), offsetof(Vertex, xy));
+	layout.add_vertex_component(vertex_format_data::TEX_COORD2, sizeof(Vertex), offsetof(Vertex, uv));
+	std::array<std::uint8_t, 4> yBacking{};
+	std::uint8_t uBacking{}, vBacking{};
+	const auto y = bm_create(8, 2, 2, yBacking.data(), BMP_AABITMAP);
+	const auto u = bm_create(8, 1, 1, &uBacking, BMP_AABITMAP);
+	const auto v = bm_create(8, 1, 1, &vBacking, BMP_AABITMAP);
+	require(y >= 0 && u >= 0 && v >= 0, "Could not allocate movie fixture planes");
+	std::array<std::uint8_t, 4> luma{81, 81, 81, 81};
+	std::uint8_t cb = 90, cr = 240;
+	dispatch.gf_update_texture(y, 8, luma.data(), 2, 2);
+	dispatch.gf_update_texture(u, 8, &cb, 1, 1);
+	dispatch.gf_update_texture(v, 8, &cr, 1, 1);
+	luma.fill(126); cb = cr = 128; // Borrowed CPU input must not change the previous upload.
+
+	const auto buffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+	// Production immediate movie geometry can begin after unrelated vertices.
+	constexpr std::size_t ByteOffset = sizeof(Vertex);
+	std::array<std::uint8_t, ByteOffset + sizeof(vertices)> packed{};
+	std::memcpy(packed.data() + ByteOffset, vertices, sizeof(vertices));
+	dispatch.gf_update_buffer_data(buffer, packed.size(), packed.data());
+	movie_material material;
+	material_set_movie(&material, y, u, v, 1);
+	const auto draw = [&] {
+		dispatch.gf_render_movie(&material, PRIM_TYPE_TRISTRIP, &layout, 4, buffer, ByteOffset);
+	};
+	dispatch.gf_reset_clip();
+	draw(); // Red from the first texture revisions.
+	dispatch.gf_update_texture(y, 8, luma.data(), 2, 2);
+	dispatch.gf_update_texture(u, 8, &cb, 1, 1);
+	dispatch.gf_update_texture(v, 8, &cr, 1, 1);
+	dispatch.gf_set_clip(8, 0, 16, 16, GR_RESIZE_NONE);
+	draw(); // The new gray revisions must not alter the earlier red draw.
+	Pixel pixel{};
+	require(bridge.flip(&pixel), "Stock movie fixture did not present the first frame");
+	checkPixel(pixel, {254, 0, 0, 255});
+	dispatch.gf_reset_clip();
+	draw();
+	for (const auto handle : {y, u, v}) {
+		bm_release(handle);
+	}
+	dispatch.gf_delete_buffer(buffer);
+	require(bridge.flip(&pixel), "Stock movie fixture did not present the updated frame");
+	checkPixel(pixel, {129, 129, 129, 255});
+}
+
 void checkVfsBitmaps(dx::EngineFrameBridge& bridge, screen& dispatch)
 {
 	dx12_fixture::BitmapVfs source;
@@ -608,6 +663,28 @@ void runFrameBridge()
 			checkPixel(pixel, includeOrigin ? Pixel{0, 255, 0, 255} : Pixel{255, 0, 0, 255});
 		}
 		dispatch.gf_reset_clip();
+		checkStreamedMovie(bridge, dispatch);
+
+		// The real shared path renderer submits a concave stencil fill.
+		// Its software scissor supersedes an empty shared graphics clip.
+		dispatch.gf_set_clear_color(255, 0, 0);
+		dispatch.gf_clear();
+		dispatch.gf_set_clip(0, 0, 0, 0, GR_RESIZE_NONE);
+		auto* path = graphics::paths::PathRenderer::instance();
+		require(path != nullptr, "Private startup omitted the stock path renderer");
+		color fill{};
+		gr_init_color(&fill, 0, 255, 0);
+		path->beginFrame();
+		path->setFillColor(&fill);
+		path->beginPath();
+		path->moveTo(0, 0); path->lineTo(40, 0); path->lineTo(40, 12);
+		path->lineTo(12, 12); path->lineTo(12, 40); path->lineTo(0, 40);
+		path->closePath();
+		path->fill();
+		path->endFrame();
+		require(bridge.flip(&pixel, {3, 3}), "Stock NanoVG path did not present");
+		checkPixel(pixel, {0, 255, 0, 255});
+		dispatch.gf_reset_clip();
 
 		// The real gameplay call order clears before it declares a scene.
 		// That clear must not open a menu pass that blocks scene geometry.
@@ -679,6 +756,46 @@ void runFrameBridge()
 		dispatch.gf_scene_texture_end();
 		require(bridge.flip(&pixel), "Opt-in stock direct lens fixture did not present");
 		checkPixel(pixel, {0, 0, 255, 255});
+
+		// Isolate a positive optical contribution from queue ordering: a
+		// stationary field covers the center ray. Record a red snapshot,
+		// then make the destination blue without touching its depth. The
+		// production pass must sample the frozen snapshot and make covered
+		// rays red again. No output leaves blue; missing input samples black.
+		// With zero peak speed the momentum and frequency do not change, so
+		// uniform source color has a predictable result without lens simulation.
+		struct RestoreCounter {
+			int previous;
+			~RestoreCounter() { Framecount = previous; }
+		} restoreCounter{Framecount};
+		auto onAxis = bubble;
+		onAxis.anchor = vmd_zero_vector;
+		onAxis.anchor.xyz.z = 8;
+		onAxis.radius = 2;
+		int width = 0, height = 0;
+		require(SDL_GetWindowSizeInPixels(startup->viewport().toSDLWindow(), &width, &height) &&
+			width >= 8 && height >= 8, "Could not locate the optical reference sample");
+		for (const bool useLens : {false, true}) {
+			++Framecount;
+			dispatch.gf_scene_texture_begin();
+			dispatch.gf_set_clear_color(255, 0, 0);
+			dispatch.gf_clear();
+			dispatch.gf_set_viewport(0, 0, dispatch.max_w, dispatch.max_h);
+			if (useLens) {
+				batching_add_warp_bubble(greenBitmap, 3, onAxis);
+			}
+			require(batching_warp_bubbles_queued() == useLens,
+				"Unexpected stock queue state for the on-axis reference");
+			batching_render_all(false);
+			dispatch.gf_copy_effect_texture(EffectSnapshotMode::Scene);
+			dispatch.gf_set_clear_color(0, 0, 255);
+			dispatch.gf_clear();
+			batching_render_all(true);
+			dispatch.gf_scene_texture_end();
+			require(bridge.flip(&pixel, {static_cast<UINT>(width / 2), static_cast<UINT>(height / 2)}),
+				"On-axis direct lens reference did not present");
+			checkPixel(pixel, useLens ? Pixel{255, 0, 0, 255} : Pixel{0, 0, 255, 255});
+		}
 		vm_matrix4_set_identity(&gr_projection_matrix);
 
 		// A lower-half OpenGL viewport must not affect the first D3D pixel.

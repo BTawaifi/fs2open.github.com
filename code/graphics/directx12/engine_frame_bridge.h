@@ -12,6 +12,8 @@ namespace graphics::directx12 {
 class EngineDirectLens;
 class EngineBatchedSprites;
 class EngineRocketUI;
+class EngineNanoVG;
+class EngineMovies;
 
 // Private development bridge for the game's shared draw dispatch. This is
 // deliberately not a selectable renderer. The screen and SDL_Window must
@@ -55,7 +57,7 @@ public:
 	void endScene();
 	// Readback is optional for development fixtures; the engine flip callback
 	// never requests one or waits on a per-frame readback. False = no present.
-	bool flip(std::array<std::uint8_t, 4>* readback = nullptr);
+	bool flip(std::array<std::uint8_t, 4>* readback = nullptr, std::array<UINT, 2> pixelAt = {});
 	void discardFrame();
 
 private:
@@ -73,7 +75,7 @@ private:
 	int setBitmapTarget(int handle, int face);
 	void flushDepthClears(D3D12_CPU_DESCRIPTOR_HANDLE depth);
 	void flushClears(const SwapChain::Recording& frame, D3D12_CPU_DESCRIPTOR_HANDLE target);
-	std::optional<EnginePrimitives::DrawFrame> primitiveTarget(bool needsDepthStencil);
+	std::optional<EnginePrimitives::DrawFrame> primitiveTarget(bool needsDepthStencil, bool useFullTarget = false);
 	std::optional<EngineForwardModels::Frame> modelTarget();
 	D3D12_RECT clip(UINT width, UINT height) const;
 	std::optional<D3D12_VIEWPORT> drawViewport(UINT width, UINT height) const;
@@ -92,6 +94,8 @@ private:
 	std::unique_ptr<EnginePrimitives> _primitives;
 	std::unique_ptr<EngineBatchedSprites> _batchedSprites;
 	std::unique_ptr<EngineRocketUI> _rocketUI;
+	std::unique_ptr<EngineNanoVG> _nanoVG;
+	std::unique_ptr<EngineMovies> _movies;
 	std::unique_ptr<EngineForwardModels> _models;
 	std::unique_ptr<EngineDirectLens> _directLens;
 	std::unique_ptr<FullscreenPass> _copy, _tone;

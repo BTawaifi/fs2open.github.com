@@ -66,6 +66,7 @@ namespace graphics
 			}
 
 			static void shutdown();
+			bool ready() const noexcept { return m_context != nullptr; }
 
 			void beginFrame();
 

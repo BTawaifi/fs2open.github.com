@@ -20,6 +20,7 @@
 
 #include "NanoVGRenderer.h"
 #include "tracing/tracing.h"
+#include <limits>
 
 
 // That is a wrapper function for log prints to be availiable for nanovg components. For now it is stb_truetype.h
@@ -475,14 +476,24 @@ int NanoVGRenderer::createTexture(int type, int w, int h, int imageFlags, const 
 	Assertion(!(imageFlags & NVG_IMAGE_REPEATY), "Repeat Y is not supported yet!");
 	Assertion(!(imageFlags & NVG_IMAGE_GENERATE_MIPMAPS), "Generate Mipmaps is not supported yet!");
 
-	std::unique_ptr<uint8_t[]> data_buffer(new uint8_t[w * h * bpp]);
+	if (w <= 0 || h <= 0 || w > std::numeric_limits<short>::max() || h > std::numeric_limits<short>::max()) {
+		return 0;
+	}
+	const auto bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * (bpp / 8);
+	if (bytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
+		return 0;
+	}
+	auto data_buffer = std::make_unique<uint8_t[]>(bytes);
 	if (data != nullptr) {
-		memcpy(data_buffer.get(), data, static_cast<size_t>(w * h * bpp));
+		memcpy(data_buffer.get(), data, bytes);
 	}
 
 	Image img;
 	img.data = std::move(data_buffer);
 	img.bitmap = bm_create(bpp, w, h, img.data.get(), bpp == 8 ? BMP_AABITMAP : 0);
+	if (img.bitmap < 0) {
+		return 0;
+	}
 	img.type = type;
 	img.flags = imageFlags;
 	img.width = w;
@@ -495,7 +506,7 @@ int NanoVGRenderer::createTexture(int type, int w, int h, int imageFlags, const 
 }
 int NanoVGRenderer::updateTexture(int image, int  /*x*/, int  /*y*/, int  /*w*/, int  /*h*/, const unsigned char* data) {
 	auto texture = getTexture(image);
-	if (texture == nullptr) {
+	if (texture == nullptr || data == nullptr) {
 		return 0;
 	}
 
@@ -508,7 +519,8 @@ int NanoVGRenderer::updateTexture(int image, int  /*x*/, int  /*y*/, int  /*w*/,
 
 	// Copy the updated data to our internal buffer so that changes in the hardware texture detail don't discard the
 	// changes NanoVG made to the texture
-	memcpy(texture->data.get(), data, texture->width * texture->height * bpp / 8);
+	const auto bytes = static_cast<size_t>(texture->width) * static_cast<size_t>(texture->height) * (bpp / 8);
+	memcpy(texture->data.get(), data, bytes);
 
 	// TODO: This could probably be done better by only uploading the changed area
 	gr_update_texture(texture->bitmap, bpp, data, texture->width, texture->height);

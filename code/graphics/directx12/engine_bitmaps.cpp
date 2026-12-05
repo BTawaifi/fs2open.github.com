@@ -100,6 +100,15 @@ bool EngineBitmaps::stage(int handle, const bitmap& data)
 		data.w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || data.h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
 		return false;
 	}
+	// Once an explicit region update supplants bm_create's borrowed CPU
+	// pointer, a later bm_lock must not re-stage that stale backing store.
+	for (const auto& variants : _images) {
+		const auto previous = variants.find(handle);
+		if (previous != variants.end() && previous->second.streamed &&
+			previous->second.signature == slot->entry.signature) {
+			return true;
+		}
+	}
 	Image image;
 	image.signature = slot->entry.signature;
 	image.width = static_cast<UINT>(data.w);
@@ -198,7 +207,7 @@ bool EngineBitmaps::remember(int handle, bool alphaMask, Image image)
 		const auto sameLevel = [](const Level& a, const Level& b) {
 			return a.offset == b.offset && a.pitch == b.pitch && a.size == b.size;
 		};
-		if (old.signature == image.signature && old.width == image.width &&
+		if (old.signature == image.signature && old.streamed == image.streamed && old.width == image.width &&
 			old.height == image.height && old.format == image.format &&
 			std::equal(old.levels.begin(), old.levels.end(), image.levels.begin(), image.levels.end(), sameLevel) &&
 			old.bytes == image.bytes) {
@@ -210,6 +219,51 @@ bool EngineBitmaps::remember(int handle, bool alphaMask, Image image)
 	image.revision = _nextRevision++;
 	variants.insert_or_assign(handle, std::move(image));
 	return true;
+}
+
+void EngineBitmaps::updateTexture(int handle, int bpp, const std::uint8_t* data, int width, int height)
+{
+	if (!data || !bm_is_valid(handle) || width <= 0 || height <= 0 ||
+		width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+		(bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)) {
+		return;
+	}
+	const auto* slot = bm_get_slot(handle, true);
+	if (!slot) {
+		return;
+	}
+	const auto& entry = slot->entry;
+	if (entry.type != BM_TYPE_USER || entry.bm.w != width || entry.bm.h != height || entry.bm.d > 1) {
+		return;
+	}
+	const auto originalBpp = entry.info.user.bpp;
+	if (bpp != originalBpp && !(bpp >= 24 && originalBpp >= 24)) {
+		return;
+	}
+	const auto count = static_cast<std::size_t>(width) * height;
+	const bool alphaMask = bpp == 8;
+	Image image;
+	image.signature = entry.signature;
+	image.streamed = true;
+	image.width = static_cast<UINT>(width);
+	image.height = static_cast<UINT>(height);
+	image.format = alphaMask ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+	if (alphaMask || bpp == 32) {
+		image.bytes.assign(data, data + count * (alphaMask ? 1 : 4));
+	} else {
+		image.bytes.resize(count * 4);
+		if (bpp == 24) {
+			graphics::util::expand_BGR_to_BGRA(data, image.bytes.data(), count);
+		} else {
+			expand1555(data, image.bytes.data(), count);
+		}
+	}
+	image.levels = {{0, static_cast<std::size_t>(width) * (alphaMask ? 1 : 4), image.bytes.size()}};
+	if (remember(handle, alphaMask, std::move(image))) {
+		// An explicit update changes the source for either interpretation.
+		// Its older native resources are retained by their recorded draws.
+		_images[alphaMask ? 0 : 1].erase(handle);
+	}
 }
 
 void EngineBitmaps::stageMask(int handle, const bitmap& data)
@@ -346,6 +400,26 @@ EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
 	}
 	if (found == variants.end()) {
 		const auto& entry = slot->entry;
+		const auto color = _images[0].find(handle);
+		if (alphaMask && color != _images[0].end() && color->second.streamed &&
+			color->second.signature == entry.signature) {
+			const auto& source = color->second;
+			Image mask;
+			mask.signature = entry.signature;
+			mask.streamed = true;
+			mask.width = source.width;
+			mask.height = source.height;
+			mask.format = DXGI_FORMAT_R8_UNORM;
+			mask.bytes.resize(static_cast<std::size_t>(mask.width) * mask.height);
+			for (std::size_t i = 0; i < mask.bytes.size(); ++i) {
+				const auto* bgra = source.bytes.data() + i * 4;
+				mask.bytes[i] = static_cast<std::uint8_t>(
+					((static_cast<unsigned>(bgra[0]) + bgra[1] + bgra[2]) / 3) * bgra[3] / 255);
+			}
+			mask.levels = {{0, mask.width, mask.bytes.size()}};
+			remember(handle, true, std::move(mask));
+			return variants.at(handle);
+		}
 		if (isPcx(entry)) {
 			stagePcxVariant(handle, entry, alphaMask);
 			return variants.at(handle);
@@ -575,6 +649,9 @@ void EngineBitmaps::install(screen& target)
 	target.gf_bm_init = [](bitmap_slot*) {};
 	target.gf_bm_create = [](bitmap_slot*) {};
 	target.gf_bm_data = [this](int handle, bitmap* data) { return data && stage(handle, *data); };
+	target.gf_update_texture = [this](int handle, int bpp, const ubyte* data, int width, int height) {
+		updateTexture(handle, bpp, data, width, height);
+	};
 	target.gf_bm_make_render_target = [this](int handle, int* width, int* height, int* bpp, int* levels, int flags) {
 		return makeTarget(handle, width, height, bpp, levels, flags);
 	};

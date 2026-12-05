@@ -3,6 +3,7 @@
 
 #include "bmpman/bmpman.h"
 #include "graphics/grinternal.h"
+#include "graphics/paths/PathRenderer.h"
 #include "graphics/util/primitives.h"
 #include "render/batching.h"
 
@@ -52,6 +53,8 @@ constexpr AuditedVariant SceneCopy{StockShader::SceneCopy, "scene copy"};
 constexpr AuditedVariant Gamma{StockShader::Gamma, "SDR gamma"};
 constexpr AuditedVariant BatchedSprites{StockShader::BatchedSprites, "batched color sprites"};
 constexpr AuditedVariant RocketUI{StockShader::RocketUI, "Rocket UI"};
+constexpr AuditedVariant NanoVG{StockShader::NanoVG, "NanoVG edge anti-alias"};
+constexpr AuditedVariant MovieYuv{StockShader::MovieYuv, "movie YUV"};
 constexpr AuditedVariant DirectLens{StockShader::AlcubierreDirect, "private Alcubierre direct lens"};
 
 bool hasAuditedPair(StockShader shader)
@@ -72,7 +75,7 @@ void requireAuditedPack(bool directLens)
 				variant.name);
 		}
 	};
-	for (const auto variant : {DefaultMaterial, ToneMap, SceneCopy, Gamma, BatchedSprites, RocketUI}) {
+	for (const auto variant : {DefaultMaterial, ToneMap, SceneCopy, Gamma, BatchedSprites, RocketUI, NanoVG, MovieYuv}) {
 		require(variant);
 	}
 	for (const auto& variant : ForwardVariants) {
@@ -98,6 +101,10 @@ std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool 
 		return flags == 0 ? std::optional{BatchedSprites.shader} : std::nullopt;
 	case SDR_TYPE_ROCKET_UI:
 		return flags == 0 ? std::optional{RocketUI.shader} : std::nullopt;
+	case SDR_TYPE_NANOVG:
+		return flags == SDR_FLAG_NANOVG_EDGE_AA ? std::optional{NanoVG.shader} : std::nullopt;
+	case SDR_TYPE_VIDEO_PROCESS:
+		return flags == 0 ? std::optional{MovieYuv.shader} : std::nullopt;
 	case SDR_TYPE_EFFECT_DISTORTION:
 		return directLens && flags == SDR_FLAG_DISTORT_ALCUBIERRE ?
 			std::optional{DirectLens.shader} : std::nullopt;
@@ -326,6 +333,8 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		throw std::logic_error("Could not register the D3D12 development main viewport");
 	}
 	bool initializingBitmaps = false;
+	bool initializedUniforms = false;
+	bool initializingPaths = false;
 	try {
 		gr_screen.gf_set_clip = setClip;
 		gr_screen.gf_reset_clip = resetClip;
@@ -338,8 +347,24 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		initializingBitmaps = true;
 		bm_init();
 		installSharedGeometryHooks();
+		initializeDevelopmentUniforms();
+		initializedUniforms = true;
+		if (paths::PathRenderer::instance()) {
+			throw std::logic_error("Private DX12 startup cannot replace a live path renderer");
+		}
+		initializingPaths = true;
+		if (!paths::PathRenderer::init() || !paths::PathRenderer::instance() ||
+			!paths::PathRenderer::instance()->ready()) {
+			throw std::runtime_error("Private DX12 startup could not start the stock path renderer");
+		}
 		batching_begin_private_renderer();
 	} catch (...) {
+		if (initializingPaths) {
+			paths::PathRenderer::shutdown();
+		}
+		if (initializedUniforms) {
+			releaseDevelopmentUniforms();
+		}
 		releaseSharedGeometryHooks();
 		if (initializingBitmaps) {
 			bm_close();
@@ -360,6 +385,8 @@ EngineStartup::~EngineStartup()
 		// The bridge still drains the graphics queue during destruction.
 	}
 	batching_end_private_renderer();
+	paths::PathRenderer::shutdown();
+	releaseDevelopmentUniforms();
 	releaseSharedGeometryHooks();
 	// bm_close still needs the renderer's live free-data callbacks.
 	bm_close();

@@ -59,6 +59,8 @@ def stock_stages(root):
             yield "stock-copy_world-array", vertex, pixel, flags + ("COPY_ARRAY",)
         elif kind == "MSAA_RESOLVE":
             flags = ("SAMPLES_4",)
+        elif kind == "NANOVG":
+            flags = ("EDGE_AA",)
         yield "stock-" + kind.lower(), vertex, pixel, flags
 
 
@@ -68,6 +70,7 @@ PRESENTATION_STAGES = (
     ("scene-gamma", "post-v.sdr", "gamma-correct-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("batched-sprites-color", "batched-v.sdr", "batched-f.sdr", ("FSO_D3D12_BATCHED_COLOR",)),
     ("alcubierre-direct", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS")),
+    ("stock-video-yuv", "video-v.sdr", "video-f.sdr", ("FSO_D3D12_VIDEO_YUV",)),
 )
 
 def expand(root, name, flags, stack=()):
@@ -368,6 +371,34 @@ def verify_rocket_ui(info, dump, actual, signature, fragment):
         if inputs != {"texcoord0": ("xy", "float"), "texcoord1": ("xyzw", "float"), "texcoord2": ("xy", "float")}:
             raise RuntimeError(f"Unexpected D3D12 Rocket UI vertex inputs: {inputs}")
 
+def verify_ui_media(group, info, dump, actual, signature, fragment):
+    if group == "stock-nanovg":
+        binding, block_size = 2, 188
+        offsets = (0, 48, 96, 112, 128, 136, 144, 152, 156, 160, 164, 168, 172, 176, 184)
+        texture_count = 1
+    else:
+        binding, block_size = (4, 64) if fragment else (1, 128)
+        offsets = (0, 16) if fragment else (0, 64)
+        texture_count = 3
+    required = {("b", binding, 2): 1}
+    if fragment:
+        required.update({("t", 32, 1): texture_count, ("s", 32, 1): texture_count})
+        textures = info.get("textures", [])
+        if len(textures) != 1 or (textures[0]["set"], textures[0]["binding"], textures[0]["type"]) != (1, 1, "sampler2DArray"):
+            raise RuntimeError(f"{group} does not use the expected stock image planes")
+    blocks = info.get("ubos", [])
+    if (actual != required or len(blocks) != 1
+            or (blocks[0]["set"], blocks[0]["binding"], blocks[0]["block_size"]) != (2, binding, block_size)):
+        raise RuntimeError(f"{group} bindings disagree with the native ABI")
+    members = info["types"][blocks[0]["type"]]["members"]
+    section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    rows = re.findall(r"(?m)^;\s*.*?\b_\d+_m(\d+)(?:\[\d+\])?;[; ]*; Offset:\s*(\d+)", section)
+    if (tuple(m["offset"] for m in members) != offsets
+            or {int(i): int(offset) for i, offset in rows} != dict(enumerate(offsets))):
+        raise RuntimeError(f"{group} constant offsets disagree with the native ABI")
+    if not fragment and set(signature["in"]) != {"texcoord0", "texcoord2"}:
+        raise RuntimeError(f"{group} does not use the stock position and UV lanes")
+
 def dxil_signatures(dump):
     # Read the first signature tables (not the later PSV interpolation tables).
     block = dump.split("; Pipeline Runtime Information:",1)[0]
@@ -470,6 +501,8 @@ def main():
                 signature = dxil_signatures(dump)
                 if group == "stock-rocket_ui":
                     verify_rocket_ui(reflection, dump, actual, signature, fragment=name == "f")
+                if group in ("stock-nanovg", "stock-video-yuv"):
+                    verify_ui_media(group, reflection, dump, actual, signature, fragment=name == "f")
                 if group == "batched-sprites-color":
                     verify_batched_sprites(reflection, dump, signature, fragment=name == "f")
                 if group == "alcubierre-direct":

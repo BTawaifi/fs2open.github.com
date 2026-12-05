@@ -74,7 +74,7 @@ SwapChain::Checkpoint ViewportRenderer::synchronizationPoint()
 	return _swapChain ? _swapChain->checkpoint() : SwapChain::Checkpoint{};
 }
 
-bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback)
+bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback, std::array<UINT, 2> pixelAt)
 {
 	if (!_active) {
 		throw std::logic_error("Cannot present before acquiring the D3D12 drawable");
@@ -91,7 +91,7 @@ bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback
 		viewport._uploads.finish(true);
 		viewport._sceneInitialized |= viewport._sceneTouched;
 		viewport._sceneTouched = false;
-	}, this);
+	}, this, pixelAt);
 }
 
 void ViewportRenderer::discardFrame()

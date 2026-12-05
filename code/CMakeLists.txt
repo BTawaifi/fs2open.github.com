@@ -60,11 +60,15 @@ if(FSO_BUILD_D3D12_DEVELOPMENT)
 		graphics/directx12/engine_batched_sprites.h
 		graphics/directx12/engine_rocket_ui.cpp
 		graphics/directx12/engine_rocket_ui.h
+		graphics/directx12/engine_nanovg.cpp
+		graphics/directx12/engine_nanovg.h
+		graphics/directx12/engine_movies.cpp
+		graphics/directx12/engine_movies.h
 	)
 	target_link_libraries(code PRIVATE d3d12 dxgi d3dcompiler user32)
 	set_source_files_properties(graphics/directx12/device.cpp graphics/directx12/viewport.cpp graphics/directx12/frame_upload.cpp graphics/directx12/solid_draw.cpp graphics/directx12/texture_upload.cpp graphics/directx12/frame_descriptors.cpp graphics/directx12/scene_targets.cpp graphics/directx12/composition_target.cpp
 		graphics/directx12/buffer_store.cpp graphics/directx12/engine_buffer_hooks.cpp graphics/directx12/geometry.cpp graphics/directx12/shader_layout.cpp graphics/directx12/default_material_pass.cpp graphics/directx12/engine_bitmaps.cpp graphics/directx12/engine_primitives.cpp graphics/directx12/engine_uniforms.cpp graphics/directx12/forward_model.cpp graphics/directx12/engine_forward_models.cpp graphics/directx12/fullscreen_pass.cpp graphics/directx12/engine_frame_bridge.cpp graphics/directx12/engine_startup.cpp
-		graphics/directx12/engine_direct_lens.cpp graphics/directx12/engine_batched_sprites.cpp graphics/directx12/engine_rocket_ui.cpp
+		graphics/directx12/engine_direct_lens.cpp graphics/directx12/engine_batched_sprites.cpp graphics/directx12/engine_rocket_ui.cpp graphics/directx12/engine_nanovg.cpp graphics/directx12/engine_movies.cpp
 		PROPERTIES COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;NOMINMAX")
 endif()
 

@@ -59,7 +59,7 @@ public:
 	bool beginFrame(Recording& recording);
 	using Submission = void (*)(void* context) noexcept;
 	bool submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback = nullptr,
-		Submission onSubmit = nullptr, void* context = nullptr);
+		Submission onSubmit = nullptr, void* context = nullptr, std::array<UINT, 2> pixelAt = {});
 	void discardFrame();
 
 	// A graphics-queue checkpoint. Requesting one while a frame is being
@@ -118,7 +118,8 @@ private:
 	void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
 	void prepareReadback();
 	void checkDevice(HRESULT result, const char* operation) const;
-	bool submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context);
+	bool submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
+		std::array<UINT, 2> pixelAt);
 
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	Microsoft::WRL::ComPtr<ID3D12CommandQueue> _queue;

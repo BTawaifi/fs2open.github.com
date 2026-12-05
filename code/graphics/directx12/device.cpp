@@ -404,9 +404,10 @@ void SwapChain::discardFrame()
 	_failed = false;
 }
 
-bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context)
+bool SwapChain::submitFrame(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
+	std::array<UINT, 2> pixelAt)
 {
-	return submit(syncInterval, readback, onSubmit, context);
+	return submit(syncInterval, readback, onSubmit, context, pixelAt);
 }
 
 bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::uint8_t, 4>* readback)
@@ -416,13 +417,17 @@ bool SwapChain::renderClear(const std::array<float, 4>& color, std::array<std::u
 		return false;
 	}
 	recording.commands->ClearRenderTargetView(recording.rtv, color.data(), 0, nullptr);
-	return submit(1, readback, nullptr, nullptr);
+	return submit(1, readback, nullptr, nullptr, {});
 }
 
-bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context)
+bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback, Submission onSubmit, void* context,
+	std::array<UINT, 2> pixelAt)
 {
 	if (!_recording || _failed || syncInterval > 4) {
 		throw std::logic_error("Cannot submit a D3D12 frame in the current state");
+	}
+	if (readback && (pixelAt[0] >= _width || pixelAt[1] >= _height)) {
+		throw std::out_of_range("D3D12 readback pixel is outside the drawable");
 	}
 	_failed = true;
 	auto& frame = _frames[_recordingIndex];
@@ -438,7 +443,7 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 		dest.pResource = _readback.Get();
 		dest.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 		dest.PlacedFootprint.Footprint = {Format, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
-		const D3D12_BOX region{0, 0, 0, 1, 1, 1};
+		const D3D12_BOX region{pixelAt[0], pixelAt[1], 0, pixelAt[0] + 1, pixelAt[1] + 1, 1};
 		_commands->CopyTextureRegion(&dest, 0, 0, 0, &source, &region);
 		transition(frame.target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
 	} else {

@@ -8,7 +8,13 @@ layout(location = 0) out vec4 fragOut0;
 #ifdef VULKAN
 layout(location = 0) in vec4 fragTexCoord;
 
+#ifdef FSO_D3D12_VIDEO_YUV
+// The stock YUV conversion only reads three planes. Keep the native root
+// table at exactly three resources without changing the Vulkan interface.
+layout(set = 1, binding = 1) uniform sampler2DArray textures[3];
+#else
 layout(set = 1, binding = 1) uniform sampler2DArray textures[16];
+#endif
 #define ytex textures[0]
 #define utex textures[1]
 #define vtex textures[2]

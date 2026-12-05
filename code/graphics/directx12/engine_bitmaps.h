@@ -41,6 +41,7 @@ private:
 	struct Image {
 		unsigned signature = 0;
 		std::uint64_t revision = 0;
+		bool streamed = false;
 		UINT width = 0, height = 0;
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		std::vector<std::uint8_t> bytes;
@@ -60,6 +61,7 @@ private:
 		UINT width, height;
 	};
 	int makeTarget(int handle, int* width, int* height, int* bpp, int* levels, int flags);
+	void updateTexture(int handle, int bpp, const std::uint8_t* data, int width, int height);
 	bool remember(int handle, bool alphaMask, Image image);
 	void stageMask(int handle, const bitmap& data);
 	void stagePcxVariant(int handle, const bitmap_entry& entry, bool alphaMask);

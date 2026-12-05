@@ -28,6 +28,8 @@ enum class StockShader {
 	ForwardLitGlowFog,
 	ForwardLitGlowHdrFog,
 	RocketUI,
+	NanoVG,
+	MovieYuv,
 };
 
 struct StockShaderPair {

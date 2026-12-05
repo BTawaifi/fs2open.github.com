@@ -83,6 +83,8 @@ namespace directx12 {
 // Private bridge to the same screen sizing/color initialization used by gr_init.
 // The returned action restores the previous screen after renderer teardown.
 std::function<void()> initializeDevelopmentScreen(int width, int height, int depth, float centerAspectRatio);
+void initializeDevelopmentUniforms();
+void releaseDevelopmentUniforms() noexcept;
 
 // Missing non-optional desktop bootstrap/frame hooks. An empty list is
 // necessary, not sufficient; backend services and behavior must be verified

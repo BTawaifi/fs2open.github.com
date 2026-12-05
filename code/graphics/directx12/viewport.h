@@ -25,7 +25,7 @@ public:
 	bool beginFrame(SwapChain::Recording& recording);
 	SwapChain::Checkpoint synchronizationPoint();
 	// Optional top-left pixel readback waits for the submitted frame.
-	bool present(bool vsync, std::array<std::uint8_t, 4>* readback = nullptr);
+	bool present(bool vsync, std::array<std::uint8_t, 4>* readback = nullptr, std::array<UINT, 2> pixelAt = {});
 	void discardFrame();
 	void drawSolid(const SolidDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);
 	void drawBitmap(const TextureUpload& texture, UINT layer, const BitmapDraw::Vertex* vertices, UINT count, SolidDraw::Clip clip);

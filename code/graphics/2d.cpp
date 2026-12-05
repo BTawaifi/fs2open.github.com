@@ -4120,6 +4120,19 @@ void gr_uniform_buffer_managers_init()
 	UniformBufferManager.reset(new graphics::util::UniformBufferManager());
 }
 
+void graphics::directx12::initializeDevelopmentUniforms()
+{
+	if (UniformBufferManager) {
+		throw std::logic_error("Private DX12 startup cannot replace a live shared uniform manager");
+	}
+	gr_uniform_buffer_managers_init();
+}
+
+void graphics::directx12::releaseDevelopmentUniforms() noexcept
+{
+	UniformBufferManager.reset();
+}
+
 static void uniform_buffer_managers_deinit()
 {
 	if (gr_screen.mode == GraphicsAPI::Stub) {

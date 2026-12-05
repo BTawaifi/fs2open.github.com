@@ -1,6 +1,8 @@
 #include "engine_frame_bridge.h"
 #include "engine_batched_sprites.h"
 #include "engine_direct_lens.h"
+#include "engine_movies.h"
+#include "engine_nanovg.h"
 #include "engine_rocket_ui.h"
 #include "shader_pack.h"
 
@@ -61,6 +63,8 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		[this](bool needsDepthStencil) { return primitiveTarget(needsDepthStencil); });
 	_batchedSprites = std::make_unique<EngineBatchedSprites>(device, _primitives->buffers(), _primitives->bitmaps());
 	_rocketUI = std::make_unique<EngineRocketUI>(device, _primitives->buffers(), _primitives->bitmaps());
+	_nanoVG = std::make_unique<EngineNanoVG>(device, _primitives->buffers(), _primitives->uniforms(), _primitives->bitmaps());
+	_movies = std::make_unique<EngineMovies>(device, _primitives->buffers(), _primitives->bitmaps());
 	_models = std::make_unique<EngineForwardModels>(device, _primitives->buffers(), _primitives->uniforms(),
 		_primitives->bitmaps(), modelShader(StockShader::ForwardDiffuse), modelShader(StockShader::ForwardDiffuseHdr),
 		modelShader(StockShader::ForwardLit), modelShader(StockShader::ForwardLitHdr),
@@ -118,11 +122,14 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_bm_free_data);
 	remember(_dispatch.gf_bm_make_render_target);
 	remember(_dispatch.gf_bm_set_render_target);
+	remember(_dispatch.gf_update_texture);
 	remember(_dispatch.gf_push_debug_group);
 	remember(_dispatch.gf_pop_debug_group);
 	remember(_dispatch.gf_render_primitives);
 	remember(_dispatch.gf_render_primitives_batched);
 	remember(_dispatch.gf_render_rocket_primitives);
+	remember(_dispatch.gf_render_nanovg);
+	remember(_dispatch.gf_render_movie);
 	remember(_dispatch.gf_render_model);
 	remember(_dispatch.gf_render_primitives_distortion);
 	remember(_dispatch.gf_setup_frame);
@@ -187,6 +194,33 @@ void EngineFrameBridge::install()
 			const auto height = _bitmapTarget ? _bitmapTarget->height : draw->recording.height;
 			_rocketUI->draw(*draw, *material, type, *layout, count, vertices, indices, _dispatch.max_w,
 				_dispatch.max_h, width, height, _primitives->colorWritesEnabled(), stencil);
+		}
+	};
+	_dispatch.gf_render_nanovg = [this](nanovg_material* material, primitive_type type, vertex_layout* layout,
+		int first, int count, gr_buffer_handle buffer) {
+		if (!count) {
+			return;
+		}
+		if (!material || !layout || _bitmapTarget) {
+			throw std::invalid_argument("D3D12 NanoVG requires a material, layout and onscreen target");
+		}
+		// The NanoVG uniform block carries its own scissor.
+		if (const auto draw = primitiveTarget(material->is_stencil_enabled(), true)) {
+			_nanoVG->draw(*draw, *material, type, *layout, first, count, buffer, draw->recording.width,
+				draw->recording.height, _primitives->colorWritesEnabled());
+		}
+	};
+	_dispatch.gf_render_movie = [this](movie_material* material, primitive_type type, vertex_layout* layout,
+		int count, gr_buffer_handle buffer, std::size_t offset) {
+		if (!count) {
+			return;
+		}
+		if (!material || !layout || _bitmapTarget || _primitives->stencilMode() != GR_STENCIL_NONE) {
+			throw std::invalid_argument("D3D12 movie draw requires stock onscreen, non-stencil state");
+		}
+		if (const auto draw = primitiveTarget(false)) {
+			_movies->draw(*draw, *material, type, *layout, count, buffer, offset, _dispatch.max_w, _dispatch.max_h,
+				draw->recording.width, draw->recording.height, _primitives->colorWritesEnabled());
 		}
 	};
 	_dispatch.gf_sync_fence = [this]() -> gr_sync {
@@ -387,7 +421,7 @@ void EngineFrameBridge::beginComposition()
 	_phase = Phase::Composition;
 }
 
-bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback)
+bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback, std::array<UINT, 2> pixelAt)
 {
 	try {
 		if (_phase == Phase::Scene || _bitmapTarget) {
@@ -403,7 +437,7 @@ bool EngineFrameBridge::flip(std::array<std::uint8_t, 4>* readback)
 		const float gamma = _options.gamma ? _options.gamma() : Gr_gamma;
 		const bool vsync = _options.vsync ? _options.vsync() : !Cmdline_no_vsync;
 		_viewport.endComposition(gamma);
-		const bool presented = _viewport.present(vsync, readback);
+		const bool presented = _viewport.present(vsync, readback, pixelAt);
 		resetFrame();
 		return presented;
 	} catch (...) {
@@ -582,7 +616,7 @@ void EngineFrameBridge::clearDepth(int enable)
 	// yet. Queue the clear with its original clip and use the chosen target.
 }
 
-std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget(bool needsDepthStencil)
+std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget(bool needsDepthStencil, bool useFullTarget)
 {
 	if (!acquire()) {
 		return std::nullopt;
@@ -590,8 +624,9 @@ std::optional<EnginePrimitives::DrawFrame> EngineFrameBridge::primitiveTarget(bo
 	const auto& frame = *_viewport.activeFrame();
 	const auto width = _bitmapTarget ? _bitmapTarget->width : frame.width;
 	const auto height = _bitmapTarget ? _bitmapTarget->height : frame.height;
-	const auto area = clip(width, height);
-	const auto vp = drawViewport(width, height);
+	const auto area = useFullTarget ? D3D12_RECT{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)}
+		: clip(width, height);
+	const auto vp = useFullTarget ? std::optional<D3D12_VIEWPORT>{fullViewport(width, height)} : drawViewport(width, height);
 	if (!nonempty(area) || !vp) {
 		return std::nullopt;
 	}

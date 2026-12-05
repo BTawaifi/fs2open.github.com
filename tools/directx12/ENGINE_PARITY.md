@@ -182,3 +182,18 @@ the linked fixture checks initial snapshot, far lens, refresh, then near
 lens via the real queue. The desktop dispatch audit reports null required
 hooks, not full capabilities. Complete UI, movies, remaining model passes,
 runtime restart verification and actual game startup are still gates.
+
+Private startup now owns the stock shared uniform manager and path
+renderer. The native NanoVG adapter uses the stock edge-AA shaders and
+software scissor, with native stencil for concave fills; RTT and animated
+NanoVG textures are still gated. The native movie path draws stock YUV420
+planes from owned streamed bitmap revisions. Recorded draws retain
+older texture revisions through the frame fence, including same-list
+replacement; file-backed texture streams remain unsupported. The linked
+fixture checks the real path renderer and two movie color revisions.
+
+The linked direct-lens fixture also compares a stationary on-axis lens
+sampling a frozen red HDR snapshot against a blue no-lens control at
+the interior pixel. This can detect a no-op or unbound scene source
+once run. It is not a moving-field optics comparison. These added
+linked fixtures have not run on Windows at this checkpoint.
