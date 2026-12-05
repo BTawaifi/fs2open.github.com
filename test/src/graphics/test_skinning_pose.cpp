@@ -68,7 +68,7 @@ TEST(SkinningPose, ReusesScratchAcrossReversedAndSmallerHierarchies)
 	set_chain(small, 2);
 
 	matrix4 root;
-	const vec3d shift{{{2.0f, 3.0f, 4.0f}}};
+	vec3d shift{{{2.0f, 3.0f, 4.0f}}};
 	vm_matrix4_set_transform(&root, &vmd_identity_matrix, &shift);
 	const auto deep_palette = model_build_skin_matrices(&deep, nullptr, root, SCALE_IDENTITY_VECTOR);
 	const auto small_palette = model_build_skin_matrices(&small, nullptr, root, SCALE_IDENTITY_VECTOR);
