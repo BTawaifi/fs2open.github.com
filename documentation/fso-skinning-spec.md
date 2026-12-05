@@ -33,6 +33,8 @@ Lua exposes `submodel_instance:checkHullMeshOverlap(other)` for two distinct aut
 
 Use validated SKIN models with real `$collide_invisible` proxy submodels. Each proxy must have closed, consistently wound, shared-index geometry within the query limits (512 triangles and 2,048 points per proxy). Concave solids and holes are supported through triangulated or convex planar faces. Open or malformed geometry, non-convex individual polygon faces, disabled proxies and expired handles are rejected rather than approximated. The query is read-only and is not intended to run unbounded on every physics pair.
 
+For an artist-authored shape, use the optional [OBJ proxy authoring utility](../tools/skin-proxy-authoring/AUTHORING.md) to attach a triangulated mesh to a named bone in a SKIN POF. It uses the local SKIN-enabled POF Tools library; it does not change the existing glTF importer or its generated box proxies. The supplied mesh stays rigid in bone-local space even where the visible skin bends.
+
 This does not simulate articulated bodies. Callers choose which pairs to query, including whether to skip adjacent joints. The API does not apply forces or damage, run a contact solver, or sweep between poses. Normal in-game ray and projectile collision still use the authored proxy faces; normal ship-to-ship physics retains its existing hull/core approximation.
 
 ## Renderer acceptance test
