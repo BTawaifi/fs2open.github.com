@@ -56,6 +56,7 @@ bool ViewportRenderer::beginFrame(SwapChain::Recording& recording)
 			// Resize has drained submissions that could reference the old scene.
 			_scene.reset();
 			_composition.reset();
+			_compositionInitialized = false;
 			_sceneInitialized = false;
 		}
 	}
@@ -92,6 +93,7 @@ bool ViewportRenderer::present(bool vsync, std::array<std::uint8_t, 4>* readback
 		viewport._uploads.finish(true);
 		viewport._sceneInitialized |= viewport._sceneTouched;
 		viewport._sceneTouched = false;
+		viewport._compositionInitialized |= viewport._compositionEncoded;
 	}, this, pixelAt, screenshot);
 }
 
@@ -172,6 +174,40 @@ std::optional<SceneTargets::SampledColor> ViewportRenderer::sampledLensSnapshot(
 std::optional<SceneTargets::SampledColor> ViewportRenderer::sampledEffectSnapshot() const
 {
 	return _active && _sceneOpen ? _scene->sampledEffectSnapshot(_active->commands) : std::nullopt;
+}
+
+SceneTargets::SampledColor ViewportRenderer::beginParticleDepth()
+{
+	if (!_active || !_sceneOpen) {
+		throw std::logic_error("D3D12 soft particles require an active scene");
+	}
+	return _scene->beginParticleDepth(_active->commands);
+}
+
+void ViewportRenderer::endParticleDepth()
+{
+	_scene->endParticleDepth(_active->commands);
+}
+
+std::unique_ptr<SavedFrame> ViewportRenderer::captureSavedComposition()
+{
+	if (!_active || !_composition || _sceneOpen || (!_compositionOpen && !_compositionInitialized)) {
+		return nullptr;
+	}
+	return _composition->captureSaved(_active->commands, _uploads);
+}
+
+bool ViewportRenderer::restoreSavedComposition(const SavedFrame& saved, const FullscreenPass& copy)
+{
+	if (!_active || !_compositionOpen) {
+		return false;
+	}
+	const auto source = saved.source(_uploads);
+	if (!source) {
+		return false;
+	}
+	copy.draw(_active->commands, _descriptors, _uploads, _composition->writable(_active->commands), *source);
+	return true;
 }
 
 void ViewportRenderer::captureEffectSnapshot(bool wantLens, bool lensRefresh)

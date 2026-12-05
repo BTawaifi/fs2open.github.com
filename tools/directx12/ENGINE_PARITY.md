@@ -212,3 +212,20 @@ on explicit request. Native readback supports a full top-down RGBA8
 buffer with D3D row padding stripped, and it does not add a readback
 or CPU wait to routine present calls. This does not implement the
 offscreen icon/readback, HDR or scripting blob paths.
+
+The private renderer can save a GPU-native pre-gamma composition and
+restore it for pause/pop-up backgrounds without recapturing a swap
+buffer, applying gamma twice, or waiting on the CPU. Discarded capture
+tokens are dropped and restored images stay alive until submission.
+Stock soft particle triangle/strip draws can sample native forward
+scene depth in a scoped read pass with its writable DSV unbound.
+Deferred-depth particles, point sprites, motion and filtered layers
+remain gated.
+
+A non-MSAA G-buffer resource seam separates five writable targets from
+lighting input views and an independent composite image, then resumes
+forward drawing with scene depth preserved. It has an opt-in copy
+fixture, not a native deferred light resolve or gameplay callback yet.
+Bounded legacy DDS reading can stage a native six-face cube and
+authored mips. DX10/multiple cubes and generated mips are not covered,
+and native lens cube sampling remains separate work.

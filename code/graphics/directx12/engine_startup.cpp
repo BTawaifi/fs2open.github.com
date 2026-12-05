@@ -57,6 +57,7 @@ constexpr AuditedVariant NanoVG{StockShader::NanoVG, "NanoVG edge anti-alias"};
 constexpr AuditedVariant MovieYuv{StockShader::MovieYuv, "movie YUV"};
 constexpr AuditedVariant DirectLens{StockShader::AlcubierreDirect, "private Alcubierre direct lens"};
 constexpr AuditedVariant OrdinaryDistortion{StockShader::OrdinaryDistortion, "private ordinary distortion"};
+constexpr AuditedVariant SoftParticle{StockShader::SoftParticle, "private soft particle"};
 
 bool hasAuditedPair(StockShader shader)
 {
@@ -68,7 +69,7 @@ bool hasAuditedPair(StockShader shader)
 	return valid(pair.vertex) && valid(pair.pixel);
 }
 
-void requireAuditedPack(bool directLens, bool ordinaryDistortion)
+void requireAuditedPack(bool directLens, bool ordinaryDistortion, bool softParticles)
 {
 	const auto require = [](const AuditedVariant& variant) {
 		if (!hasAuditedPair(variant.shader)) {
@@ -87,6 +88,9 @@ void requireAuditedPack(bool directLens, bool ordinaryDistortion)
 	}
 	if (ordinaryDistortion) {
 		require(OrdinaryDistortion);
+	}
+	if (softParticles) {
+		require(SoftParticle);
 	}
 }
 
@@ -320,7 +324,7 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	}
 	const bool directLens = options.directLens;
 	const bool ordinaryDistortion = options.ordinaryDistortion;
-	requireAuditedPack(directLens, ordinaryDistortion);
+	requireAuditedPack(directLens, ordinaryDistortion, options.softParticles);
 	_viewport = platform.createDirect3D12DevelopmentViewport(props);
 	if (!_viewport || !_viewport->toSDLWindow()) {
 		throw std::runtime_error("Could not create a Windows D3D12 development viewport");

@@ -144,6 +144,43 @@ void validateScenePresentation(const dx::Device& device, HWND window, const std:
 	}
 
 	if (embedded) {
+		// Exercise independent G-buffer read and composite write, then
+		// restore the scene for forward work. No claim of a light shader.
+		{
+			const auto shader = dx::embeddedStockShader(dx::StockShader::SceneCopy);
+			dx::FullscreenPass lightingCopy(device.gpu.Get(), dx::SceneTargets::colorFormat(dx::SceneTargets::Color::Scene),
+				0, shader.vertex, shader.pixel);
+			if (!chain.beginFrame(frame)) {
+				throw std::runtime_error("Failed to acquire D3D12 deferred fixture");
+			}
+			upload.begin(frame.slot);
+			descriptors.begin(frame.slot);
+			scene.beginGeometry(frame.commands, true);
+			scene.beginDeferredGeometry(frame.commands, true);
+			const auto gbuffer = scene.deferredGeometryViews(frame.commands);
+			constexpr float green[4]{0, 0.25f, 0, 1};
+			frame.commands->ClearRenderTargetView(gbuffer.colors[1], green, 0, nullptr);
+			const auto lighting = scene.beginDeferredLighting(frame.commands);
+			lightingCopy.draw(frame.commands, descriptors, upload,
+				{lighting.composite, lighting.output, lighting.width, lighting.height},
+				{lighting.colors[1].image, lighting.colors[1].view});
+			scene.finishDeferredLighting(frame.commands);
+			if (!scene.sceneGeometryViews(frame.commands).depth.ptr) {
+				throw std::runtime_error("D3D12 deferred resolve did not restore the scene depth");
+			}
+			scene.endGeometry(frame.commands);
+			const auto resolved = scene.sampledColor(dx::SceneTargets::Color::Scene);
+			pass.draw(frame.commands, descriptors, upload, {frame.color, frame.rtv, frame.width, frame.height},
+				{resolved.image, resolved.view}, &constants);
+			descriptors.seal();
+			const auto drawn = chain.submitFrame(1, &pixel,
+				[](void* context) noexcept { static_cast<dx::FrameUpload*>(context)->finish(true); }, &upload);
+			if (!drawn || pixel[0] || std::abs(static_cast<int>(pixel[1]) - ExpectedRed) > 1 ||
+				pixel[2] || pixel[3] != 255) {
+				throw std::runtime_error("D3D12 deferred resolve did not return the composite color");
+			}
+		}
+
 		// A later lens refresh must not replace the ordinary distortion input.
 		// Sample the generated smallest lens mip instead of just checking SRV flags.
 		for (const bool readLens : {false, true}) {

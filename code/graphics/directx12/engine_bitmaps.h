@@ -20,6 +20,7 @@ public:
 	// Stock batches use the base bitmap key with a per-vertex slice.
 	UINT arrayLayerCount(int handle) const;
 	const TextureUpload& resolveArray(int handle, const SwapChain::Recording& frame, FrameUpload& upload);
+	const TextureUpload& resolveCube(int handle, const SwapChain::Recording& frame, FrameUpload& upload);
 	bool stage(int handle, const bitmap& data);
 
 	struct RenderTarget {
@@ -66,6 +67,7 @@ private:
 	void stageMask(int handle, const bitmap& data);
 	void stagePcxVariant(int handle, const bitmap_entry& entry, bool alphaMask);
 	Image& decodedImage(int handle, bool alphaMask);
+	Image decodeCube(const bitmap_entry& entry);
 	const TextureUpload& uploadImage(Image& image, const SwapChain::Recording& frame, FrameUpload& upload);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	// Alpha mask and color interpretations must not alias the same native
@@ -74,6 +76,7 @@ private:
 	Image _white;
 	std::uint64_t _nextRevision = 1;
 	std::unordered_map<int, ImageArray> _arrays;
+	std::unordered_map<int, Image> _cubes;
 	std::unordered_map<int, std::shared_ptr<TargetImage>> _targets;
 	// Keep a released-but-current target alive until its write state is closed.
 	std::shared_ptr<TargetImage> _activeTarget;

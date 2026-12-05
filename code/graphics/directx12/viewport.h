@@ -44,6 +44,10 @@ public:
 	std::optional<SceneTargets::SampledColor> sampledLensSnapshot() const;
 	std::optional<SceneTargets::SampledColor> sampledEffectSnapshot() const;
 	void captureEffectSnapshot(bool wantLens = false, bool lensRefresh = false);
+	SceneTargets::SampledColor beginParticleDepth();
+	void endParticleDepth();
+	std::unique_ptr<SavedFrame> captureSavedComposition();
+	bool restoreSavedComposition(const SavedFrame& saved, const FullscreenPass& copy);
 	// Tone-map/copy into the active composition before HUD drawing. The
 	// caller must keep the supplied pass alive through frame retirement.
 	void compositeScene(const FullscreenPass& pass, const void* constants);
@@ -67,6 +71,7 @@ private:
 	std::optional<SwapChain::Recording> _active;
 	bool _compositionOpen = false;
 	bool _compositionEncoded = false;
+	bool _compositionInitialized = false;
 	bool _sceneOpen = false;
 	bool _sceneTouched = false;
 	bool _sceneInitialized = false;

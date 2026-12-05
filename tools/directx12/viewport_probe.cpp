@@ -504,6 +504,7 @@ void runFrameBridge()
 		options.directLens = true;
 		options.ordinaryDistortion = true;
 		options.imgui = true;
+		options.softParticles = true;
 		options.gamma = [] { return 1.0f; };
 		Pixel green{0, 255, 0, 255}, blue{255, 0, 0, 255}, translucentBlue{255, 0, 0, 128}; // BGRA
 		auto startup = dx::EngineStartup::bootstrapGameWindow(std::make_unique<SDLGraphicsOperations>(), props, options,
@@ -547,6 +548,17 @@ void runFrameBridge()
 		require(bridge.flip(&pixel), "Stock menu frame did not present through the bridge");
 		require(dispatch.gf_sync_wait(pendingFence, 0), "The readback-completed frame fence did not resolve");
 		dispatch.gf_sync_delete(pendingFence);
+		checkPixel(pixel, {255, 0, 0, 255});
+
+		// Pause and popup can capture the previous on-screen composition
+		// before there is a newly opened draw target.
+		const int saved = dispatch.gf_save_screen();
+		require(saved >= 0 && dispatch.gf_save_screen() == -1, "Stock screen save did not reject nested capture");
+		dispatch.gf_set_clear_color(0, 255, 0);
+		dispatch.gf_clear();
+		dispatch.gf_restore_screen(saved);
+		dispatch.gf_free_screen(saved); // Native source still in use by this list.
+		require(bridge.flip(&pixel), "Stock screen restore did not present");
 		checkPixel(pixel, {255, 0, 0, 255});
 
 		{
@@ -757,6 +769,44 @@ void runFrameBridge()
 		dispatch.gf_scene_texture_end();
 		require(bridge.flip(&pixel), "Native ordinary distortion fixture did not present");
 		checkPixel(pixel, {0, 0, 255, 255});
+
+		{
+			struct RestoreDrawDistance {
+				float nearZ = Min_draw_distance, farZ = Max_draw_distance;
+				~RestoreDrawDistance() { Min_draw_distance = nearZ; Max_draw_distance = farZ; }
+			} restoreDistances;
+			Min_draw_distance = 1;
+			Max_draw_distance = 1000;
+			struct ParticleVertex { float xyz[3]; std::uint8_t rgba[4]; float uv[4]; float radius; };
+			const ParticleVertex vertices[] = {
+				{{-1,1,0}, {255,255,255,255}, {0.5f,0.5f,0,1}, 0.05f},
+				{{0,1,0}, {255,255,255,255}, {0.5f,0.5f,0,1}, 0.05f},
+				{{-1,0,0}, {255,255,255,255}, {0.5f,0.5f,0,1}, 0.05f},
+			};
+			vertex_layout layout;
+			layout.add_vertex_component(vertex_format_data::POSITION3, sizeof(ParticleVertex), offsetof(ParticleVertex, xyz));
+			layout.add_vertex_component(vertex_format_data::COLOR4, sizeof(ParticleVertex), offsetof(ParticleVertex, rgba));
+			layout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(ParticleVertex), offsetof(ParticleVertex, uv));
+			layout.add_vertex_component(vertex_format_data::RADIUS, sizeof(ParticleVertex), offsetof(ParticleVertex, radius));
+			const auto buffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+			dispatch.gf_update_buffer_data(buffer, sizeof(vertices), vertices);
+			particle_material particle;
+			material_set_unlit_volume(&particle, greenBitmap, false);
+			particle.set_blend_mode(ALPHA_BLEND_ALPHA_BLEND_ALPHA);
+			for (const bool occluded : {false, true}) {
+				dispatch.gf_scene_texture_begin();
+				dispatch.gf_set_clear_color(0, 0, 255);
+				dispatch.gf_clear();
+				if (occluded) {
+					drawStockModel(dispatch, blueBitmap, false, -0.9f);
+				}
+				dispatch.gf_render_primitives_particle(&particle, PRIM_TYPE_TRIS, &layout, 0, 3, buffer);
+				dispatch.gf_scene_texture_end();
+				require(bridge.flip(&pixel), "Native soft particle fixture did not present");
+				checkPixel(pixel, occluded ? Pixel{0, 0, 255, 255} : Pixel{0, 255, 0, 255});
+			}
+			dispatch.gf_delete_buffer(buffer);
+		}
 
 		// Exercise the opt-in production pass-0 shader and its stock
 		// geometry/descriptor path without claiming an optical pixel test.

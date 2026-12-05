@@ -3,6 +3,7 @@
 #include "graphics/2d.h"
 #include "bmpman/bmpman.h"
 #include "bmpman/bm_internal.h"
+#include "cfile/cfile.h"
 #include "graphics/util/pixel_swizzle.h"
 #include "pcxutils/pcxutils.h"
 
@@ -401,6 +402,147 @@ const TextureUpload& EngineBitmaps::resolve(int handle, bool alphaMask, const Sw
 	return uploadImage(decodedImage(handle, alphaMask), frame, upload);
 }
 
+EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
+{
+	struct CloseFile {
+		void operator()(CFILE* file) const { if (file) cfclose(file); }
+	};
+	// Single-open read: stock DDS locks reopen the file after bmpman has
+	// chosen an allocation. Do not trust that earlier extent on a loose file.
+	std::unique_ptr<CFILE, CloseFile> file(cfopen(entry.filename, "rb", entry.dir_type));
+	std::array<std::uint8_t, 128> header{};
+	if (!file || cfread(header.data(), 1, static_cast<int>(header.size()), file.get()) != static_cast<int>(header.size())) {
+		throw std::runtime_error("Could not read the native D3D12 cube DDS header");
+	}
+	const auto u32 = [&header](std::size_t offset) {
+		return static_cast<UINT>(header[offset]) | (static_cast<UINT>(header[offset + 1]) << 8) |
+			(static_cast<UINT>(header[offset + 2]) << 16) | (static_cast<UINT>(header[offset + 3]) << 24);
+	};
+	const auto width = u32(16), height = u32(12), flags = u32(8), caps2 = u32(112);
+	const auto mips = std::max(1u, u32(28));
+	constexpr UINT CubeAndAllFaces = 0xfe00;
+	if (u32(0) != 0x20534444 || u32(4) != 124 || u32(76) != 32 || caps2 != CubeAndAllFaces ||
+		(flags & 0x800000) || u32(24) > 1 || !width || width != height ||
+		width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || width != static_cast<UINT>(entry.bm.w) ||
+		height != static_cast<UINT>(entry.bm.h) || mips != static_cast<UINT>(std::max(1, entry.num_mipmaps))) {
+		throw std::invalid_argument("D3D12 cube requires one complete square legacy DDS with unchanged metadata");
+	}
+	UINT maxMips = 1;
+	for (auto extent = width; extent > 1; extent >>= 1) {
+		++maxMips;
+	}
+	if (mips > maxMips) {
+		throw std::invalid_argument("Invalid mip count for native D3D12 cube DDS");
+	}
+	const auto pixelFlags = u32(80);
+	UINT blockBytes = 0, channels = 0;
+	bool opaque = false;
+	DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	if (pixelFlags & 4) { // DDPF_FOURCC
+		switch (u32(84)) {
+		case 0x31545844: format = DXGI_FORMAT_BC1_UNORM; blockBytes = 8; break; // DXT1
+		case 0x33545844: format = DXGI_FORMAT_BC2_UNORM; blockBytes = 16; break; // DXT3
+		case 0x35545844: format = DXGI_FORMAT_BC3_UNORM; blockBytes = 16; break; // DXT5
+		default: throw std::invalid_argument("Unsupported compressed format for native D3D12 cube DDS");
+		}
+		if (width < 4 || width % 4) {
+			throw std::invalid_argument("D3D12 compressed cube DDS requires block-aligned base dimensions");
+		}
+	} else {
+		const auto bpp = u32(88), alpha = u32(104);
+		if (!(pixelFlags & 0x40) || (bpp != 24 && bpp != 32) || u32(92) != 0xff0000 ||
+			u32(96) != 0x00ff00 || u32(100) != 0x0000ff ||
+			(alpha && (bpp != 32 || alpha != 0xff000000)) ||
+			(bool(pixelFlags & 1) != bool(alpha))) {
+			throw std::invalid_argument("D3D12 uncompressed cube DDS requires legacy BGR(A) channels");
+		}
+		channels = bpp / 8;
+		opaque = !alpha;
+		if ((flags & 8) && u32(20) != width * channels) {
+			throw std::invalid_argument("D3D12 cube DDS does not yet support padded pixel rows");
+		}
+	}
+	const auto fileLength = cfilelength(file.get());
+	if (fileLength < static_cast<int>(header.size())) {
+		throw std::runtime_error("D3D12 cube DDS does not contain a complete header");
+	}
+	const auto limit = static_cast<std::size_t>(fileLength);
+	std::size_t fileBytes = header.size(), nativeBytes = 0;
+	Image image;
+	image.signature = entry.signature;
+	image.width = width;
+	image.height = height;
+	image.format = format;
+	// Both DDS and D3D subresources are face-major, then mip-major:
+	// +X, -X, +Y, -Y, +Z, -Z. Keep each mip's exact texel/block footprint.
+	for (UINT face = 0; face < 6; ++face) {
+		for (UINT mip = 0; mip < mips; ++mip) {
+			const auto extent = std::max(1u, width >> mip);
+			const auto rowPitch = blockBytes ? ((extent + 3u) / 4u) * blockBytes : extent * 4u;
+			const auto rows = blockBytes ? ((extent + 3u) / 4u) : extent;
+			const auto size = static_cast<std::size_t>(rowPitch) * rows;
+			const auto fileSize = blockBytes ? size : static_cast<std::size_t>(extent) * extent * channels;
+			if (fileSize > limit - fileBytes || size > std::numeric_limits<std::size_t>::max() - nativeBytes) {
+				throw std::runtime_error("D3D12 cube DDS subresource exceeds the file or native allocation");
+			}
+			fileBytes += fileSize;
+			image.levels.push_back({nativeBytes, rowPitch, size});
+			nativeBytes += size;
+		}
+	}
+	if (fileBytes != limit) {
+		throw std::runtime_error("D3D12 cube DDS payload does not match all declared faces and mips");
+	}
+	image.bytes.resize(nativeBytes);
+	std::vector<std::uint8_t> bgr;
+	for (std::size_t i = 0; i < image.levels.size(); ++i) {
+		const auto& level = image.levels[i];
+		auto* destination = image.bytes.data() + level.offset;
+		const auto size = static_cast<int>(channels == 3 ? level.size / 4 * 3 : level.size);
+		if (channels == 3) {
+			bgr.resize(static_cast<std::size_t>(size));
+		}
+		if (cfread(channels == 3 ? bgr.data() : destination, 1, size, file.get()) != size) {
+			throw std::runtime_error("Truncated native D3D12 cube DDS subresource");
+		}
+		if (channels == 3) {
+			graphics::util::expand_BGR_to_BGRA(bgr.data(), destination, level.size / 4);
+		} else if (channels == 4 && opaque) {
+			for (std::size_t alpha = 3; alpha < level.size; alpha += 4) {
+				destination[alpha] = 255;
+			}
+		}
+	}
+	return image;
+}
+
+const TextureUpload& EngineBitmaps::resolveCube(int handle, const SwapChain::Recording& frame, FrameUpload& upload)
+{
+	const auto* slot = handle >= 0 && bm_is_valid(handle) ? bm_get_slot(handle, true) : nullptr;
+	if (!slot || slot->entry.type != BM_TYPE_DDS || !isCubemap(slot->entry.comp_type)) {
+		throw std::invalid_argument("D3D12 cube sampling requires a live file-backed DDS cubemap");
+	}
+	auto found = _cubes.find(handle);
+	if (found == _cubes.end() || found->second.signature != slot->entry.signature) {
+		found = _cubes.insert_or_assign(handle, decodeCube(slot->entry)).first;
+	}
+	auto& image = found->second;
+	if (!image.native) {
+		image.native = std::make_unique<TextureUpload>(_device.Get(), image.width, image.height, 6,
+			static_cast<UINT16>(image.levels.size() / 6), image.format, false, true);
+	}
+	upload.retain(image.native->resource());
+	if (!image.native->available(upload)) {
+		std::vector<TextureUpload::Source> sources;
+		sources.reserve(image.levels.size());
+		for (const auto& level : image.levels) {
+			sources.push_back({image.bytes.data() + level.offset, level.pitch, level.size});
+		}
+		image.native->recordUpload(frame.commands, upload, sources.data(), static_cast<UINT>(sources.size()));
+	}
+	return *image.native;
+}
+
 EngineBitmaps::Image& EngineBitmaps::decodedImage(int handle, bool alphaMask)
 {
 	const auto* slot = bm_get_slot(handle, true);
@@ -712,6 +854,7 @@ void EngineBitmaps::install(screen& target)
 			// Shared bitmap-manager animations call this once per slot.
 			if (slot->entry.type != BM_TYPE_NONE) {
 				_targets.erase(slot->entry.handle);
+				_cubes.erase(slot->entry.handle);
 				if (canArray(slot->entry)) {
 					_arrays.erase(slot->entry.info.ani.first_frame);
 				}

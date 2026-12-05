@@ -49,10 +49,11 @@ void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* image, D3D12_RE
 } // namespace
 
 TextureUpload::TextureUpload(ID3D12Device* device, UINT width, UINT height, UINT16 layers, UINT16 levels, DXGI_FORMAT format,
-	bool renderTarget)
-	: _device(device)
+	bool renderTarget, bool cube)
+	: _device(device), _cube(cube)
 {
 	if (!device || !width || !height || !layers || !levels ||
+		(cube && (renderTarget || layers != 6 || width != height)) ||
 		(renderTarget ? (layers != 1 || levels != 1 ||
 			(format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT &&
 				format != DXGI_FORMAT_R32G32B32A32_FLOAT)) : !supported(format))) {
@@ -62,6 +63,7 @@ TextureUpload::TextureUpload(ID3D12Device* device, UINT width, UINT height, UINT
 	check(_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport, sizeof(formatSupport)),
 		"Query D3D12 bitmap format support");
 	const auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+		(cube ? D3D12_FORMAT_SUPPORT1_TEXTURECUBE : D3D12_FORMAT_SUPPORT1_NONE) |
 		(renderTarget ? D3D12_FORMAT_SUPPORT1_RENDER_TARGET : D3D12_FORMAT_SUPPORT1_NONE);
 	if ((formatSupport.Support1 & required) != required) {
 		throw HResultError(DXGI_ERROR_UNSUPPORTED, "Use D3D12 bitmap format as a sampled texture");
@@ -93,6 +95,19 @@ TextureUpload::TextureUpload(ID3D12Device* device, UINT width, UINT height, UINT
 		check(_device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(_rtvHeap.GetAddressOf())), "Create D3D12 bitmap RTV heap");
 		_device->CreateRenderTargetView(_texture.Get(), nullptr, _rtvHeap->GetCPUDescriptorHandleForHeapStart());
 	}
+}
+
+void TextureUpload::createCubeView(D3D12_CPU_DESCRIPTOR_HANDLE destination) const
+{
+	if (!_cube || !destination.ptr) {
+		throw std::invalid_argument("D3D12 cube sampling requires a native cube texture and SRV slot");
+	}
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	view.Format = _desc.Format;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	view.TextureCube.MipLevels = _desc.MipLevels;
+	_device->CreateShaderResourceView(_texture.Get(), &view, destination);
 }
 
 void TextureUpload::recordUpload(ID3D12GraphicsCommandList* list, FrameUpload& upload, const Source* sources, UINT count)

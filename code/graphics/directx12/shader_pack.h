@@ -31,6 +31,7 @@ enum class StockShader {
 	NanoVG,
 	MovieYuv,
 	OrdinaryDistortion,
+	SoftParticle,
 };
 
 struct StockShaderPair {

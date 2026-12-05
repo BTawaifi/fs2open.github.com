@@ -7,7 +7,35 @@ constexpr std::array<float, 4> Clear{0, 0, 0, 1};
 constexpr auto Sample = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 constexpr auto Write = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+{
+	D3D12_RESOURCE_BARRIER result{};
+	result.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	result.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+	return result;
+}
+
+D3D12_SHADER_RESOURCE_VIEW_DESC compositionView()
+{
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	view.Format = CompositionTarget::Format;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	view.Texture2D.MipLevels = 1;
+	return view;
+}
+
 } // namespace
+
+std::optional<FullscreenPass::Source> SavedFrame::source(FrameUpload& upload) const
+{
+	if (!_ticket || (_ticket->state != FrameUpload::SubmissionState::Submitted && !upload.owns(_ticket))) {
+		return std::nullopt;
+	}
+	// Logical screen free or replacement does not release in-flight GPU work.
+	upload.retain(_image.Get());
+	return FullscreenPass::Source{_image.Get(), compositionView()};
+}
 
 CompositionTarget::CompositionTarget(ID3D12Device* device, UINT width, UINT height)
 	: _device(device), _width(width), _height(height)
@@ -121,18 +149,51 @@ D3D12_CPU_DESCRIPTOR_HANDLE CompositionTarget::activeDepth() const noexcept
 		: D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
+std::unique_ptr<SavedFrame> CompositionTarget::captureSaved(ID3D12GraphicsCommandList* list, FrameUpload& upload) const
+{
+	if (!list || (_active && _active != list)) {
+		throw std::logic_error("D3D12 cannot save composition from a different recording");
+	}
+	auto snapshot = std::unique_ptr<SavedFrame>(new SavedFrame);
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+	auto image = _image->GetDesc();
+	image.Flags = D3D12_RESOURCE_FLAG_NONE;
+	check(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_COPY_DEST,
+		nullptr, IID_PPV_ARGS(snapshot->_image.GetAddressOf())), "Allocate D3D12 saved composition");
+	// Allocate and pin both images before recording barriers. The source
+	// layout returns to its original state on both ordered paths.
+	snapshot->_ticket = upload.ticket();
+	upload.retain(snapshot->_image.Get());
+	upload.retain(_image.Get());
+	const auto sourceState = _active ? Write : Sample;
+	if (_active) {
+		list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+	}
+	const auto read = transition(_image.Get(), sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	list->ResourceBarrier(1, &read);
+	list->CopyResource(snapshot->_image.Get(), _image.Get());
+	const D3D12_RESOURCE_BARRIER copied[]{
+		transition(snapshot->_image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, Sample),
+		transition(_image.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState),
+	};
+	list->ResourceBarrier(2, copied);
+	if (_active) {
+		const auto color = _heap->GetCPUDescriptorHandleForHeapStart();
+		const auto depth = activeDepth();
+		list->OMSetRenderTargets(1, &color, FALSE, depth.ptr ? &depth : nullptr);
+	}
+	return snapshot;
+}
+
 FullscreenPass::Source CompositionTarget::end(ID3D12GraphicsCommandList* list)
 {
 	writable(list);
 	list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
 	barrier(list, Write, Sample);
 	_active = nullptr;
-	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-	view.Format = Format;
-	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	view.Texture2D.MipLevels = 1;
-	return {_image.Get(), view};
+	return {_image.Get(), compositionView()};
 }
 
 } // namespace graphics::directx12

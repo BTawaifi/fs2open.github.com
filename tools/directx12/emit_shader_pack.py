@@ -27,6 +27,7 @@ FAMILIES = {
     "NanoVG": "stock-nanovg",
     "MovieYuv": "stock-video-yuv",
     "OrdinaryDistortion": "distortion-ordinary",
+    "SoftParticle": "stock-particle-soft",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"

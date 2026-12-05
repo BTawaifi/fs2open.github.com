@@ -16,6 +16,7 @@ class EngineNanoVG;
 class EngineMovies;
 class EngineOrdinaryDistortion;
 class EngineImGui;
+class EngineParticles;
 
 // Private development bridge for the game's shared draw dispatch. This is
 // deliberately not a selectable renderer. The screen and SDL_Window must
@@ -50,6 +51,7 @@ public:
 		bool directLens = false;
 		bool ordinaryDistortion = false;
 		bool imgui = false;
+		bool softParticles = false;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -104,6 +106,9 @@ private:
 	std::unique_ptr<EngineDirectLens> _directLens;
 	std::unique_ptr<EngineOrdinaryDistortion> _ordinaryDistortion;
 	std::unique_ptr<EngineImGui> _imgui;
+	std::unique_ptr<EngineParticles> _particles;
+	std::unique_ptr<SavedFrame> _savedComposition;
+	int _savedCompositionId = 0;
 	std::unique_ptr<FullscreenPass> _copy, _tone;
 	std::unordered_map<gr_sync, std::unique_ptr<SwapChain::Checkpoint>> _syncs;
 	// Destroy/drain the viewport before freeing PSOs and buffer/bitmap owners.

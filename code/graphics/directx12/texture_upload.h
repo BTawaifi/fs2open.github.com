@@ -17,7 +17,7 @@ public:
 	};
 
 	TextureUpload(ID3D12Device* device, UINT width, UINT height, UINT16 layers, UINT16 levels, DXGI_FORMAT format,
-		bool renderTarget = false);
+		bool renderTarget = false, bool cube = false);
 	TextureUpload(const TextureUpload&) = delete;
 	TextureUpload& operator=(const TextureUpload&) = delete;
 
@@ -33,6 +33,7 @@ public:
 	void abandonRendering() noexcept { _rendering = nullptr; }
 	void prepareSampling(ID3D12GraphicsCommandList* list, FrameUpload& upload);
 	void createArrayView(D3D12_CPU_DESCRIPTOR_HANDLE destination) const;
+	void createCubeView(D3D12_CPU_DESCRIPTOR_HANDLE destination) const;
 
 	ID3D12Resource* resource() const noexcept { return _texture.Get(); }
 	bool available(const FrameUpload& upload) const noexcept;
@@ -44,6 +45,7 @@ private:
 	D3D12_RESOURCE_DESC _desc{};
 	std::shared_ptr<const FrameUpload::Ticket> _lastUpload;
 	bool _previouslySubmitted = false;
+	bool _cube = false;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> _rtvHeap;
 	ID3D12GraphicsCommandList* _rendering = nullptr;
 };

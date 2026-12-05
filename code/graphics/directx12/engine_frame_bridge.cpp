@@ -5,6 +5,7 @@
 #include "engine_movies.h"
 #include "engine_nanovg.h"
 #include "engine_ordinary_distortion.h"
+#include "engine_particles.h"
 #include "engine_rocket_ui.h"
 #include "shader_pack.h"
 
@@ -83,6 +84,9 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 	if (_options.imgui) {
 		_imgui = std::make_unique<EngineImGui>(_viewport.device(), window);
 	}
+	if (_options.softParticles) {
+		_particles = std::make_unique<EngineParticles>(device, _primitives->buffers(), _primitives->bitmaps());
+	}
 	const auto copy = requireShader(StockShader::SceneCopy);
 	const auto tone = requireShader(StockShader::ToneMap);
 	_copy = std::make_unique<FullscreenPass>(device, CompositionTarget::Format, 0, copy.vertex, copy.pixel);
@@ -143,6 +147,10 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_render_movie);
 	remember(_dispatch.gf_render_model);
 	remember(_dispatch.gf_render_primitives_distortion);
+	remember(_dispatch.gf_render_primitives_particle);
+	remember(_dispatch.gf_save_screen);
+	remember(_dispatch.gf_restore_screen);
+	remember(_dispatch.gf_free_screen);
 	remember(_dispatch.gf_imgui_new_frame);
 	remember(_dispatch.gf_imgui_render_draw_data);
 	remember(_dispatch.gf_setup_frame);
@@ -254,6 +262,47 @@ void EngineFrameBridge::install()
 	_dispatch.gf_pop_debug_group = [] {};
 	_dispatch.gf_setup_frame = [this] { setupFrame(); };
 	_dispatch.gf_flip = [this] { flip(); };
+	_dispatch.gf_save_screen = [this] {
+		if (_savedComposition && _savedComposition->discarded()) {
+			_savedComposition.reset();
+		}
+		if (_savedComposition || _phase == Phase::Scene || _bitmapTarget || !acquire()) {
+			return -1;
+		}
+		if (_phase == Phase::Ready && !_clears.empty()) {
+			beginComposition();
+		}
+		_savedComposition = _viewport.captureSavedComposition();
+		if (!_savedComposition) {
+			return -1;
+		}
+		_savedCompositionId = _savedCompositionId == INT_MAX ? 1 : _savedCompositionId + 1;
+		return _savedCompositionId;
+	};
+	_dispatch.gf_restore_screen = [this](int id) {
+		if (_phase == Phase::Scene || _bitmapTarget || (id >= 0 && _savedComposition && id != _savedCompositionId)) {
+			throw std::logic_error("D3D12 screen restore requires a matching onscreen composition");
+		}
+		gr_reset_clip();
+		if (!_savedComposition) {
+			clearColor();
+			return;
+		}
+		if (!acquire()) {
+			return;
+		}
+		if (_phase == Phase::Ready) {
+			beginComposition();
+		}
+		if (!_viewport.restoreSavedComposition(*_savedComposition, *_copy)) {
+			clearColor();
+		}
+	};
+	_dispatch.gf_free_screen = [this](int id) {
+		if (_savedComposition && (id < 0 || id == _savedCompositionId)) {
+			_savedComposition.reset();
+		}
+	};
 	_dispatch.gf_print_screen = [this](const char* name) {
 		if (!name || !*name || name[0] == '.' || std::string_view(name).find_first_of("/\\:") != std::string_view::npos) {
 			throw std::invalid_argument("D3D12 screenshot requires a plain filename");
@@ -313,6 +362,32 @@ void EngineFrameBridge::install()
 				beginComposition();
 			}
 			_imgui->draw(_viewport.activeComposition().value(), _viewport.synchronizationPoint());
+		};
+	}
+	if (_particles) {
+		_dispatch.gf_render_primitives_particle = [this](particle_material* material, primitive_type type, vertex_layout* layout,
+			int first, int count, gr_buffer_handle buffer) {
+			if (!count || _skipped) {
+				return;
+			}
+			const std::array<int, 4> full{0, 0, _dispatch.max_w, _dispatch.max_h};
+			if (!material || !layout || _phase != Phase::Scene || _bitmapTarget ||
+				(_viewportRegion && *_viewportRegion != full) ||
+				_primitives->stencilMode() != GR_STENCIL_NONE || !_primitives->colorWritesEnabled()) {
+				throw std::logic_error("D3D12 soft particle draw requires a full active scene");
+			}
+			const auto views = _viewport.activeSceneGeometry().value();
+			const auto sampled = _viewport.beginParticleDepth();
+			try {
+				_particles->draw(*_viewport.activeFrame(), _viewport.transientUpload(), _viewport.transientDescriptors(),
+					views, clip(views.width, views.height),
+					_options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL, _sceneTone.has_value(),
+					sampled, *material, type, *layout, first, count, buffer);
+			} catch (...) {
+				_viewport.endParticleDepth();
+				throw;
+			}
+			_viewport.endParticleDepth();
 		};
 	}
 	_dispatch.gf_clear = [this] { clearColor(); };
@@ -530,6 +605,9 @@ void EngineFrameBridge::discardFrame()
 	_bitmapTarget.reset();
 	resetFrame();
 	_viewport.discardFrame();
+	if (_savedComposition && _savedComposition->discarded()) {
+		_savedComposition.reset();
+	}
 	if (restoreError) {
 		std::rethrow_exception(restoreError);
 	}

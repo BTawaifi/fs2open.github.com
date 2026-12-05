@@ -72,6 +72,7 @@ PRESENTATION_STAGES = (
     ("alcubierre-direct", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS")),
     ("stock-video-yuv", "video-v.sdr", "video-f.sdr", ("FSO_D3D12_VIDEO_YUV",)),
     ("distortion-ordinary", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FSO_D3D12_ORDINARY_DISTORTION",)),
+    ("stock-particle-soft", "effect-v.sdr", "effect-f.sdr", ("FSO_D3D12_PARTICLE_COLOR",)),
 )
 
 def expand(root, name, flags, stack=()):
@@ -415,6 +416,21 @@ def verify_ordinary_distortion(info, actual, signature, fragment):
     if not fragment and set(signature["in"]) != {"texcoord0", "texcoord1", "texcoord2"}:
         raise RuntimeError("Ordinary distortion requires stock position, color and UV lanes")
 
+def verify_soft_particle(info, actual, signature, fragment):
+    required = {("b", 0 if fragment else 1, 2): 1}
+    if fragment:
+        required.update({(kind, slot, 1): 1 for kind in ("s", "t") for slot in (32, 128)})
+    blocks = info.get("ubos", [])
+    if (actual != required or len(blocks) != 1 or
+            (blocks[0]["set"], blocks[0]["binding"], blocks[0]["block_size"]) !=
+            (2, 0 if fragment else 1, 28 if fragment else 128)):
+        raise RuntimeError("Soft particle resources disagree with the native ABI")
+    members = info["types"][blocks[0]["type"]]["members"]
+    if tuple(m["offset"] for m in members) != ((0, 4, 8, 12, 16, 20, 24) if fragment else (0, 64)):
+        raise RuntimeError("Soft particle constant offsets disagree with native ABI")
+    if not fragment and set(signature["in"]) != {"texcoord0", "texcoord1", "texcoord2", "texcoord6"}:
+        raise RuntimeError("Soft particles require stock position, color, UV and radius")
+
 def dxil_signatures(dump):
     # Read the first signature tables (not the later PSV interpolation tables).
     block = dump.split("; Pipeline Runtime Information:",1)[0]
@@ -521,6 +537,8 @@ def main():
                     verify_ui_media(group, reflection, dump, actual, signature, fragment=name == "f")
                 if group == "distortion-ordinary":
                     verify_ordinary_distortion(reflection, actual, signature, fragment=name == "f")
+                if group == "stock-particle-soft":
+                    verify_soft_particle(reflection, actual, signature, fragment=name == "f")
                 if group == "batched-sprites-color":
                     verify_batched_sprites(reflection, dump, signature, fragment=name == "f")
                 if group == "alcubierre-direct":

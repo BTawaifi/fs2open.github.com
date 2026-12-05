@@ -17,6 +17,7 @@ class SceneTargets {
 public:
 	enum class Color : UINT { Scene, Position, Normal, Specular, Emissive, Composite, Count };
 	static constexpr UINT ColorCount = static_cast<UINT>(Color::Count);
+	static constexpr UINT DeferredOutputCount = static_cast<UINT>(Color::Composite);
 	static constexpr DXGI_FORMAT DepthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 
 	SceneTargets(ID3D12Device* device, UINT width, UINT height);
@@ -29,7 +30,7 @@ public:
 	// End with balanced transitions; sampled depth/color are now available.
 	void endGeometry(ID3D12GraphicsCommandList* list);
 	// Only if the calling command list was discarded and never submitted.
-	void abandonGeometry() noexcept { _active = nullptr; _effectReady = _lensReady = false; }
+	void abandonGeometry() noexcept;
 
 	struct WritableViews {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -42,6 +43,29 @@ public:
 		ID3D12Resource* image;
 		D3D12_SHADER_RESOURCE_VIEW_DESC view;
 	};
+	// Soft particles read depth in their pixel shader with no DSV bound.
+	// Close this scope before resuming geometry/depth writes.
+	SampledColor beginParticleDepth(ID3D12GraphicsCommandList* list);
+	void endParticleDepth(ID3D12GraphicsCommandList* list);
+	struct DeferredGeometryViews {
+		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, DeferredOutputCount> colors;
+		D3D12_CPU_DESCRIPTOR_HANDLE depth;
+		UINT width, height;
+	};
+	struct DeferredLightingViews {
+		std::array<SampledColor, DeferredOutputCount> colors;
+		SampledColor depth;
+		ID3D12Resource* composite;
+		D3D12_CPU_DESCRIPTOR_HANDLE output;
+		UINT width, height;
+	};
+	// Non-MSAA resource seam for an actual MRT draw and lighting pass. The
+	// caller must supply stock G-buffer PSOs and light draws; this does not
+	// declare the renderer's deferred-lighting path available.
+	void beginDeferredGeometry(ID3D12GraphicsCommandList* list, bool clearNonColor);
+	DeferredGeometryViews deferredGeometryViews(ID3D12GraphicsCommandList* list) const;
+	DeferredLightingViews beginDeferredLighting(ID3D12GraphicsCommandList* list);
+	void finishDeferredLighting(ID3D12GraphicsCommandList* list);
 	// Capture the current HDR scene mid-pass, without clearing or changing
 	// other attachments. All captures and reads use the active recording.
 	void captureEffectSnapshot(ID3D12GraphicsCommandList* list);
@@ -59,7 +83,11 @@ public:
 	UINT height() const noexcept { return _height; }
 
 private:
+	enum class Phase { Forward, DeferredGeometry, DeferredLighting };
 	struct LensSnapshot;
+	SampledColor describeColor(Color color) const;
+	SampledColor describeDepth() const;
+	void requirePhase(ID3D12GraphicsCommandList* list, Phase phase) const;
 	void requireActiveSnapshotList(ID3D12GraphicsCommandList* list) const;
 	void restoreGeometryTargets(ID3D12GraphicsCommandList* list) const noexcept;
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
@@ -71,9 +99,12 @@ private:
 	std::array<D3D12_CPU_DESCRIPTOR_HANDLE, ColorCount> _colorHandles{};
 	D3D12_CPU_DESCRIPTOR_HANDLE _depthHandle{};
 	ID3D12GraphicsCommandList* _active = nullptr;
+	Phase _phase = Phase::Forward;
+	bool _deferredFinished = false;
 	bool _effectReady = false;
 	bool _lensReady = false;
 	bool _lensAttempted = false;
+	bool _particleDepthReading = false;
 	UINT _width, _height;
 };
 
