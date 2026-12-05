@@ -4,6 +4,7 @@
 #include "graphics/directx12/solid_draw.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -58,9 +59,13 @@ void validateScenePresentation(const dx::Device& device, HWND window, const std:
 	dx::SceneTargets scene(device.gpu.Get(), 8, 6);
 	dx::FrameUpload upload(device.gpu.Get());
 	dx::FrameDescriptors descriptors(device.gpu.Get());
+	dx::requireStockShaderSupport(device.gpu.Get());
+	std::fputs("Checking stock tone mapping to SDR\n", stderr);
 	dx::FullscreenPass pass(device.gpu.Get(), dx::SwapChain::Format, sizeof(ToneMapping), tone.vertex, tone.pixel);
 	dx::CompositionTarget composition(device.gpu.Get(), 16, 12);
+	std::fputs("Checking stock gamma to SDR\n", stderr);
 	dx::FullscreenPass gammaPass(device.gpu.Get(), dx::SwapChain::Format, 16, gamma.vertex, gamma.pixel);
+	std::fputs("Checking stock tone mapping to FP16\n", stderr);
 	dx::FullscreenPass compositionPass(device.gpu.Get(), dx::CompositionTarget::Format, sizeof(ToneMapping),
 		tone.vertex, tone.pixel);
 	dx::SolidDraw overlay(device.gpu.Get(), dx::CompositionTarget::Format);

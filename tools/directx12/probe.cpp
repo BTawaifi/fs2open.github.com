@@ -66,7 +66,7 @@ void checkClear(dx::SwapChain& chain, const std::array<float, 4>& color, const s
 	}
 }
 
-void checkDebugQueue(ID3D12InfoQueue* diagnostics)
+void checkDebugQueue(ID3D12InfoQueue* diagnostics, bool fail = true)
 {
 	if (diagnostics) {
 		bool hasErrors = false;
@@ -84,7 +84,7 @@ void checkDebugQueue(ID3D12InfoQueue* diagnostics)
 			::operator delete(entry);
 			dx::check(hr, "Read D3D12 debug message");
 		}
-		if (hasErrors || diagnostics->GetNumMessagesDiscardedByMessageCountLimit()) {
+		if (fail && (hasErrors || diagnostics->GetNumMessagesDiscardedByMessageCountLimit())) {
 			throw std::runtime_error("D3D12 debug queue contained errors or dropped messages");
 		}
 	}
@@ -128,6 +128,7 @@ int main(int argc, char* argv[])
 {
 	bool warp = false;
 	bool debug = false;
+	bool optionalDebug = false;
 	bool hdr10Surface = false;
 	bool embeddedModel = false;
 	bool embeddedPresentation = false;
@@ -138,6 +139,8 @@ int main(int argc, char* argv[])
 			warp = true;
 		} else if (std::strcmp(argv[i], "--debug") == 0) {
 			debug = true;
+		} else if (std::strcmp(argv[i], "--debug-if-available") == 0) {
+			optionalDebug = true;
 		} else if (std::strcmp(argv[i], "--hdr10-surface") == 0) {
 			hdr10Surface = true;
 		} else if (std::strcmp(argv[i], "--lens") == 0 && i + 1 < argc) {
@@ -165,7 +168,7 @@ int main(int argc, char* argv[])
 		} else if (std::strcmp(argv[i], "--presentation") == 0 && i + 1 < argc) {
 			presentation = argv[++i];
 		} else {
-			std::fprintf(stderr, "Usage: fso_dx12_probe [--hdr10-surface [--debug]] or [--warp] [--debug] [--lens shader-directory] [--model shader-directory | --embedded-model] [--presentation shader-directory | --embedded-presentation]\n");
+			std::fprintf(stderr, "Usage: fso_dx12_probe [--hdr10-surface [--debug]] or [--warp] [--debug | --debug-if-available] [--lens shader-directory] [--model shader-directory | --embedded-model] [--presentation shader-directory | --embedded-presentation]\n");
 			std::fputs("  or: fso_dx12_probe --msaa-shaders directory [--warp] [--debug]\n", stderr);
 			std::fputs("  or: fso_dx12_probe --smaa-shaders directory [--warp] [--debug] [--smaa-preset name] [--smaa-reference file] [--smaa-capture file]\n", stderr);
 			return 2;
@@ -193,10 +196,17 @@ int main(int argc, char* argv[])
 		return 2;
 	}
 
+	Microsoft::WRL::ComPtr<ID3D12InfoQueue> diagnostics;
 	try {
+		if (optionalDebug && !debug) {
+			Microsoft::WRL::ComPtr<ID3D12Debug> layer;
+			Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+			debug = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(layer.GetAddressOf()))) &&
+				SUCCEEDED(CreateDXGIFactory2(DXGI_CREATE_FACTORY_DEBUG, IID_PPV_ARGS(factory.GetAddressOf())));
+			std::puts(debug ? "Using D3D12 debug layer" : "Optional D3D12 debug layer unavailable");
+		}
 		if (!smaa.empty() || !msaa.empty()) {
 			const auto device = dx::Device::create(warp, debug);
-			Microsoft::WRL::ComPtr<ID3D12InfoQueue> diagnostics;
 			if (debug) {
 				dx::check(device.gpu.As(&diagnostics), "Read offscreen D3D12 AA debug queue");
 			}
@@ -225,7 +235,6 @@ int main(int argc, char* argv[])
 		pumpMessages();
 
 		const auto device = dx::Device::create(warp, debug);
-		Microsoft::WRL::ComPtr<ID3D12InfoQueue> diagnostics;
 		if (debug) {
 			dx::check(device.gpu.As(&diagnostics), "Read D3D12 debug queue");
 		}
@@ -557,6 +566,11 @@ int main(int argc, char* argv[])
 		return 0;
 	} catch (const std::exception& ex) {
 		std::fprintf(stderr, "FAIL: %s\n", ex.what());
+		try {
+			checkDebugQueue(diagnostics.Get(), false);
+		} catch (const std::exception& debugError) {
+			std::fprintf(stderr, "D3D12 diagnostics: %s\n", debugError.what());
+		}
 		return 1;
 	}
 }
