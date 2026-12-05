@@ -34,6 +34,7 @@
 #include "ship/ship.h"
 #include "ship/shipfx.h"
 #include "ship/shiphit.h"
+#include "ship/shiphit_sparks.h"
 
 
 #define COLLIDE_DEBUG
@@ -1637,11 +1638,17 @@ int collide_prop_ship(obj_pair* pair)
 	ship* shipp = &Ships[ship_objp->instance];
 	dist = vm_vec_dist(&prop_objp->pos, &ship_objp->pos);
 
-	if (dist < prop_objp->radius + ship_objp->radius) {
+	extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
+	bool animated_ship = false;
+	// Only a heavy ship contributes its polygon model. A light ship remains a core sphere.
+	const bool ship_is_heavy = !(prop_objp->radius > ship_objp->radius);
+	const float ship_collision_radius = ship_is_heavy ? obj_get_collision_radius(ship_objp, &animated_ship) : ship_objp->radius;
+	// The articulated extent is a cull bound, not a change of physical roles below.
+	if (dist < prop_objp->radius + ship_collision_radius) {
 		int		hit;
 
 		object* heavy_obj, * light_obj;
-		if (prop_objp->radius > ship_objp->radius) {
+		if (!ship_is_heavy) {
 			heavy_obj = prop_objp;
 			light_obj = ship_objp;
 		}
@@ -1820,9 +1827,11 @@ int collide_prop_ship(obj_pair* pair)
 					}
 				}
 
-				// don't draw sparks (using sphere hitpos)
 				damage = (100.0f * damage / ship_objp->phys_info.mass);
-				ship_apply_local_damage(ship_objp, prop_objp, &world_hit_pos, damage, -1, MISS_SHIELDS, CREATE_SPARKS, -1, &prop_ship_hit_info.collision_normal, 1.f, nullptr, DamageSource::Collision);
+				// The polygon hit can anchor sparks on a moving proxy without changing damage routing.
+				const int spark_submodel = animated_ship ? prop_ship_hit_info.heavy_submodel_num : -1;
+				ship_apply_local_damage_with_spark_submodel(ship_objp, prop_objp, &world_hit_pos, damage, -1, MISS_SHIELDS,
+					spark_submodel, &prop_ship_hit_info.collision_normal, DamageSource::Collision);
 
 				hud_shield_quadrant_hit(ship_objp, -1);
 			}
@@ -1831,6 +1840,12 @@ int collide_prop_ship(obj_pair* pair)
 		}
 	}
 	else {
+		// A proxy can move independently of its ship's speed estimate.
+		if (animated_ship) {
+			pair->next_check_time = timestamp(0);
+			return 0;
+		}
+
 		// estimate earliest time at which pair can hit
 
 		// cap ships warping in/out can exceed ship's expected velocity
@@ -1857,7 +1872,7 @@ int collide_prop_ship(obj_pair* pair)
 		ship_max_speed = MAX(ship_max_speed, vm_vec_mag(&ship_objp->phys_info.vel));
 		ship_max_speed = MAX(ship_max_speed, 10.0f);
 
-		time = 1000.0f * (dist - ship_objp->radius - prop_objp->radius) / (ship_max_speed);
+		time = 1000.0f * (dist - ship_collision_radius - prop_objp->radius) / (ship_max_speed);
 		time -= 200.0f;		// allow one frame slow frame at ~5 fps
 
 		if (time > 0) {
