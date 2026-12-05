@@ -1172,6 +1172,47 @@ int hull_joint_find(SCP_vector<int>& parents, int n)
 	return n;
 }
 
+class HullEdgeTable {
+	// At most 3 distinct edges per triangle, table <= 50% full.
+	static constexpr size_t capacity = 4096;
+	static_assert(capacity >= 6*hull_overlap_max_triangles);
+	std::array<uint, capacity> entries;
+	size_t mask;
+public:
+	explicit HullEdgeTable(const size_t triangle_count) {
+		size_t slots = 8;
+		while (slots < 6*triangle_count) {
+			slots *= 2;
+		}
+		mask = slots - 1;
+		std::fill_n(entries.begin(), slots, 0u);
+	}
+	bool add(const int a, const int b) {
+		const uint key = static_cast<uint>(std::min(a,b)*hull_overlap_max_vertices + std::max(a,b) + 1);
+		const uint hash = key * 2654435761u;
+		size_t slot = (hash ^ (hash >> 16)) & mask;
+		while (entries[slot] != 0 && (entries[slot] >> 3) != key) {
+			slot = (slot + 1) & mask;
+		}
+		const uint state = entries[slot] & 7;
+		const uint direction = a < b ? 1u : 2u;
+		if (state >= 3) {
+			return false; // third incident triangle: non-manifold edge
+		}
+		// States: 1/2 = one direction, 3 = opposite pair, 4 = same-way pair.
+		entries[slot] = (key << 3) | (state == 0 ? direction : (state != direction ? 3u : 4u));
+		return true;
+	}
+	bool watertight() const {
+		for (size_t i = 0; i <= mask; ++i) {
+			if (entries[i] != 0 && (entries[i] & 7) != 3) {
+				return false;
+			}
+		}
+		return true;
+	}
+};
+
 const char* make_overlap_hull(HullMesh& out, const polymodel* pm, const polymodel_instance* instance, int index,
 	const matrix& object_orient, const vec3d& object_offset)
 {
@@ -1229,8 +1270,16 @@ const char* make_overlap_hull(HullMesh& out, const polymodel* pm, const polymode
 		points.push_back(p);
 	}
 
-	struct EdgeCount { int count = 0, direction = 0; };
-	SCP_unordered_map<uint, EdgeCount> edges;
+	// Size the flat table from the capped number of possible triangles, not
+	// n_verts: a proxy can have unused DEFPOINTS. Main scan still validates
+	// inputs in the same order and returns its specific original error.
+	int triangle_budget = 0;
+	for (int i = 0; i < tree->n_leaves && triangle_budget < hull_overlap_max_triangles; ++i) {
+		triangle_budget += std::max(0, static_cast<int>(tree->leaf_list[i].num_verts) - 2);
+	}
+	const auto triangle_count = std::min(triangle_budget, hull_overlap_max_triangles);
+	HullEdgeTable edges(triangle_count);
+	out.triangles.reserve(triangle_count);
 	for (int i = 0; i < tree->n_leaves; ++i) {
 		const auto& leaf = tree->leaf_list[i];
 		if (leaf.num_verts < 3 || leaf.vert_start < 0) {
@@ -1295,12 +1344,9 @@ const char* make_overlap_hull(HullMesh& out, const polymodel* pm, const polymode
 					return "degenerate_triangle";
 				}
 				tri.edge[k] = points[b] - points[a];
-				const auto key = static_cast<uint>(std::min(a,b) * hull_overlap_max_vertices + std::max(a,b));
-				auto& count = edges[key];
-				if (++count.count > 2) {
+				if (!edges.add(a, b)) {
 					return "mesh_not_watertight";
 				}
-				count.direction += (a < b ? 1 : -1);
 				const int pa = hull_joint_find(parents, a), pb = hull_joint_find(parents, b);
 				if (pa != pb) {
 					parents[pb] = pa;
@@ -1315,10 +1361,8 @@ const char* make_overlap_hull(HullMesh& out, const polymodel* pm, const polymode
 			out.triangles.push_back(tri);
 		}
 	}
-	for (const auto& edge : edges) {
-		if (edge.second.count != 2 || edge.second.direction != 0) {
-			return "mesh_not_watertight";
-		}
+	if (!edges.watertight()) {
+		return "mesh_not_watertight";
 	}
 	SCP_vector<bool> seen(tree->n_verts, false);
 	for (int i = 0; i < tree->n_verts; ++i) {

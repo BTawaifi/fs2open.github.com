@@ -559,8 +559,11 @@ bool model_batch_buffer::set_num_models(int n_models, bool skinned, bool motion_
 	}
 
 	const bool previous = motion_history && Gr_motion_vectors_active;
-	const size_t rigid_palettes = previous ? 2 : 1;
-	const size_t palette_count = rigid_palettes * (skinned ? 2 : 1);
+	const bool previous_rigid = previous && !skinned;
+	const size_t rigid_palettes = previous_rigid ? 2 : 1;
+	// The skinned vertex shader uses the current rigid slot only for clipModel;
+	// both current and previous positions come from independent skin palettes.
+	const size_t palette_count = rigid_palettes + (skinned ? (previous ? 2 : 1) : 0);
 	const auto models = static_cast<size_t>(n_models);
 	// Check before multiplying, including on 32-bit builds. Don't commit any
 	// offsets on failure; caller takes the whole-instance fallback.
@@ -572,7 +575,7 @@ bool model_batch_buffer::set_num_models(int n_models, bool skinned, bool motion_
 	matrix4 init_mat;
 	vm_matrix4_set_identity(&init_mat);
 	Current_offset = Submodel_matrices.size();
-	Prev_stride = previous ? n_models : 0;
+	Prev_stride = previous_rigid ? n_models : 0;
 	Skin_matrix_base = 0;
 	Prev_skin_matrix_base = -1;
 

@@ -1534,6 +1534,13 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 		}					
     }
     else {
+		// An animated proxy can enter reach without either ship moving. These
+		// pairs already recheck next frame, so their static ETA is unused.
+		if (animated_a || animated_b) {
+			pair->next_check_time = timestamp(0);
+			return { false, std::any(), &collide_ship_ship_process };
+		}
+
         // estimate earliest time at which pair can hit
 
         // cap ships warping in/out can exceed ship's expected velocity
@@ -1574,7 +1581,7 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 		time = 1000.0f * (dist - radius_a - radius_b) / (shipA_max_speed + shipB_max_speed);
 		time -= 200.0f;		// allow one frame slow frame at ~5 fps
 
-		if (time > 0 && !animated_a && !animated_b) {
+		if (time > 0) {
 			pair->next_check_time = timestamp( fl2i(time) );
 		} else {
 			pair->next_check_time = timestamp(0);	// check next time

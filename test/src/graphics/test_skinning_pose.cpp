@@ -122,30 +122,46 @@ TEST_F(SkinningBatch, RejectsWholeOverflowingInstanceWithoutTruncatingEarlierPal
 		if (property != gr_property::MAX_TEXTURE_BUFFER_TEXELS) {
 			return false;
 		}
-		*static_cast<int*>(result) = 24; // six complete matrices
+		*static_cast<int*>(result) = 20; // five complete matrices
 		return true;
 	};
 	Gr_motion_vectors_active = true;
-	size_t uploaded = 0;
-	gr_screen.gf_update_transform_buffer = [&uploaded](void*, size_t size) { uploaded = size; };
+	SCP_vector<float> uploaded_translations;
+	gr_screen.gf_update_transform_buffer = [&uploaded_translations](void* data, size_t size) {
+		const auto* matrices = static_cast<const matrix4*>(data);
+		for (size_t i = 0; i < size / sizeof(matrix4); ++i) {
+			uploaded_translations.push_back(matrices[i].a1d[12]);
+		}
+	};
+
+	const auto translation = [](float x) {
+		matrix4 m;
+		vm_matrix4_set_identity(&m);
+		m.a1d[12] = x;
+		return m;
+	};
 
 	model_batch_buffer buffer;
 	ASSERT_TRUE(buffer.set_num_models(1, true, true));
-	matrix4 identity;
-	vm_matrix4_set_identity(&identity);
-	buffer.add_skin_matrices({identity}, {identity});
-	EXPECT_EQ(buffer.get_skin_matrix_base(), 2u);
-	EXPECT_EQ(buffer.get_prev_skin_matrix_base(), 3);
+	buffer.set_model_transform(translation(11.0f), 0);
+	buffer.set_prev_model_transform(translation(99.0f), 0); // no previous rigid slot
+	buffer.add_skin_matrices({translation(21.0f)}, {translation(31.0f)});
+	EXPECT_EQ(buffer.get_prev_stride(), 0);
+	EXPECT_EQ(buffer.get_skin_matrix_base(), 1u);
+	EXPECT_EQ(buffer.get_prev_skin_matrix_base(), 2);
 
-	EXPECT_FALSE(buffer.set_num_models(1, true, true)); // four more would exceed capacity
+	EXPECT_FALSE(buffer.set_num_models(1, true, true)); // three more would exceed capacity
 	EXPECT_FALSE(buffer.set_num_models(1 << 30, true, true)); // would overflow a 32-bit matrix product
 	EXPECT_EQ(buffer.get_buffer_offset(), 0u);
-	EXPECT_EQ(buffer.get_prev_skin_matrix_base(), 3);
+	EXPECT_EQ(buffer.get_prev_skin_matrix_base(), 2);
 
 	ASSERT_TRUE(buffer.set_num_models(1, false, true)); // fills remaining two matrices exactly
-	EXPECT_EQ(buffer.get_buffer_offset(), 4u);
+	EXPECT_EQ(buffer.get_buffer_offset(), 3u);
+	EXPECT_EQ(buffer.get_prev_stride(), 1);
 	EXPECT_EQ(buffer.get_prev_skin_matrix_base(), -1);
+	buffer.set_model_transform(translation(41.0f), 0);
+	buffer.set_prev_model_transform(translation(51.0f), 0);
 	EXPECT_FALSE(buffer.set_num_models(1, false, false));
 	buffer.submit_buffer_data();
-	EXPECT_EQ(uploaded, 6u * sizeof(matrix4));
+	EXPECT_EQ(uploaded_translations, (SCP_vector<float>{11.0f, 21.0f, 31.0f, 41.0f, 51.0f}));
 }
