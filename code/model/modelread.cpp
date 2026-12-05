@@ -1707,11 +1707,12 @@ bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& s
 
 	if (pm->n_models <= 0 || !pm->submodel ||
 		static_cast<size_t>(pm->n_models) < sections.size()) {
-		Warning(LOCATION, "Dropping invalid SKIN data from model %s: more sections than available submodels.",
-			pm->filename);
+		mprintf(("WARNING: Dropping invalid SKIN data from model %s: more sections than available submodels.\n",
+			pm->filename));
 		return false;
 	}
 
+	// Optional skin data must fall back without a modal warning interrupting model load.
 	// A palette resolves every submodel, not just the ones reachable from the
 	// main mesh. Reject orphaned cycles and invalid bind offsets before building it.
 	// Marking finished chains makes the check linear even for deep parent chains.
@@ -1725,8 +1726,8 @@ bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& s
 			bone = pm->submodel[bone].parent;
 		}
 		if (bone != -1 && (bone < 0 || bone >= pm->n_models || chain_state[bone] != SkinChainState::Finished)) {
-			Warning(LOCATION, "Dropping invalid SKIN data from model %s: cyclic or invalid bind chain for submodel %d.",
-				pm->filename, i);
+			mprintf(("WARNING: Dropping invalid SKIN data from model %s: cyclic or invalid bind chain for submodel %d.\n",
+				pm->filename, i));
 			return false;
 		}
 		for (bone = i; bone >= 0 && chain_state[bone] == SkinChainState::Visiting; bone = pm->submodel[bone].parent) {
@@ -1738,8 +1739,8 @@ bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& s
 
 	for (auto& section : sections) {
 		if (section.mesh_submodel < 0 || section.mesh_submodel >= pm->n_models || seen[section.mesh_submodel]) {
-			Warning(LOCATION, "Dropping invalid SKIN data from model %s: bad or duplicate section for submodel %d.",
-				pm->filename, section.mesh_submodel);
+			mprintf(("WARNING: Dropping invalid SKIN data from model %s: bad or duplicate section for submodel %d.\n",
+				pm->filename, section.mesh_submodel));
 			return false;
 		}
 		seen[section.mesh_submodel] = true;
@@ -1752,8 +1753,8 @@ bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& s
 			memcpy(&bsp_vertex_count, sm.bsp_data.get() + 8, sizeof(bsp_vertex_count));
 		}
 		if (bsp_opcode != OP_DEFPOINTS || section.vertices.empty() || section.vertices.size() != bsp_vertex_count) {
-			Warning(LOCATION, "Dropping invalid SKIN data from model %s: vertex count mismatch for submodel %d.",
-				pm->filename, section.mesh_submodel);
+			mprintf(("WARNING: Dropping invalid SKIN data from model %s: vertex count mismatch for submodel %d.\n",
+				pm->filename, section.mesh_submodel));
 			return false;
 		}
 
@@ -1762,15 +1763,15 @@ bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& s
 			double total = 0.0;
 			for (int j = 0; j < 4; ++j) {
 				if (vert.bone_indices[j] >= static_cast<uint>(pm->n_models) || !std::isfinite(vert.weights[j]) || vert.weights[j] < 0.0f) {
-					Warning(LOCATION, "Dropping invalid SKIN data from model %s: bad bone index or weight in submodel %d.",
-						pm->filename, section.mesh_submodel);
+					mprintf(("WARNING: Dropping invalid SKIN data from model %s: bad bone index or weight in submodel %d.\n",
+						pm->filename, section.mesh_submodel));
 					return false;
 				}
 				total += vert.weights[j];
 			}
 			if (total <= 0.0) {
-				Warning(LOCATION, "Dropping invalid SKIN data from model %s: zero or invalid weight total in submodel %d.",
-					pm->filename, section.mesh_submodel);
+				mprintf(("WARNING: Dropping invalid SKIN data from model %s: zero or invalid weight total in submodel %d.\n",
+					pm->filename, section.mesh_submodel));
 				return false;
 			}
 			for (auto& weight : vert.weights) {
@@ -1873,7 +1874,7 @@ modelread_status read_model_file_no_subsys(polymodel * pm, const char* filename,
 			const int file_size = cfilelength(fp);
 			if (chunk_start < 0 || chunk_payload < 8 || chunk_payload - 8 != chunk_start ||
 				chunk_payload > file_size || len < 0 || len > file_size - chunk_payload) {
-				Warning(LOCATION, "Malformed SKIN length in model %s; ignoring all skin data.", pm->filename);
+				mprintf(("WARNING: Malformed SKIN length in model %s; ignoring all skin data.\n", pm->filename));
 				skin_invalid = true;
 				break; // No trustworthy next chunk boundary.
 			}
@@ -3239,7 +3240,7 @@ modelread_status read_model_file_no_subsys(polymodel * pm, const char* filename,
 
 			case ID_SKIN:
 				if (!skin_invalid && !model_parse_skin_chunk(fp, len, skin_sections)) {
-					Warning(LOCATION, "Malformed or unsupported SKIN chunk in model %s; ignoring all skin data.", pm->filename);
+					mprintf(("WARNING: Malformed or unsupported SKIN chunk in model %s; ignoring all skin data.\n", pm->filename));
 					skin_invalid = true;
 					skin_sections.clear();
 				}
