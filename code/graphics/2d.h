@@ -42,7 +42,8 @@ extern float Max_draw_distance;
 extern int Gr_inited;
 
 // # Software Re-added by Kazan --- THIS HAS TO STAY -- It is used by standalone!
-enum class GraphicsAPI : uint8_t { Default, Stub, OpenGL, Vulkan };
+// Keep the serialized values of existing Graphics.RenderAPI choices stable.
+enum class GraphicsAPI : uint8_t { Default, Stub, OpenGL, Vulkan, Direct3D12 };
 
 // z-buffering stuff
 extern int gr_zbuffering, gr_zbuffering_mode;
@@ -1186,7 +1187,7 @@ extern const char *Resolution_prefixes[GR_NUM_RESOLUTIONS];
 extern bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI d_mode = GraphicsAPI::Default,
 					int d_width = GR_DEFAULT, int d_height = GR_DEFAULT, int d_depth = GR_DEFAULT);
 
-// The render API (GraphicsAPI::OpenGL/GraphicsAPI::Vulkan) selected via the "Graphics.RenderAPI" in-game option (or a mod's
+// The render API selected via the "Graphics.RenderAPI" in-game option (or a mod's
 // default settings table). The -vulkan/-opengl command line flags still win over this; see Cmdline_graphics_api.
 extern GraphicsAPI gr_get_configured_render_api();
 

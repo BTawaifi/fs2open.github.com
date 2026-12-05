@@ -1941,7 +1941,9 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 		_viewport.transientDescriptors(), {color, depth, *vp, area},
 		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise,
 		false, _bitmapTarget.has_value(), _primitives->colorWritesEnabled(), _primitives->stencilMode(),
-		_directLens && _phase == Phase::Scene && !_bitmapTarget && _sceneTone.has_value(),
+		// Scene color remains FP16 with a signed alpha lane even when the
+		// stock material uses SDR encoding and presentation bypasses tone mapping.
+		_directLens && _phase == Phase::Scene && !_bitmapTarget,
 		csm ? stockShadowDepth() : std::nullopt, allowMissingShadowDepth};
 }
 

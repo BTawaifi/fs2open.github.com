@@ -255,34 +255,83 @@ const char* gr_render_api_name(GraphicsAPI api)
 		return "OpenGL";
 	case GraphicsAPI::Vulkan:
 		return "Vulkan";
+	case GraphicsAPI::Direct3D12:
+		return "Direct3D 12";
 	default:
 		return "Unknown???";
 	}
 }
 
 // The Graphics.RenderAPI option only exists in builds that actually support choosing a backend at runtime.
-// In an OpenGL-only build there's nothing to choose between, so there's no point cluttering the options menu
-// with a one-item dropdown -- gr_get_configured_render_api() just returns the fixed default in that case.
-#ifdef WITH_VULKAN
+// A Windows validation build exposes DX12 only as an explicit opt-in.
+#if defined(WITH_VULKAN) || defined(FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION)
 
+#if defined(WITH_VULKAN) && !defined(WITH_OPENGL)
+static GraphicsAPI Gr_configured_render_api = GraphicsAPI::Vulkan;
+#else
 static GraphicsAPI Gr_configured_render_api = GraphicsAPI::OpenGL;
+#endif
 
 static void parse_render_api_func()
 {
 	SCP_string value;
 	stuff_string(value, F_NAME);
+#ifdef WITH_OPENGL
 	if (lcase_equal(value, "opengl")) {
 		Gr_configured_render_api = GraphicsAPI::OpenGL;
-	} else if (lcase_equal(value, "vulkan")) {
-		Gr_configured_render_api = GraphicsAPI::Vulkan;
-	} else {
-		error_display(0, "%s is an invalid render API", value.c_str());
+		return;
 	}
+#endif
+#ifdef WITH_VULKAN
+	if (lcase_equal(value, "vulkan")) {
+		Gr_configured_render_api = GraphicsAPI::Vulkan;
+		return;
+	}
+#endif
+	// A mod's defaults must not opt a player into validation mode.
+	error_display(0, "%s is an invalid or unavailable render API", value.c_str());
 }
 
-static SCP_vector<GraphicsAPI> render_api_enumerator() { return {GraphicsAPI::OpenGL, GraphicsAPI::Vulkan}; }
+static SCP_vector<GraphicsAPI> render_api_enumerator()
+{
+	SCP_vector<GraphicsAPI> choices;
+#ifdef WITH_OPENGL
+	choices.push_back(GraphicsAPI::OpenGL);
+#endif
+#ifdef WITH_VULKAN
+	choices.push_back(GraphicsAPI::Vulkan);
+#endif
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	choices.push_back(GraphicsAPI::Direct3D12);
+#endif
+	return choices;
+}
 
-static SCP_string render_api_display(const GraphicsAPI& api) { return gr_render_api_name(api); }
+static GraphicsAPI render_api_deserializer(const json_t* value)
+{
+	json_int_t stored;
+	json_error_t err;
+	if (json_unpack_ex((json_t*)value, &err, 0, "I", &stored) != 0) {
+		throw json_exception(err);
+	}
+	// A profile shared with another build can retain a choice that is not
+	// available here. Use the build's default without rewriting the profile.
+	const auto choices = render_api_enumerator();
+	for (const auto choice : choices) {
+		if (static_cast<json_int_t>(choice) == stored) {
+			return choice;
+		}
+	}
+	return Gr_configured_render_api;
+}
+
+static SCP_string render_api_display(const GraphicsAPI& api)
+{
+	if (api == GraphicsAPI::Direct3D12) {
+		return "Direct3D 12 (experimental)";
+	}
+	return gr_render_api_name(api);
+}
 
 // Read directly via getValue() at the one call site that needs it (gr_init() itself), rather than bound to a
 // global via a change listener -- like Resolution/Anisotropy, this can't take effect without a restart, so
@@ -294,6 +343,7 @@ static auto RenderAPIOption __UNUSED = options::OptionBuilder<GraphicsAPI>("Grap
                      .category(std::make_pair("Graphics", 1825))
                      .level(options::ExpertLevel::Advanced)
                      .enumerator(render_api_enumerator)
+                     .deserializer(render_api_deserializer)
                      .display(render_api_display)
                      .flags({options::OptionFlags::ForceMultiValueSelection})
                      .default_func([]() { return Gr_configured_render_api; })
@@ -1031,7 +1081,7 @@ static void parse_anti_aliasing_func() {
 static bool aa_mode_available(AntiAliasMode mode)
 {
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
-	if (Cmdline_dx12_dev_game) {
+	if (gr_screen.mode == GraphicsAPI::Direct3D12) {
 		return mode == AntiAliasMode::None || gr_is_fxaa_mode(mode);
 	}
 #else
@@ -2993,6 +3043,7 @@ static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> p
 		gr_remove_unsupported_graphics_options(false);
 		options::OptionsManager::instance()->removeOption(MSAAOption);
 		Private_dx12_game = std::move(owner);
+		gr_screen.mode = GraphicsAPI::Direct3D12;
 		Gr_inited = 1;
 		return true;
 	} catch (const std::exception& error) {
@@ -3006,22 +3057,37 @@ static bool gr_adopt_private_dx12_game(std::unique_ptr<os::GraphicsOperations> p
 bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI d_mode, int d_width, int d_height, int d_depth)
 {
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
-	const bool privateDx12 = Cmdline_dx12_dev_game;
-	if (privateDx12 && (!(PrivateDx12HardwareValidationBuild || PrivateDx12DesktopLaunchValidated) ||
-		Gr_inited || Is_standalone ||
-		Fred_running || Cmdline_enable_vr || Cmdline_debug_window || Cmdline_dx12_dev_probe ||
-		d_mode != GraphicsAPI::Default || Cmdline_graphics_api != GraphicsAPI::Default)) {
-		constexpr auto detail = "Private DX12 requires a validation build and a fresh supported desktop profile; "
-			"-dx12_dev_probe is available for bounded native diagnostics.\n";
+	if (Cmdline_dx12_dev_game && (d_mode != GraphicsAPI::Default || Cmdline_graphics_api != GraphicsAPI::Default)) {
+		constexpr auto detail = "-dx12_dev_game cannot be combined with another explicit renderer choice.\n";
 		mprintf(("%s", detail));
 		std::fprintf(stderr, "%s", detail);
 		return false;
 	}
+	const bool privateDx12Alias = Cmdline_dx12_dev_game;
 #else
-	constexpr bool privateDx12 = false;
+	constexpr bool privateDx12Alias = false;
 #endif
-	// The incomplete native prototype never installs public game dispatch.
-	// Do not overwrite a development owner or silently replace its window.
+	const auto optionRenderer = Using_in_game_options && d_mode == GraphicsAPI::Default && !Is_standalone && !Fred_running
+		? gr_get_configured_render_api() : d_mode;
+	const auto requestedRenderer = privateDx12Alias ? GraphicsAPI::Direct3D12
+		: (Cmdline_graphics_api != GraphicsAPI::Default ? Cmdline_graphics_api : optionRenderer);
+	const bool privateDx12 = requestedRenderer == GraphicsAPI::Direct3D12;
+	if (privateDx12) {
+#ifdef FSO_WITH_D3D12_DEVELOPMENT
+		const bool allowed = (PrivateDx12HardwareValidationBuild || PrivateDx12DesktopLaunchValidated) &&
+			!Gr_inited && !Is_standalone && !Fred_running && !Cmdline_enable_vr && !Cmdline_debug_window &&
+			!Cmdline_dx12_dev_probe && (d_mode == GraphicsAPI::Default || d_mode == GraphicsAPI::Direct3D12);
+		if (!allowed)
+#endif
+		{
+			constexpr auto detail = "Direct3D 12 requires a Windows validation build and a fresh supported desktop profile. "
+				"Use -opengl or -vulkan to override a saved choice.\n";
+			mprintf(("%s", detail));
+			std::fprintf(stderr, "%s", detail);
+			return false;
+		}
+	}
+	// Do not overwrite the DX12 owner or silently replace its window.
 	if (os::hasBorrowedMainViewport()) {
 		return false;
 	}
@@ -3064,13 +3130,9 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 			removeResolutionVROption();
 		}
 
-		// Pick the rendering backend from the in-game Graphics.RenderAPI option (or the mod's default
-		// settings table), but only where the caller did not ask for a specific one. FRED passes OpenGL and
-		// the unit tests pass Stub, and neither should be replaced by a player setting.
-		// A -vulkan/-opengl command line flag still wins below via Cmdline_graphics_api.
-		if (d_mode == GraphicsAPI::Default) {
-			d_mode = gr_get_configured_render_api();
-		}
+		// Use the saved renderer unless the caller provided one. An explicit
+		// launcher flag still takes precedence after loading the video settings.
+		d_mode = optionRenderer;
 	} else if ( !Is_standalone ) {
 		// We cannot continue without this, quit, but try to help the user out first
 		ptr = os_config_read_string(nullptr, NOX("VideocardFs2open"), nullptr);
@@ -3144,8 +3206,8 @@ bool gr_init(std::unique_ptr<os::GraphicsOperations>&& graphicsOps, GraphicsAPI 
 	}
 
 	//Commandline ALWAYS wins for Graphics API and resolution
-	if (Cmdline_graphics_api != GraphicsAPI::Default)
-		d_mode = Cmdline_graphics_api;
+	if (privateDx12 || Cmdline_graphics_api != GraphicsAPI::Default)
+		d_mode = requestedRenderer;
 
 	if (Cmdline_res != nullptr) {
 		int tmp_width = 0;

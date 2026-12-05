@@ -47,16 +47,21 @@ def main():
                            "explicit_bindings": sorted(expected & assigned)}
         return result
 
+    dispatch_start = normal.index("static bool gr_init_sub(")
+    dispatch_end = normal.index("static void gr_initialize_shared_palette(", dispatch_start)
+    legacy_dispatch = normal[dispatch_start:dispatch_end]
     print(json.dumps({
         "validated_for_normal_launch": False,
         "scope": "single Windows desktop game window, non-VR, non-editor",
-        "normal_2d_cpp_native_switch_case": bool(re.search(r"case\s+GraphicsAPI::(?:Direct3D12|DirectX12|D3D12)\s*:", normal)),
+        "normal_2d_cpp_native_switch_case": bool(re.search(r"case\s+GraphicsAPI::(?:Direct3D12|DirectX12|D3D12)\s*:", legacy_dispatch)),
         "private_ownership_route": {
-            "entry_flag": "-dx12_dev_game",
+            "entry_flag": "-dx12",
+            "diagnostic_compatibility_alias": "-dx12_dev_game",
+            "experiment_option": "Graphics.RenderAPI: Direct3D 12 (experimental), validation builds only",
             "validation_build_option": "FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION (off by default, requires Windows DX12 and an audited pack)",
             "owner_present_in_source": "gr_adopt_private_dx12_game" in normal,
             "hardware_validation_gate_open": bool(re.search(r"PrivateDx12DesktopLaunchValidated\s*=\s*true", normal)),
-            "why_separate": "Uses normal resolution selection but adopts one private renderer owner; no public selector.",
+            "why_separate": "Uses normal renderer selection but keeps DX12 off in ordinary builds and adopts a single native owner.",
         },
         "declared_hooks": len(hooks),
         "desktop": summarize(DESKTOP),

@@ -1432,6 +1432,34 @@ void runFrameBridge(bool debug, ValidationQueue& diagnostics)
 				checkPixel(pixel, visible ? Pixel{0, 255, 0, 255} : Pixel{0, 0, 255, 255});
 			}
 			deferredFixture = false;
+
+			Pixel sdrGreen{0, 128, 0, 255};
+			const int sdrBitmap = bm_create(32, 1, 1, sdrGreen.data(), BMP_TEX_XPARENT);
+			require(sdrBitmap >= 0, "Could not create encoded SDR hull input");
+			for (const bool batched : {false, true}) {
+				for (const bool visible : {true, false}) {
+					for (auto& sample : optics.samples) {
+						sample.xyzw.w = visible ? 1.0f : 0.0f;
+					}
+					dispatch.gf_scene_texture_begin();
+					require(!High_dynamic_range, "SDR hull fixture did not bypass tone mapping");
+					if (batched) {
+						matrix4 transform;
+						vm_matrix4_set_identity(&transform);
+						transform.a1d[15] = 0; // Stock batch visibility marker.
+						dispatch.gf_update_transform_buffer(&transform, sizeof(transform));
+					}
+					dispatch.gf_set_clear_color(0, 0, 255);
+					dispatch.gf_clear();
+					drawStockModel(dispatch, sdrBitmap, false, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE,
+						false, {}, batched, &optics);
+					dispatch.gf_scene_texture_end();
+					require(bridge.flip(&pixel), "Private native SDR hull optics fixture did not present");
+					// A midtone detects accidental HDR linearization; green 255 would not.
+					checkPixel(pixel, visible ? Pixel{0, 128, 0, 255} : Pixel{0, 0, 255, 255});
+				}
+			}
+			bm_release(sdrBitmap);
 		}
 
 		{

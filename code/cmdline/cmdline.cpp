@@ -280,6 +280,9 @@ Flag exe_params[] =
 	{ "-imgui_debug",		"Show imgui debug/demo window in the lab",  true,	0,									EASY_DEFAULT,					"Dev Tool",		"http://www.hard-light.net/wiki/index.php/Command-Line_Reference#-imgui_debug", },
 	{ "-luadev",			"Make lua errors non-fatal",				true,	0,									EASY_DEFAULT,					"Dev Tool",		"http://www.hard-light.net/wiki/index.php/Command-Line_Reference#-luadev", },
 	{"-vulkan",			"Use vulkan render backend",				true,	0,									  EASY_DEFAULT,				"Dev Tool",		"http://www.hard-light.net/wiki/index.php/Command-Line_Reference#-vulkan", },
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	{"-dx12","Use experimental Direct3D 12 renderer",true,0,EASY_DEFAULT,"Dev Tool",""},
+#endif
 };
 // clang-format on
 
@@ -544,6 +547,9 @@ cmdline_parm override_arg("-override_data", "Enable override directory", AT_NONE
 cmdline_parm imgui_debug_arg("-imgui_debug", nullptr, AT_NONE);
 cmdline_parm vulkan("-vulkan", nullptr, AT_NONE);
 cmdline_parm opengl("-opengl", nullptr, AT_NONE);
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+cmdline_parm dx12("-dx12", "Select experimental Direct3D 12", AT_NONE);
+#endif
 #ifdef FSO_WITH_D3D12_DEVELOPMENT
 // Private one-shot executable diagnostics, never launcher settings.
 cmdline_parm dx12_dev_probe("-dx12_dev_probe", nullptr, AT_NONE);
@@ -2535,6 +2541,16 @@ bool SetCmdlineParams()
 	Cmdline_dx12_dev_game = dx12_dev_game.found();
 #endif
 
+#ifdef FSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION
+	if (dx12.found()) {
+		if (vulkan.found() || opengl.found() || Cmdline_dx12_dev_game || Cmdline_dx12_dev_probe) {
+			Error(LOCATION, "-dx12 cannot be combined with -opengl, -vulkan or a private DX12 flag.");
+		}
+		Cmdline_graphics_api = GraphicsAPI::Direct3D12;
+		options::OptionsManager::instance()->setOverride("Graphics.RenderAPI",
+			std::unique_ptr<json_t>(json_integer(static_cast<int>(GraphicsAPI::Direct3D12))), "-dx12");
+	} else
+#endif
 	if (vulkan.found()) {
 		Cmdline_graphics_api = GraphicsAPI::Vulkan;
 		options::OptionsManager::instance()->setOverride("Graphics.RenderAPI",

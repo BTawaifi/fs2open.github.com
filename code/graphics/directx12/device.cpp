@@ -94,8 +94,8 @@ SwapChain::Event::~Event()
 	CloseHandle(handle);
 }
 
-SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height)
-	: _device(device.gpu), _queue(device.graphicsQueue), _width(width), _height(height)
+SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height, OutputEncoding encoding)
+	: _device(device.gpu), _queue(device.graphicsQueue), _encoding(encoding), _width(width), _height(height)
 {
 	if (!window || !width || !height) {
 		throw std::invalid_argument("D3D12 swap chain requires a window and nonzero drawable size");
@@ -103,7 +103,7 @@ SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height)
 	DXGI_SWAP_CHAIN_DESC1 desc{};
 	desc.Width = width;
 	desc.Height = height;
-	desc.Format = Format;
+	desc.Format = bufferFormat();
 	desc.SampleDesc.Count = 1;
 	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 	desc.BufferCount = BufferCount;
@@ -114,6 +114,7 @@ SwapChain::SwapChain(const Device& device, HWND window, UINT width, UINT height)
 	check(device.factory->CreateSwapChainForHwnd(_queue.Get(), window, &desc, nullptr, nullptr, chain.GetAddressOf()),
 		"Create DXGI swap chain");
 	check(chain.As(&_chain), "Get DXGI flip-model swap chain");
+	negotiateOutputEncoding();
 	check(device.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "Disable implicit DXGI fullscreen toggle");
 
 	D3D12_DESCRIPTOR_HEAP_DESC views{};
@@ -157,6 +158,29 @@ void SwapChain::checkDevice(HRESULT result, const char* operation) const
 		const auto removed = _device->GetDeviceRemovedReason();
 		check(FAILED(removed) ? removed : result, operation);
 	}
+}
+
+void SwapChain::negotiateOutputEncoding()
+{
+	if (_encoding == OutputEncoding::Sdr) {
+		return; // Leave the existing SDR swap-chain defaults intact.
+	}
+	constexpr auto hdr10 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+	Microsoft::WRL::ComPtr<IDXGIOutput> output;
+	checkDevice(_chain->GetContainingOutput(output.GetAddressOf()), "Find D3D12 HDR output");
+	Microsoft::WRL::ComPtr<IDXGIOutput6> advanced;
+	check(output.As(&advanced), "Query D3D12 HDR output descriptor");
+	DXGI_OUTPUT_DESC1 desc{};
+	check(advanced->GetDesc1(&desc), "Read D3D12 HDR output descriptor");
+	if (desc.ColorSpace != hdr10) {
+		throw std::runtime_error("D3D12 HDR10 requires Windows HDR on the current display");
+	}
+	UINT support = 0;
+	checkDevice(_chain->CheckColorSpaceSupport(hdr10, &support), "Check D3D12 HDR10 swap-chain color space");
+	if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+		throw std::runtime_error("D3D12 HDR10 color space is unavailable for presentation");
+	}
+	checkDevice(_chain->SetColorSpace1(hdr10), "Set D3D12 HDR10 swap-chain color space");
 }
 
 void SwapChain::bindTargets()
@@ -319,7 +343,8 @@ void SwapChain::resize(UINT width, UINT height)
 		frame.target.Reset();
 		frame.fence = 0;
 	}
-	checkDevice(_chain->ResizeBuffers(BufferCount, width, height, Format, 0), "Resize DXGI back buffers");
+	checkDevice(_chain->ResizeBuffers(BufferCount, width, height, bufferFormat(), 0), "Resize DXGI back buffers");
+	negotiateOutputEncoding();
 	bindTargets();
 	_width = width;
 	_height = height;
@@ -523,6 +548,9 @@ bool SwapChain::submit(UINT syncInterval, std::array<std::uint8_t, 4>* readback,
 {
 	if (!_recording || _failed || syncInterval > 4) {
 		throw std::logic_error("Cannot submit a D3D12 frame in the current state");
+	}
+	if ((readback || screenshot) && _encoding != OutputEncoding::Sdr) {
+		throw std::logic_error("D3D12 display readback requires SDR RGBA8; HDR10 is packed PQ");
 	}
 	if (readback && (pixelAt[0] >= _width || pixelAt[1] >= _height)) {
 		throw std::out_of_range("D3D12 readback pixel is outside the drawable");

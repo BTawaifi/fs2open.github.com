@@ -314,11 +314,12 @@ The development-only executable flags deliberately distinguish use cases:
 
 - `-dx12_dev_probe` uses a hardware adapter for the diagnostic.
 - `-dx12_dev_probe_warp` uses software rendering for the same diagnostic.
-- `-dx12_dev_game` is a private ownership path for validation. Windows builds
-  may enable it explicitly with
+- `-dx12` or the advanced **Direct3D 12 (experimental)** renderer option
+  selects the native desktop owner in Windows validation builds only.
+  `-dx12_dev_game` remains an alias for older test instructions. Enable
   `-DFSO_D3D12_ENABLE_PRIVATE_GAME_VALIDATION=ON` alongside DX12 development
-  support and the audited shader pack. It is off by default, does not register
-  a public renderer choice, and still checks the selected desktop profile.
+  support and the audited shader pack. The renderer is not selectable in
+  ordinary builds, is not the default, and still checks the desktop profile.
 
 The executable probe exercises the stock VFS and desktop UI setup, then
 verifies a retail player-menu bitmap by readback. It does not load a mission.

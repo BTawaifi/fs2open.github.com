@@ -1,13 +1,17 @@
 #include "engine_post_effects.h"
 
 #include "cfile/cfile.h"
+#include "def_files/def_files.h"
 #include "graphics/2d.h"
 #include "graphics/grinternal.h"
 #include "graphics/post_processing.h"
 #include "io/timer.h"
+#include "mod_table/mod_table.h"
 #include "ship/ship.h"
 
 #include <cmath>
+#include <memory>
+#include <string_view>
 #include <stdexcept>
 
 namespace graphics::directx12 {
@@ -40,6 +44,52 @@ unsigned effectBit(const post_effect_t& effect)
 	throw std::runtime_error("DX12 cannot load a custom post-processing define/uniform: " + effect.name);
 }
 
+// A text checkout may turn LF into CRLF without changing the shader.
+// Do not ignore other byte differences, including added directives.
+bool equalShaderText(std::string_view a, std::string_view b)
+{
+	const auto nextByte = [](std::string_view& text) {
+		if (text.size() > 1 && text[0] == '\r' && text[1] == '\n') {
+			text.remove_prefix(1);
+		}
+		const auto byte = text.front();
+		text.remove_prefix(1);
+		return byte;
+	};
+	while (!a.empty() && !b.empty()) {
+		if (nextByte(a) != nextByte(b)) {
+			return false;
+		}
+	}
+	return a.empty() && b.empty();
+}
+
+bool usesCustomShaderSource(const char* filename)
+{
+	// Match the stock shader loader's opt-in policy. Finding a file in
+	// the VFS does not turn it into an override when that policy is off.
+	if (!Enable_external_shaders || !cf_exists_full(filename, CF_TYPE_EFFECTS)) {
+		return false;
+	}
+
+	const auto stock = defaults_get_file(filename);
+	const auto close = [](CFILE* file) { cfclose(file); };
+	const std::unique_ptr<CFILE, decltype(close)> file(cfopen(filename, "rb", CF_TYPE_EFFECTS), close);
+	if (!file || !stock.data || !stock.size) {
+		return true;
+	}
+	const auto bytes = cfilelength(file.get());
+	// Even an all-LF stock file can never grow by more than 2x from CRLF.
+	if (bytes <= 0 || static_cast<std::size_t>(bytes) > stock.size * 2) {
+		return true;
+	}
+	SCP_string source(static_cast<std::size_t>(bytes), '\0');
+	if (cfread(source.data(), 1, bytes, file.get()) != bytes) {
+		return true;
+	}
+	return !equalShaderText({source.data(), source.size()}, {static_cast<const char*>(stock.data), stock.size});
+}
+
 bool finiteRGB(const vec3d& rgb)
 {
 	return std::isfinite(rgb.xyz.x) && std::isfinite(rgb.xyz.y) && std::isfinite(rgb.xyz.z);
@@ -51,7 +101,7 @@ EnginePostEffects::EnginePostEffects(bool bloomAvailable)
 	if (Post_processing_manager) {
 		throw std::logic_error("DX12 table effects cannot replace an active post-processing manager");
 	}
-	if (cf_exists_full("post-f.sdr", CF_TYPE_EFFECTS) || cf_exists_full("post-v.sdr", CF_TYPE_EFFECTS)) {
+	if (usesCustomShaderSource("post-f.sdr") || usesCustomShaderSource("post-v.sdr")) {
 		throw std::runtime_error("DX12 table effects do not support a replacement post-processing shader");
 	}
 

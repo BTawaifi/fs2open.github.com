@@ -76,8 +76,11 @@ bool requiresDynamicModel(const model_material& material)
 		material.is_shadow_casting() || material.get_animated_effect() > 2 || material.has_buffer_blend_modes()) {
 		throw std::invalid_argument("Material requires an unsupported D3D12 forward model feature");
 	}
+	// The narrow hull permutations bake in HDR sampling. The audited
+	// dynamic hull pairs use the stock runtime HDR flag instead, preserving
+	// SDR color encoding while still writing the signed hull marker.
 	return !(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~simple) ||
-		(material.get_hull_optics() && material.is_fogged());
+		(material.get_hull_optics() && (!material.is_hdr() || material.is_fogged()));
 }
 
 ForwardModel::Blend blendFor(gr_alpha_blend blend)
@@ -340,8 +343,8 @@ void EngineForwardModels::install(screen& dispatch)
 		format.stencil = stencil.state;
 		const bool fog = material->is_fogged();
 		format.hullOptics = material->get_hull_optics() != nullptr;
-		if (format.hullOptics && (!frame->hullOptics || !material->is_hdr())) {
-			throw std::invalid_argument("D3D12 hull optics requires an opt-in HDR forward draw");
+		if (format.hullOptics && !frame->hullOptics) {
+			throw std::invalid_argument("D3D12 hull optics requires an opt-in signed-alpha forward scene");
 		}
 		std::optional<ForwardModel::RasterShadow> shadow;
 		if (material->is_lit() && material->is_shadow_receiving() && (!frame->allowMissingShadowDepth || frame->shadowDepth)) {

@@ -3,8 +3,8 @@
 The standalone probe tests the native Windows backend without starting the game.
 It calls D3D12 and DXGI directly. Hardware selection excludes software adapters;
 `--warp` explicitly selects Windows' built-in software adapter. The engine also
-has a separate, opt-in private game validation path. Neither path registers a
-public renderer choice or replaces OpenGL/Vulkan.
+has a separate, opt-in private game validation path. The Windows validation build exposes an experimental renderer choice;
+ordinary builds and defaults are unchanged.
 
 ## What the probe verifies when it runs
 
@@ -118,9 +118,8 @@ library and uses SDL3 to present and read back a tone-mapped scene and
 menu-style overlays drawn via the stock primitive dispatch before and after
 resize. It also exercises the stock desktop profile and checks an unlit
 model through the real shared deferred callbacks. It does not launch the
-game's menus or a mission. The game
-selector and ordinary mod shader override policy are unchanged; this is
-not a declaration of full shader coverage or reproducible release builds.
+game's menus or a mission. A passing fixture does not establish full shader
+coverage or reproducible release builds.
 On Windows with the optional Graphics Tools feature installed, run the built
 `fso_dx12_viewport_probe.exe --debug` directly to also check the D3D12 device
 queues for errors, corruption and dropped messages after the fixture paths
@@ -144,16 +143,23 @@ builds at the primary pilot or settings directory.
 2. Run the engine with `-portable_mode -dx12_dev_probe_warp` for the stock VFS,
    UI setup, and menu-bitmap diagnostic on WARP. This is not the normal game
    loop. Save the actual result separately from the next run.
-3. Run the same executable with `-portable_mode -window -dx12_dev_game` to
-   exercise normal initialization on hardware. Use SDR, deferred lighting and
-   post-processing; leave MSAA, SMAA, FSR, native-resolution HUD and VR off.
-   Do not combine the game flag with either probe flag or an explicit GL/Vulkan
-   flag. Record the hardware adapter used and retain any startup rejection from the engine log.
+3. Run the same executable with `-portable_mode -window -dx12` to exercise
+   normal initialization on hardware. `-dx12_dev_game` remains a compatibility
+   flag. Separately, select **Direct3D 12 (experimental)** under advanced
+   graphics options and restart, then verify you can override a saved choice
+   with `-opengl` or `-vulkan`. Use SDR, deferred lighting and post-processing;
+   leave MSAA, SMAA, FSR, native-resolution HUD and VR off. Do not combine
+   renderer or probe flags. Record the adapter and retain any startup rejection.
 4. Record startup to the main menu, retail and Alcubierre mission results, and
    normal exit separately. In-mission checks include cockpit and chase cameras,
    overlapping fields, particles crossing the lens, and focus/resize. Use the
    same mission and settings on the reference backend; neither successful PSO
    creation nor a single screenshot establishes gameplay or optical parity.
+
+With an HDR-capable GPU and Windows HDR enabled on the current display,
+`fso_dx12_probe.exe --hdr10-surface` separately tests the native 10-bit
+PQ/BT.2020 swap chain and resize. It does not prove game HDR output,
+paper-white mapping, or HDR capture. The game validation profile is still SDR.
 
 ## Release verification matrix
 

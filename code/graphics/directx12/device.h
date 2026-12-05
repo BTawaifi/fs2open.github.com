@@ -39,8 +39,16 @@ class SwapChain {
 public:
 	static constexpr UINT BufferCount = 2;
 	static constexpr DXGI_FORMAT Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	enum class OutputEncoding { Sdr, Hdr10 };
 
-	SwapChain(const Device& device, HWND window, UINT width, UINT height);
+	// HDR10 only negotiates the presentation surface. Its caller must
+	// output PQ/BT.2020 pixels; the game viewport still uses SDR.
+	SwapChain(const Device& device, HWND window, UINT width, UINT height,
+		OutputEncoding encoding = OutputEncoding::Sdr);
+	DXGI_FORMAT bufferFormat() const noexcept
+	{
+		return _encoding == OutputEncoding::Hdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : Format;
+	}
 	~SwapChain();
 	SwapChain(const SwapChain&) = delete;
 	SwapChain& operator=(const SwapChain&) = delete;
@@ -126,6 +134,7 @@ private:
 		UINT64 fence = 0;
 	};
 	void bindTargets();
+	void negotiateOutputEncoding();
 	void wait(UINT64 value);
 	UINT64 signal();
 	void resolveCheckpoint(UINT64 value) noexcept;
@@ -147,6 +156,7 @@ private:
 	Event _event;
 	std::shared_ptr<Checkpoint::FrameTarget> _frameCheckpoint;
 	UINT64 _nextFence = 1;
+	const OutputEncoding _encoding;
 	UINT _width = 0;
 	UINT _height = 0;
 	UINT _recordingIndex = 0;

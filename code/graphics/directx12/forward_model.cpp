@@ -112,7 +112,7 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	if (_hullOptics && (_hasGBuffer || !_hasDepth || !format.depthCompare || !format.depthWrite ||
 		format.color != DXGI_FORMAT_R16G16B16A16_FLOAT ||
 		format.blend != Blend::Opaque || format.colorWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL)) {
-		throw std::invalid_argument("Stock hull optics requires opaque color and depth writes to the signed-alpha HDR forward scene");
+		throw std::invalid_argument("Stock hull optics requires opaque color and depth writes to the signed-alpha FP16 forward scene");
 	}
 	if (_hasGBuffer && (!_hasDepth || !format.depthWrite || !format.depthCompare ||
 		format.blend != Blend::Opaque || format.stencil.enabled ||

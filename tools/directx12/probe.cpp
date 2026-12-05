@@ -62,12 +62,69 @@ void checkClear(dx::SwapChain& chain, const std::array<float, 4>& color, const s
 	}
 }
 
+void checkDebugQueue(ID3D12InfoQueue* diagnostics)
+{
+	if (diagnostics) {
+		bool hasErrors = false;
+		const auto count = diagnostics->GetNumStoredMessagesAllowedByRetrievalFilter();
+		for (UINT64 i = 0; i != count; ++i) {
+			SIZE_T length = 0;
+			dx::check(diagnostics->GetMessage(i, nullptr, &length), "Size D3D12 debug message");
+			auto* entry = static_cast<D3D12_MESSAGE*>(::operator new(length));
+			const auto hr = diagnostics->GetMessage(i, entry, &length);
+			if (SUCCEEDED(hr) && (entry->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+					entry->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
+				std::fprintf(stderr, "D3D12 validation: %s\n", entry->pDescription);
+				hasErrors = true;
+			}
+			::operator delete(entry);
+			dx::check(hr, "Read D3D12 debug message");
+		}
+		if (hasErrors || diagnostics->GetNumMessagesDiscardedByMessageCountLimit()) {
+			throw std::runtime_error("D3D12 debug queue contained errors or dropped messages");
+		}
+	}
+}
+
+void validateHdr10Surface(const dx::Device& device, HWND window)
+{
+	dx::SwapChain chain(device, window, 480, 320, dx::SwapChain::OutputEncoding::Hdr10);
+	// ST.2084 optical transfer for a neutral 100 nit patch (100/10000).
+	constexpr float pq100 = 0.5080784215f;
+	constexpr std::array<float, 4> patch{pq100, pq100, pq100, 1.0f};
+	for (const auto& extent : {std::array<UINT, 2>{480, 320}, std::array<UINT, 2>{512, 352}}) {
+		chain.resize(extent[0], extent[1]);
+		dx::SwapChain::Recording frame{};
+		if (!chain.beginFrame(frame) || frame.color->GetDesc().Format != DXGI_FORMAT_R10G10B10A2_UNORM ||
+			frame.width != extent[0] || frame.height != extent[1]) {
+			throw std::runtime_error("D3D12 HDR10 did not acquire the expected 10-bit back buffer");
+		}
+		frame.commands->ClearRenderTargetView(frame.rtv, patch.data(), 0, nullptr);
+		bool rejectedSdrReadback = false;
+		std::array<std::uint8_t, 4> pixel{};
+		try {
+			chain.submitFrame(1, &pixel);
+		} catch (const std::logic_error&) {
+			rejectedSdrReadback = true;
+		}
+		if (!rejectedSdrReadback || !chain.canRecord()) {
+			throw std::runtime_error("D3D12 HDR10 accepted RGBA8 capture or abandoned a recoverable recording");
+		}
+		if (!chain.submitFrame(1)) {
+			throw std::runtime_error("D3D12 HDR10 probe frame was occluded or not presented");
+		}
+		pumpMessages();
+	}
+	chain.finish();
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
 	bool warp = false;
 	bool debug = false;
+	bool hdr10Surface = false;
 	bool embeddedModel = false;
 	bool embeddedPresentation = false;
 	std::filesystem::path lens, model, presentation;
@@ -76,6 +133,8 @@ int main(int argc, char* argv[])
 			warp = true;
 		} else if (std::strcmp(argv[i], "--debug") == 0) {
 			debug = true;
+		} else if (std::strcmp(argv[i], "--hdr10-surface") == 0) {
+			hdr10Surface = true;
 		} else if (std::strcmp(argv[i], "--lens") == 0 && i + 1 < argc) {
 			lens = argv[++i];
 		} else if (std::strcmp(argv[i], "--embedded-model") == 0) {
@@ -87,9 +146,14 @@ int main(int argc, char* argv[])
 		} else if (std::strcmp(argv[i], "--presentation") == 0 && i + 1 < argc) {
 			presentation = argv[++i];
 		} else {
-			std::fprintf(stderr, "Usage: fso_dx12_probe [--warp] [--debug] [--lens shader-directory] [--model shader-directory | --embedded-model] [--presentation shader-directory | --embedded-presentation]\n");
+			std::fprintf(stderr, "Usage: fso_dx12_probe [--hdr10-surface [--debug]] or [--warp] [--debug] [--lens shader-directory] [--model shader-directory | --embedded-model] [--presentation shader-directory | --embedded-presentation]\n");
 			return 2;
 		}
+	}
+
+	if (hdr10Surface && (warp || embeddedModel || embeddedPresentation || !lens.empty() || !model.empty() || !presentation.empty())) {
+		std::fputs("--hdr10-surface is a standalone hardware display probe; only --debug may accompany it\n", stderr);
+		return 2;
 	}
 
 	if ((embeddedPresentation && !presentation.empty()) || (embeddedModel && !model.empty())) {
@@ -118,6 +182,12 @@ int main(int argc, char* argv[])
 		Microsoft::WRL::ComPtr<ID3D12InfoQueue> diagnostics;
 		if (debug) {
 			dx::check(device.gpu.As(&diagnostics), "Read D3D12 debug queue");
+		}
+		if (hdr10Surface) {
+			validateHdr10Surface(device, window.handle);
+			checkDebugQueue(diagnostics.Get());
+			std::puts("PASS: D3D12 hardware HDR10 surface and resize (no game HDR rendering)");
+			return 0;
 		}
 		validateTextureCopies(device);
 		if (embeddedPresentation || !presentation.empty()) {
@@ -435,26 +505,7 @@ int main(int argc, char* argv[])
 			checkClear(reopened, {1, 0, 0, 1}, {255, 0, 0, 255});
 		}
 		std::puts("PASS: same-HWND restart after a committed prefix and discarded suffix");
-		if (diagnostics) {
-			bool hasErrors = false;
-			const auto count = diagnostics->GetNumStoredMessagesAllowedByRetrievalFilter();
-			for (UINT64 i = 0; i != count; ++i) {
-				SIZE_T length = 0;
-				dx::check(diagnostics->GetMessage(i, nullptr, &length), "Size D3D12 debug message");
-				auto* entry = static_cast<D3D12_MESSAGE*>(::operator new(length));
-				const auto hr = diagnostics->GetMessage(i, entry, &length);
-				if (SUCCEEDED(hr) && (entry->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
-						entry->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
-					std::fprintf(stderr, "D3D12 validation: %s\n", entry->pDescription);
-					hasErrors = true;
-				}
-				::operator delete(entry);
-				dx::check(hr, "Read D3D12 debug message");
-			}
-			if (hasErrors || diagnostics->GetNumMessagesDiscardedByMessageCountLimit()) {
-				throw std::runtime_error("D3D12 debug queue contained errors or dropped messages");
-			}
-		}
+		checkDebugQueue(diagnostics.Get());
 		std::printf("PASS: D3D12 %s, frame ring, minimize/resize, present, and two RGBA readbacks\n",
 			warp ? "WARP" : "hardware");
 		return 0;
