@@ -1483,9 +1483,16 @@ void shadow_render_list::add_model_draws(shadow_render_list* list,
 	matrix4 identity_4;
 	vm_matrix4_set_identity(&identity_4);
 
+	const bool skinned = (pm->flags & PM_FLAG_SKINNED) != 0;
+	// Both shadow backends require the transform buffer. At capacity skip only
+	// this caster rather than queueing an out-of-range draw.
+	if (!list->start_model_batch(pm->n_models, skinned, false)) {
+		list->pop_transform();
+		return;
+	}
+
 	{
-		list->start_model_batch(pm->n_models);
-		if (pm->flags & PM_FLAG_SKINNED) {
+		if (skinned) {
 			list->add_skin_matrices(model_build_skin_matrices(pm, pmi, list->get_transform(), scale_identity));
 		}
 

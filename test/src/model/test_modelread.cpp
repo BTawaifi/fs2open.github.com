@@ -212,6 +212,31 @@ TEST_F(SkinSectionValidationTest, rejects_zero_non_finite_and_out_of_range_influ
 	EXPECT_FALSE(model_attach_skin_sections(&pm, sections));
 }
 
+TEST_F(SkinSectionValidationTest, rejects_a_duplicate_without_attaching_any_sections) {
+	const auto duplicate = sections.front();
+	sections.push_back(duplicate);
+	EXPECT_FALSE(model_attach_skin_sections(&pm, sections));
+	EXPECT_FALSE(pm.flags & PM_FLAG_SKINNED);
+	EXPECT_EQ(pm.submodel[0].skin_vertices, nullptr);
+}
+
+TEST_F(SkinSectionValidationTest, normalizes_multiple_finite_float_maximum_weights) {
+	sections[0].vertices[0].weights[0] = std::numeric_limits<float>::max();
+	sections[0].vertices[0].weights[1] = std::numeric_limits<float>::max();
+	ASSERT_TRUE(model_attach_skin_sections(&pm, sections));
+	ASSERT_NE(pm.submodel[0].skin_vertices, nullptr);
+	EXPECT_FLOAT_EQ(pm.submodel[0].skin_vertices[0].weights[0], 0.5f);
+	EXPECT_FLOAT_EQ(pm.submodel[0].skin_vertices[0].weights[1], 0.5f);
+}
+
+TEST_F(SkinSectionValidationTest, rejects_a_cycle_in_the_bind_hierarchy) {
+	pm.submodel[0].parent = 1;
+	pm.submodel[1].parent = 0;
+	EXPECT_FALSE(model_attach_skin_sections(&pm, sections));
+	EXPECT_FALSE(pm.flags & PM_FLAG_SKINNED);
+	EXPECT_EQ(pm.submodel[0].skin_vertices, nullptr);
+}
+
 class SkinChunkParseTest : public test::FSTestFixture {
 public:
 	SkinChunkParseTest() : test::FSTestFixture(INIT_CFILE) {}
@@ -263,6 +288,8 @@ TEST_F(SkinChunkParseTest, accepts_trailing_payload_bytes) {
 	ASSERT_EQ(sections.size(), 1u);
 	EXPECT_EQ(sections[0].vertices.size(), 1u);
 	EXPECT_TRUE(parse(49));
+	EXPECT_FALSE(parse(50)); // The declared payload cannot extend past physical EOF.
+	EXPECT_TRUE(sections.empty());
 }
 
 TEST_F(SkinChunkParseTest, rejects_impossible_counts_without_allocating) {
@@ -279,6 +306,37 @@ TEST_F(SkinChunkParseTest, rejects_impossible_counts_without_allocating) {
 	cfwrite_int(-1, file);
 	EXPECT_FALSE(parse(16, vertex_payload));
 	EXPECT_TRUE(sections.empty());
+}
+
+TEST_F(SkinChunkParseTest, malformed_second_section_does_not_publish_first_section) {
+	cfwrite_int(1, file);
+	cfwrite_int(2, file);
+	cfwrite_int(0, file);
+	cfwrite_int(1, file);
+	for (int i = 0; i < 8; ++i) {
+		cfwrite_int(0, file);
+	}
+	cfwrite_int(1, file);
+	cfwrite_int(1, file); // Second section has no weight data.
+
+	sections.resize(1);
+	sections[0].mesh_submodel = 7;
+	ASSERT_EQ(cfseek(file, 0, SEEK_SET), 0);
+	EXPECT_FALSE(model_parse_skin_chunk(file, 56, sections));
+	ASSERT_EQ(sections.size(), 1u);
+	EXPECT_EQ(sections[0].mesh_submodel, 7);
+}
+
+TEST_F(SkinChunkParseTest, unknown_payload_version_leaves_existing_sections_unchanged) {
+	cfwrite_int(2, file);
+	cfwrite_int(0, file);
+
+	sections.resize(1);
+	sections[0].mesh_submodel = 7;
+	ASSERT_EQ(cfseek(file, 0, SEEK_SET), 0);
+	EXPECT_FALSE(model_parse_skin_chunk(file, 8, sections));
+	ASSERT_EQ(sections.size(), 1u);
+	EXPECT_EQ(sections[0].mesh_submodel, 7);
 }
 
 TEST_F(SkinChunkParseTest, rejects_payload_end_integer_overflow_before_reading) {

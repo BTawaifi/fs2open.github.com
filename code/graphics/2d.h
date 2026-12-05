@@ -335,7 +335,7 @@ struct vertex_format_data
 		RADIUS,
 		UVEC,
 		MATRIX4,
-		MOTION4, // Vulkan only. OpenGL's attribute tables have no slot for it.
+		MOTION4, // Used by Vulkan for effect motion history.
 		BONE_INDICES,
 		BONE_WEIGHTS,
 	};

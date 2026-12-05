@@ -755,6 +755,11 @@ uint model_material::get_shader_flags() const
         Shader_flags |= get_shader_runtime_early_flags();
     }
 
+	// The large shader must also compile distinct vertex input interfaces.
+	if (Skinned) {
+		Shader_flags |= MODEL_SDR_FLAG_SKINNING;
+	}
+
 	if (Shadow_casting) {
 		// Shadow map generation now uses a dedicated shader (SDR_TYPE_MODEL_SHADOW_MAP)
 		return Shader_flags;
@@ -782,8 +787,6 @@ int model_material::get_shader_runtime_early_flags() const {
     int flags = 0;
     if (is_batched())
         flags |= MODEL_SDR_FLAG_TRANSFORM;
-    if (Skinned)
-        flags |= MODEL_SDR_FLAG_SKINNING;
     return flags;
 }
 

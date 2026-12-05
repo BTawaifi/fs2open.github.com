@@ -131,8 +131,7 @@ static ShaderVariantInfo SHADER_VARIANTS[] = {
 #include "def_files/data/effects/model_shader_flags.h"
 #undef MODEL_SDR_FLAG_MODE_CPP_ARRAY
 
-	// GPU skinning is OpenGL-only (CAPABILITY_GPU_SKINNING); listed manually since it needs
-	// vertex attributes and the array macro above emits none for MODEL_SDR_FLAG_SKINNING.
+	// GPU skinning needs a distinct vertex layout and shader variant even with large shaders.
 	{SDR_TYPE_MODEL, false, MODEL_SDR_FLAG_SKINNING, "MODEL_SDR_FLAG_SKINNING",
 		{VATTRIB_BONE_INDICES, VATTRIB_BONE_WEIGHTS}, "Model skinning vertex attributes"},
 

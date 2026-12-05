@@ -231,6 +231,7 @@ struct queued_buffer_draw
 	matrix4 transform;
 	matrix4 prev_transform;
 	int prev_transform_stride = 0;
+	int prev_skin_matrix_base = -1;
 	vec3d scale;
 
 	const indexed_vertex_source *vert_src;
@@ -283,7 +284,8 @@ public:
 
 	void init();
 
-	void add_buffer_draw(const model_material *render_material, const indexed_vertex_source *vert_src, const vertex_buffer *buffer, size_t texi, uint tmap_flags);
+	void add_buffer_draw(const model_material *render_material, const indexed_vertex_source *vert_src, const vertex_buffer *buffer, size_t texi, uint tmap_flags,
+		const matrix4* inverse_bind = nullptr);
 
 	vec3d get_view_position() const;
 
@@ -307,7 +309,8 @@ void model_init_skin_bind_transforms(polymodel* pm);
 SCP_vector<matrix4> model_build_skin_matrices(const polymodel* pm,
 	const polymodel_instance* pmi,
 	const matrix4& root_transform,
-	const vec3d& scale);
+	const vec3d& scale,
+	bool previous = false);
 float model_render_get_point_activation(const glow_point_bank* bank, const glow_point_bank_override* gpo);
 void model_render_glowpoint_add_light(int point_num, const vec3d* pos, const matrix* orient, const glow_point_bank* bank, const glow_point_bank_override* gpo, const polymodel* pm, const polymodel_instance* pmi, const ship* shipp);
 void model_render_immediate(const model_render_params* render_info, int model_num, const matrix* orient, const vec3d* pos, int render = MODEL_RENDER_ALL, bool sort = true);

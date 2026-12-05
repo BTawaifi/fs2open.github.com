@@ -106,6 +106,7 @@ uniform modelData {
 	mat4 velocityPrevViewProj;
 	vec2 velocityUvScale;
 	int prev_transform_stride;
+	int prev_skin_matrix_base;
 #endif
 };
 

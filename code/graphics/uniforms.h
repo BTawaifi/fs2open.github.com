@@ -19,7 +19,8 @@ void convert_model_material(model_uniform_data* data_out,
 							size_t transform_buffer_offset,
 							const matrix4& prev_model_transform,
 							int prev_transform_stride,
-							size_t skin_matrix_base);
+							size_t skin_matrix_base,
+							int prev_skin_matrix_base = -1);
 
 void convert_shadow_material(shadow_uniform_data* data_out,
 							 const matrix4& model_transform,

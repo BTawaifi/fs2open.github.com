@@ -521,7 +521,7 @@ public:
 	vertex_buffer buffer;
 	vertex_buffer trans_buffer;
 
-	// per-DEFPOINTS-source-vertex bone weights from the SKIN chunk; null for rigid submodels
+	// Temporary DEFPOINTS source influences from SKIN; released after vertex buffer packing.
 	std::shared_ptr<model_skin_vertex[]> skin_vertices;
 	uint skin_vertex_count = 0;
 

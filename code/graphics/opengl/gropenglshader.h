@@ -39,8 +39,8 @@ struct opengl_vert_attrib {
 	static constexpr attrib_id RADIUS       = VATTRIB_RADIUS;
 	static constexpr attrib_id UVEC         = VATTRIB_UVEC;
 	static constexpr attrib_id MODEL_MATRIX = VATTRIB_MODEL_MATRIX;
-	// GPU skinning is OpenGL-only (see CAPABILITY_GPU_SKINNING); these locations are never
-	// bound by the Vulkan backend.
+	static constexpr attrib_id EFFECT_MOTION = VATTRIB_EFFECT_MOTION;
+	// Bone inputs occupy dedicated locations after the decal matrix and effect motion.
 	static constexpr attrib_id BONE_INDICES = VATTRIB_BONE_INDICES;
 	static constexpr attrib_id BONE_WEIGHTS = VATTRIB_BONE_WEIGHTS;
 	static constexpr attrib_id NUM_ATTRIBS  = NUM_VERTEX_ATTRIBS;
@@ -56,8 +56,6 @@ template<> struct hash<opengl_vert_attrib::attrib_id> {
 	}
 };
 }
-
-extern SCP_vector<opengl_vert_attrib> GL_vertex_attrib_info;
 
 struct geometry_sdr_params
 {
