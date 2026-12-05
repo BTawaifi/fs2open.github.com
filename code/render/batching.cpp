@@ -177,6 +177,10 @@ static int Straddler_batch_frame = -1;
 static batch_layer batching_layer_of_points(const vec3d* points, int count, float radius)
 {
 	batch_layer result;
+	const auto lensSupport = gr_alcubierre_lens_support();
+	if (lensSupport == AlcubierreLensSupport::Unavailable) {
+		return result;
+	}
 	int straddle = -1;
 	const int kind = shipfx_alcubierre_classify_points(points, count, radius, Batching_emitter_owner, &straddle);
 	if ( kind == 0 ) {
@@ -184,6 +188,11 @@ static batch_layer batching_layer_of_points(const vec3d* points, int count, floa
 	}
 	result.layer = 1;
 	if ( kind == 2 ) {
+		if (lensSupport == AlcubierreLensSupport::DirectOnly) {
+			// With no entry map, stock draws each straddler whole in the
+			// first batch. Do not tag it for duplicate split draws.
+			return {};
+		}
 		// One entry map serves one field, so at most ENTRY_MAPS fields are split per frame; a straddler of another field is
 		// placed by its centre.
 		if ( Entry_owner_frame != Framecount ) {
@@ -929,7 +938,8 @@ void batching_add_distortion_bitmap_rotated(int texture, vertex *pnt, float angl
 		return;
 	}
 
-	if ( !gr_is_capable(gr_capability::CAPABILITY_DISTORTION) ) {
+	if (gr_alcubierre_lens_support() != AlcubierreLensSupport::LegacyDistortion ||
+		!gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
 		return;
 	}
 
@@ -948,7 +958,8 @@ void batching_add_distortion_beam(int texture, vec3d *start, vec3d *end, float w
 		return;
 	}
 
-	if ( !gr_is_capable(gr_capability::CAPABILITY_DISTORTION) ) {
+	if (gr_alcubierre_lens_support() != AlcubierreLensSupport::LegacyDistortion ||
+		!gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
 		return;
 	}
 
@@ -1036,7 +1047,10 @@ static void batching_add_warp_quad(primitive_batch* batch, float array_index)
 
 void batching_add_warp_bubble(int texture, int bubble_id, const AlcubierreBubbleView& view)
 {
-	if (texture < 0 || !gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+	const auto lensSupport = gr_alcubierre_lens_support();
+	if (texture < 0 || lensSupport == AlcubierreLensSupport::Unavailable ||
+		(lensSupport == AlcubierreLensSupport::LegacyDistortion &&
+			!gr_is_capable(gr_capability::CAPABILITY_DISTORTION))) {
 		return;
 	}
 
@@ -1598,6 +1612,12 @@ void batching_render_batch_item(primitive_batch_item* item,
 		const AlcubierreBubbleView* view = batching_get_warp_bubble_view(item->batch_item_info.warp_slot);
 		material_def.set_warp_bubble(view);
 		alcubierre_perf::Scope perf_scope(alcubierre_perf::CPU_LENS_DRAW, alcubierre_perf::GPU_LENS);
+		if (gr_alcubierre_lens_support() == AlcubierreLensSupport::DirectOnly) {
+			// Retain the stock tiled scissor and far-to-near snapshots;
+			// pass 0 comes from the unchanged distortion material default.
+			batching_render_lens_tiles(&material_def, item, layout, buffer_num);
+			return;
+		}
 		const bool loose = alcubierre_lens_config().mode == 3 && batching_lens_use_loose(item->batch_item_info.warp_slot, view);
 		const bool adaptive = alcubierre_lens_config().mode == 3 && batching_lens_res_mode() == 1;
 		const int gpu_query = adaptive ? batching_lens_gpu_begin() : -1;
@@ -1820,6 +1840,18 @@ void batching_load_buffers(int phase)
 		if ( is_distortion != (phase == 1) ) {
 			continue;
 		}
+		if (is_distortion) {
+			const auto lensSupport = gr_alcubierre_lens_support();
+			if (lensSupport == AlcubierreLensSupport::Unavailable ||
+				(lensSupport == AlcubierreLensSupport::DirectOnly && bi.first.mat_type == batch_info::DISTORTION)) {
+				// The native scope may have ended since enqueue. Never carry
+				// a stale unsupported draw into a later frame.
+				if (bi.second.num_verts() > 0) {
+					bi.second.clear();
+				}
+				continue;
+			}
+		}
 		if ( !is_distortion ) {
 			const int layer = bi.first.layer;
 			if ( phase == 2 ? (layer == 0 || (layer == 2 && !Entry_map_ready)) : layer == 1 ) {
@@ -1912,7 +1944,7 @@ static void batching_flush_phase(int phase)
 		Straddler_frame = -1;
 		Entry_map_ready = false;
 		const size_t straddler_vertices = Straddler_batch_frame == Framecount ? batching_straddler_vertices() : 0;
-		if (straddler_vertices > 0) {
+		if (straddler_vertices > 0 && gr_alcubierre_lens_support() == AlcubierreLensSupport::LegacyDistortion) {
 			// Every straddled field needs its map; if one cannot be traced, the straddlers are all drawn whole.
 			bool all_ready = true;
 			bool any_owner = false;
@@ -1948,7 +1980,9 @@ void batching_render_all(bool render_distortions)
 	alcubierre_perf::gpu_end(alcubierre_perf::GPU_FLUSH1, flush1_query);
 
 	if (render_distortions) {
-		batching_lens_gpu_poll();
+		if (gr_alcubierre_lens_support() == AlcubierreLensSupport::LegacyDistortion) {
+			batching_lens_gpu_poll();
+		}
 		// Emitters that are outside every field are drawn over the lenses, unbent.
 		if (Layered_batch_frame == Framecount) {
 			const int flush2_query = alcubierre_perf::gpu_begin();

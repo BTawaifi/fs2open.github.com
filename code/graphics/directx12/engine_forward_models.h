@@ -25,6 +25,8 @@ public:
 		BOOL frontCounterClockwise;
 		bool coverageAlpha = false;
 		bool flipClipY = false;
+		bool colorWritesEnabled = true;
+		int globalStencilMode = GR_STENCIL_NONE;
 	};
 	using ActiveFrame = std::function<std::optional<Frame>()>;
 

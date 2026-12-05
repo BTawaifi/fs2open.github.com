@@ -6,13 +6,17 @@ precision highp float;
 layout (location = 0) in vec4 vertPosition;
 layout (location = 1) in vec4 vertColor;
 layout (location = 2) in vec4 vertTexCoord;
+#ifndef FSO_D3D12_BATCHED_COLOR
 layout (location = 12) in vec4 vertMotion;
+#endif
 
 layout (location = 0) out vec4 fragTexCoord;
 layout (location = 1) out vec4 fragColor;
+#ifndef FSO_D3D12_BATCHED_COLOR
 layout (location = 2) out vec4 fragVelocityCurClip;
 layout (location = 3) out vec4 fragVelocityPrevClip;
 layout (location = 4) out float fragHasMotion;
+#endif
 
 layout (set = 2, binding = 1, std140) uniform matrixData {
 	mat4 modelViewMatrix;
@@ -27,9 +31,11 @@ layout (set = 2, binding = 0, std140) uniform genericData {
 	float layer_width;
 	float layer_height;
 #endif
+#ifndef FSO_D3D12_BATCHED_COLOR
 	mat4 velocityViewProj;
 	mat4 velocityPrevViewProj;
 	vec2 velocityUvScale;
+#endif
 };
 #else
 in vec4 vertPosition;
@@ -60,7 +66,7 @@ void main()
 	fragColor = vertColor * color;
 	gl_Position = projMatrix * modelViewMatrix * vertPosition;
 	fragTexCoord = vertTexCoord;
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(FSO_D3D12_BATCHED_COLOR)
 	// Batched vertices are in world space
 	fragVelocityCurClip = velocityViewProj * vec4(vertPosition.xyz, 1.0);
 	fragVelocityPrevClip = velocityPrevViewProj * vec4(vertPosition.xyz - vertMotion.xyz, 1.0);

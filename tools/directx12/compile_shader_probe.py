@@ -66,6 +66,7 @@ PRESENTATION_STAGES = (
     ("scene-tonemap", "post-v.sdr", "tonemapping-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-copy", "post-v.sdr", "copy-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
     ("scene-gamma", "post-v.sdr", "gamma-correct-f.sdr", ("FSO_D3D12_TOP_LEFT_FULLSCREEN",)),
+    ("batched-sprites-color", "batched-v.sdr", "batched-f.sdr", ("FSO_D3D12_BATCHED_COLOR",)),
     ("alcubierre-direct", "effect-distort-v.sdr", "effect-distort-f.sdr", ("FLAG_ALCUBIERRE", "FSO_D3D12_DIRECT_LENS")),
 )
 
@@ -305,6 +306,43 @@ def verify_direct_lens(info, dump, fragment):
     if reflected != {bool(i): dict(enumerate(expected)) for i, (_, expected) in bindings.items()}:
         raise RuntimeError("DXIL direct lens member offsets disagree with host layout")
 
+def verify_batched_sprites(info, dump, signature, fragment):
+    resources = {("b", 0, 2): 1}
+    resources.update({("t", 32, 1): 1, ("s", 32, 1): 1} if fragment else {("b", 1, 2): 1})
+    if dxil_contract(dump) != resources:
+        raise RuntimeError("DXIL batched sprite resources disagree with native bindings")
+    bindings = {(2, 0): (20, (0, 16), ("vec4", "float"))}
+    if not fragment:
+        bindings[(2, 1)] = (128, (0, 64), ("mat4", "mat4"))
+    blocks = info.get("ubos", [])
+    if {(b["set"], b["binding"]) for b in blocks} != bindings.keys() or len(blocks) != len(bindings):
+        raise RuntimeError("Unexpected batched sprite uniform blocks")
+    for b in blocks:
+        size, offsets, types = bindings[b["set"], b["binding"]]
+        members = info["types"][b["type"]]["members"]
+        if (b["block_size"] != size or tuple(m["offset"] for m in members) != offsets
+                or tuple(m["type"] for m in members) != types):
+            raise RuntimeError("SPIR-V batched sprite uniforms disagree with host layout")
+        if b["binding"] == 1 and not all(m.get("matrix_stride") == 16 for m in members):
+            raise RuntimeError("SPIR-V batched sprite matrix stride disagrees with host layout")
+    textures = [(t["set"], t["binding"], t["type"]) for t in info.get("textures", [])]
+    if textures != ([(1, 1, "sampler2DArray")] if fragment else []):
+        raise RuntimeError("SPIR-V batched sprite base map must be one texture array")
+    constants = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    rows = re.findall(r"(?m)^;\s+(?:row_major\s+)?(float\w*) _\d+_m(\d+);\s+; Offset:\s*(\d+)", constants)
+    expected_rows = [("float4", "0", "0"), ("float", "1", "16")]
+    if not fragment:
+        expected_rows += [("float4x4", "0", "0"), ("float4x4", "1", "64")]
+    if sorted(rows) != sorted(expected_rows):
+        raise RuntimeError("DXIL batched sprite uniform offsets disagree with host layout")
+    expected_inputs = {"texcoord0", "texcoord1"} if fragment else {"texcoord0", "texcoord1", "texcoord2"}
+    expected_outputs = {"sv_target0"} if fragment else {"texcoord0", "texcoord1", "sv_position0"}
+    if (signature["in"].keys() != expected_inputs or signature["out"].keys() != expected_outputs
+            or any(entry["mask"] != "xyzw" or entry["type"] != "float"
+                   for stream in signature.values() for entry in stream.values())):
+        raise RuntimeError("DXIL batched sprite signatures disagree with stock POSITION3/COLOR4/TEX_COORD4")
+
+
 def dxil_signatures(dump):
     # Read the first signature tables (not the later PSV interpolation tables).
     block = dump.split("; Pipeline Runtime Information:",1)[0]
@@ -405,6 +443,8 @@ def main():
                 if group == "alcubierre-direct":
                     verify_direct_lens(reflection, dump, fragment=name == "f")
                 signature = dxil_signatures(dump)
+                if group == "batched-sprites-color":
+                    verify_batched_sprites(reflection, dump, signature, fragment=name == "f")
                 if group == "alcubierre-direct":
                     if name == "v" and set(signature["in"]) != {"texcoord2"}:
                         raise RuntimeError("DXIL direct lens vertex input must be stock TEX_COORD4")

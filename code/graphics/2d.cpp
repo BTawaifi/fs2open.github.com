@@ -2554,6 +2554,7 @@ SCP_vector<const char*> graphics::directx12::missingGameDispatch(const screen& d
 	REQUIRE_DX12_GAME_HOOK(gf_render_primitives_batched);
 	REQUIRE_DX12_GAME_HOOK(gf_update_transform_buffer);
 	REQUIRE_DX12_GAME_HOOK(gf_maybe_create_shader);
+	REQUIRE_DX12_GAME_HOOK(gf_recompile_all_shaders);
 	REQUIRE_DX12_GAME_HOOK(gf_deferred_lighting_begin);
 	REQUIRE_DX12_GAME_HOOK(gf_deferred_lighting_end);
 	REQUIRE_DX12_GAME_HOOK(gf_deferred_lighting_finish);

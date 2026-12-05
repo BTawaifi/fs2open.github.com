@@ -349,6 +349,14 @@ inline int gpu_begin()
 	if (!state().file) {
 		return -1;
 	}
+	// Private or reduced renderers may not publish a complete asynchronous
+	// timestamp lifecycle. Keep CPU profiling active without calling an
+	// absent dispatch hook (including the top-level game pass timers).
+	if (!gr_screen.gf_create_query_object || !gr_screen.gf_query_value ||
+		!gr_screen.gf_query_value_available || !gr_screen.gf_get_query_value ||
+		!gr_screen.gf_delete_query_object) {
+		return -1;
+	}
 	const int query = gr_create_query_object();
 	if (query >= 0) {
 		gr_query_value(query, QueryType::Timestamp);

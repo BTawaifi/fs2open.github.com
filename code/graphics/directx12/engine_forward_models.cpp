@@ -60,7 +60,7 @@ void validateMaterial(const model_material& material)
 	if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported) || material.get_hull_optics() ||
 		material.uses_thick_outlines() || material.is_shadow_casting() || material.get_animated_effect() >= 0 ||
 		material.has_buffer_blend_modes() || material.get_fill_mode() != GR_FILL_MODE_SOLID ||
-		material.get_depth_bias() || material.is_stencil_enabled()) {
+		material.get_depth_bias()) {
 		throw std::invalid_argument("Material requires a D3D12 model pipeline outside the diffuse forward subset");
 	}
 }
@@ -77,6 +77,80 @@ ForwardModel::Blend blendFor(gr_alpha_blend blend)
 	case ALPHA_BLEND_PREMULTIPLIED: return Blend::PremultipliedAlpha;
 	default: throw std::invalid_argument("Unknown engine model blend mode");
 	}
+}
+
+// Keep comparison and operation mapping in step with the primitive D3D12 PSO.
+D3D12_COMPARISON_FUNC stencilComparison(ComparisionFunction f)
+{
+	switch (f) {
+	case ComparisionFunction::Never: return D3D12_COMPARISON_FUNC_NEVER;
+	case ComparisionFunction::Always: return D3D12_COMPARISON_FUNC_ALWAYS;
+	case ComparisionFunction::Less: return D3D12_COMPARISON_FUNC_LESS;
+	case ComparisionFunction::Greater: return D3D12_COMPARISON_FUNC_GREATER;
+	case ComparisionFunction::Equal: return D3D12_COMPARISON_FUNC_EQUAL;
+	case ComparisionFunction::NotEqual: return D3D12_COMPARISON_FUNC_NOT_EQUAL;
+	case ComparisionFunction::LessOrEqual: return D3D12_COMPARISON_FUNC_LESS_EQUAL;
+	case ComparisionFunction::GreaterOrEqual: return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+	}
+	throw std::invalid_argument("Unknown stock model stencil comparison");
+}
+
+D3D12_STENCIL_OP stencilOperation(StencilOperation op)
+{
+	switch (op) {
+	case StencilOperation::Keep: return D3D12_STENCIL_OP_KEEP;
+	case StencilOperation::Zero: return D3D12_STENCIL_OP_ZERO;
+	case StencilOperation::Replace: return D3D12_STENCIL_OP_REPLACE;
+	case StencilOperation::Increment: return D3D12_STENCIL_OP_INCR_SAT;
+	case StencilOperation::IncrementWrap: return D3D12_STENCIL_OP_INCR;
+	case StencilOperation::Decrement: return D3D12_STENCIL_OP_DECR_SAT;
+	case StencilOperation::DecrementWrap: return D3D12_STENCIL_OP_DECR;
+	case StencilOperation::Invert: return D3D12_STENCIL_OP_INVERT;
+	}
+	throw std::invalid_argument("Unknown stock model stencil operation");
+}
+
+struct ModelStencil {
+	ForwardModel::Stencil state;
+	UINT8 reference = 0;
+};
+
+ModelStencil stencilFor(const model_material& material, int globalMode)
+{
+	ModelStencil result{};
+	auto& stencil = result.state;
+	if (material.is_stencil_enabled()) {
+		const auto& func = material.get_stencil_func();
+		const auto compare = stencilComparison(func.compare);
+		const auto face = [compare](const material::StencilOp& op) {
+			return D3D12_DEPTH_STENCILOP_DESC{stencilOperation(op.stencilFailOperation),
+				stencilOperation(op.depthFailOperation), stencilOperation(op.successOperation), compare};
+		};
+		stencil.enabled = TRUE;
+		stencil.readMask = static_cast<UINT8>(func.mask & 0xff);
+		stencil.writeMask = static_cast<UINT8>(material.get_stencil_mask() & 0xff);
+		stencil.front = face(material.get_front_stencil_op());
+		stencil.back = face(material.get_back_stencil_op());
+		result.reference = static_cast<UINT8>(func.ref & 0xff);
+		return result;
+	}
+	switch (globalMode) {
+	case GR_STENCIL_NONE:
+		return result;
+	case GR_STENCIL_READ:
+		stencil.enabled = TRUE;
+		stencil.front.StencilFunc = stencil.back.StencilFunc = D3D12_COMPARISON_FUNC_NOT_EQUAL;
+		break;
+	case GR_STENCIL_WRITE:
+		stencil.enabled = TRUE;
+		stencil.writeMask = 0xff;
+		stencil.front.StencilPassOp = stencil.back.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+		break;
+	default:
+		throw std::invalid_argument("Unknown stock model global stencil mode");
+	}
+	result.reference = 1;
+	return result;
 }
 
 ForwardModel::Format formatFor(const model_material& material, const EngineForwardModels::Frame& frame, bool glow)
@@ -96,9 +170,10 @@ ForwardModel::Format formatFor(const model_material& material, const EngineForwa
 	}
 	format.blend = blendFor(material.get_blend_mode());
 	const auto mask = material.get_color_mask();
-	format.colorWriteMask = (mask.x ? D3D12_COLOR_WRITE_ENABLE_RED : 0) |
-		(mask.y ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) | (mask.z ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) |
-		(mask.w ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
+	format.colorWriteMask = frame.colorWritesEnabled
+		? (mask.x ? D3D12_COLOR_WRITE_ENABLE_RED : 0) | (mask.y ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) |
+			(mask.z ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) | (mask.w ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0)
+		: 0;
 	format.coverageAlpha = frame.coverageAlpha;
 	return format;
 }
@@ -174,6 +249,7 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 			f.depthWrite == format.depthWrite && f.cull == format.cull && f.glow == format.glow &&
 			f.depthCompare == format.depthCompare && f.blend == format.blend &&
 			f.colorWriteMask == format.colorWriteMask && f.coverageAlpha == format.coverageAlpha &&
+			f.stencil == format.stencil &&
 			f.frontCounterClockwise == format.frontCounterClockwise && entry.stride == mesh.stride &&
 			sameNativeLayout(entry.layout, mesh.layout)) {
 			return *entry.pipeline;
@@ -230,7 +306,9 @@ void EngineForwardModels::install(screen& dispatch)
 		const auto map = material->get_texture_map(TM_BASE_TYPE);
 		const auto glowMap = material->get_texture_map(TM_GLOW_TYPE);
 		const auto sampler = samplerFor(*material);
-		const auto format = formatFor(*material, *frame, glowMap >= 0);
+		const auto stencil = stencilFor(*material, frame->globalStencilMode);
+		auto format = formatFor(*material, *frame, glowMap >= 0);
+		format.stencil = stencil.state;
 		const bool fog = material->is_fogged();
 		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit(), fog);
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
@@ -269,7 +347,7 @@ void EngineForwardModels::install(screen& dispatch)
 			std::memcpy(constants.cpu + offsetof(ModelData, projMatrix), &projection, sizeof(projection));
 		}
 		selectedPipeline.bind(frame->recording.commands, frame->descriptors, frame->upload, frame->target,
-			constants, texture, sampler, glow);
+			constants, texture, sampler, glow, stencil.reference);
 		recordModelPart(frame->recording.commands, _buffers, frame->upload, *source, *mesh, group);
 	};
 }

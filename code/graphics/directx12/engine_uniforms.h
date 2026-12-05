@@ -12,6 +12,7 @@ class EngineUniforms {
 public:
 	explicit EngineUniforms(const BufferStore& buffers) : _buffers(buffers) {}
 	void install(screen& dispatch);
+	void clearBindings() noexcept { _ranges = {}; }
 	FrameUpload::Slice constants(uniform_block_type block, FrameUpload& frame,
 		std::size_t requiredBytes) const;
 

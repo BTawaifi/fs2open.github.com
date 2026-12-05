@@ -21,6 +21,7 @@ FAMILIES = {
     "ToneMap": "scene-tonemap",
     "SceneCopy": "scene-copy",
     "Gamma": "scene-gamma",
+    "BatchedSprites": "batched-sprites-color",
     "AlcubierreDirect": "alcubierre-direct",
 }
 FAMILIES.update({

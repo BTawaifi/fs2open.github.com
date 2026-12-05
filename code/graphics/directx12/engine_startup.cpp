@@ -1,14 +1,123 @@
 #include "engine_startup.h"
+#include "shader_pack.h"
 
 #include "bmpman/bmpman.h"
 #include "graphics/grinternal.h"
 
 #include <algorithm>
+#include <cstring>
+#include <optional>
+#include <string>
 #include <stdexcept>
 #include <utility>
 
 namespace graphics::directx12 {
 namespace {
+
+#define MODEL_SDR_FLAG_MODE_CPP
+#include "def_files/data/effects/model_shader_flags.h"
+#undef MODEL_SDR_FLAG_MODE_CPP
+#undef SDR_FLAG
+
+struct AuditedVariant {
+	StockShader shader;
+	const char* name;
+};
+// Model index bits are lit=1, HDR=2, glow=4, fog=8. All are diffuse
+// variants; do not use any as a substitute for an untextured model.
+constexpr std::array<AuditedVariant, 16> ForwardVariants{{
+	{StockShader::ForwardDiffuse, "forward diffuse"},
+	{StockShader::ForwardLit, "forward lit diffuse"},
+	{StockShader::ForwardDiffuseHdr, "forward diffuse HDR"},
+	{StockShader::ForwardLitHdr, "forward lit diffuse HDR"},
+	{StockShader::ForwardGlow, "forward diffuse/glow"},
+	{StockShader::ForwardLitGlow, "forward lit diffuse/glow"},
+	{StockShader::ForwardGlowHdr, "forward diffuse/glow HDR"},
+	{StockShader::ForwardLitGlowHdr, "forward lit diffuse/glow HDR"},
+	{StockShader::ForwardDiffuseFog, "forward diffuse fog"},
+	{StockShader::ForwardLitFog, "forward lit diffuse fog"},
+	{StockShader::ForwardDiffuseHdrFog, "forward diffuse HDR fog"},
+	{StockShader::ForwardLitHdrFog, "forward lit diffuse HDR fog"},
+	{StockShader::ForwardGlowFog, "forward diffuse/glow fog"},
+	{StockShader::ForwardLitGlowFog, "forward lit diffuse/glow fog"},
+	{StockShader::ForwardGlowHdrFog, "forward diffuse/glow HDR fog"},
+	{StockShader::ForwardLitGlowHdrFog, "forward lit diffuse/glow HDR fog"},
+}};
+constexpr AuditedVariant DefaultMaterial{StockShader::DefaultMaterial, "default material"};
+constexpr AuditedVariant ToneMap{StockShader::ToneMap, "SDR tone map"};
+constexpr AuditedVariant SceneCopy{StockShader::SceneCopy, "scene copy"};
+constexpr AuditedVariant Gamma{StockShader::Gamma, "SDR gamma"};
+constexpr AuditedVariant BatchedSprites{StockShader::BatchedSprites, "batched color sprites"};
+constexpr AuditedVariant DirectLens{StockShader::AlcubierreDirect, "private Alcubierre direct lens"};
+
+bool hasAuditedPair(StockShader shader)
+{
+	const auto pair = embeddedStockShader(shader);
+	const auto valid = [](const D3D12_SHADER_BYTECODE& code) {
+		return code.pShaderBytecode && code.BytecodeLength >= 4 &&
+			std::memcmp(code.pShaderBytecode, "DXBC", 4) == 0;
+	};
+	return valid(pair.vertex) && valid(pair.pixel);
+}
+
+void requireAuditedPack(bool directLens)
+{
+	const auto require = [](const AuditedVariant& variant) {
+		if (!hasAuditedPair(variant.shader)) {
+			throw std::runtime_error(std::string("D3D12 development startup missing audited DXIL pair: ") +
+				variant.name);
+		}
+	};
+	for (const auto variant : {DefaultMaterial, ToneMap, SceneCopy, Gamma, BatchedSprites}) {
+		require(variant);
+	}
+	for (const auto& variant : ForwardVariants) {
+		require(variant);
+	}
+	if (directLens) {
+		require(DirectLens);
+	}
+}
+
+std::optional<StockShader> warmupVariant(shader_type type, unsigned flags, bool directLens)
+{
+	switch (type) {
+	case SDR_TYPE_DEFAULT_MATERIAL:
+		return flags == 0 ? std::optional{DefaultMaterial.shader} : std::nullopt;
+	case SDR_TYPE_POST_PROCESS_TONEMAPPING:
+		return flags == 0 ? std::optional{ToneMap.shader} : std::nullopt;
+	case SDR_TYPE_COPY:
+		return flags == 0 ? std::optional{SceneCopy.shader} : std::nullopt;
+	case SDR_TYPE_GAMMA_BLIT:
+		return flags == 0 ? std::optional{Gamma.shader} : std::nullopt;
+	case SDR_TYPE_BATCHED_BITMAP:
+		return flags == 0 ? std::optional{BatchedSprites.shader} : std::nullopt;
+	case SDR_TYPE_EFFECT_DISTORTION:
+		return directLens && flags == SDR_FLAG_DISTORT_ALCUBIERRE ?
+			std::optional{DirectLens.shader} : std::nullopt;
+	case SDR_TYPE_MODEL: {
+		constexpr unsigned supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_LIGHT |
+			MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_GLOW | MODEL_SDR_FLAG_FOG;
+		if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported)) {
+			return std::nullopt;
+		}
+		const unsigned index = (flags & MODEL_SDR_FLAG_LIGHT ? 1u : 0u) |
+			(flags & MODEL_SDR_FLAG_HDR ? 2u : 0u) | (flags & MODEL_SDR_FLAG_GLOW ? 4u : 0u) |
+			(flags & MODEL_SDR_FLAG_FOG ? 8u : 0u);
+		return ForwardVariants[index].shader;
+	}
+	default:
+		return std::nullopt;
+	}
+}
+
+int maybeWarmStockShader(shader_type type, unsigned flags, bool directLens)
+{
+	const auto kind = warmupVariant(type, flags, directLens);
+	// This ID names an exact embedded pair, not an eagerly created D3D12
+	// PSO. PSOs still depend on input layout, blend/depth, and target format.
+	return kind && hasAuditedPair(*kind) ? static_cast<int>(*kind) : -1;
+}
 
 // The same clip-relative fields consumed by the shared UI. The
 // bridge uses these fields to emit a top-left native scissor at draw time.
@@ -189,6 +298,8 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	if (!props.width || !props.height || !props.display || props.enable_opengl || props.enable_vulkan) {
 		throw std::invalid_argument("D3D12 development startup requires a sized native viewport and a display");
 	}
+	const bool directLens = options.directLens;
+	requireAuditedPack(directLens);
 	_viewport = platform.createDirect3D12DevelopmentViewport(props);
 	if (!_viewport || !_viewport->toSDLWindow()) {
 		throw std::runtime_error("Could not create a Windows D3D12 development viewport");
@@ -196,11 +307,12 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 	_bridge = std::make_unique<EngineFrameBridge>(_viewport->toSDLWindow(), gr_screen, std::move(options));
 	_restoreDispatch = [set = gr_screen.gf_set_clip, reset = gr_screen.gf_reset_clip,
 			property = gr_screen.gf_get_property, capable = gr_screen.gf_is_capable,
-			coordinates = clipValues(ClipCoordinates), measures = clipValues(ClipMeasures)]() mutable noexcept {
+			warmup = gr_screen.gf_maybe_create_shader, coordinates = clipValues(ClipCoordinates), measures = clipValues(ClipMeasures)]() mutable noexcept {
 		gr_screen.gf_set_clip = std::move(set);
 		gr_screen.gf_reset_clip = std::move(reset);
 		gr_screen.gf_get_property = std::move(property);
 		gr_screen.gf_is_capable = std::move(capable);
+		gr_screen.gf_maybe_create_shader = std::move(warmup);
 		restoreClipValues(coordinates, ClipCoordinates);
 		restoreClipValues(measures, ClipMeasures);
 	};
@@ -213,6 +325,9 @@ EngineStartup::EngineStartup(os::GraphicsOperations& platform, const os::ViewPor
 		gr_screen.gf_reset_clip = resetClip;
 		gr_screen.gf_get_property = getProperty;
 		gr_screen.gf_is_capable = hasCapability;
+		gr_screen.gf_maybe_create_shader = [directLens](shader_type type, unsigned flags) {
+			return maybeWarmStockShader(type, flags, directLens);
+		};
 		gr_screen.gf_reset_clip();
 		initializingBitmaps = true;
 		bm_init();

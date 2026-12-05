@@ -793,6 +793,12 @@ enum class EffectSnapshotMode {
 	LensRefresh, // Between native lenses; refresh only the lens texture when it is usable.
 };
 
+enum class AlcubierreLensSupport {
+	LegacyDistortion, // Unchanged OpenGL/Vulkan path and capability checks.
+	Unavailable,      // No lens in the current native rendering scope.
+	DirectOnly,       // Restricted private path: direct lens, no maps or ordinary distortion.
+};
+
 typedef struct screen {
 	int max_w = 0, max_h = 0; // Width and height
 	int max_w_unscaled = 0, max_h_unscaled = 0;
@@ -957,6 +963,7 @@ typedef struct screen {
 	std::function<void()> gf_scene_texture_begin;
 	std::function<void()> gf_scene_texture_end;
 	std::function<void(EffectSnapshotMode)> gf_copy_effect_texture;
+	std::function<AlcubierreLensSupport()> gf_alcubierre_lens_support;
 
 	std::function<void(int zbias)> gf_zbias;
 
@@ -1394,6 +1401,11 @@ inline void gr_flush_mapped_buffer(gr_buffer_handle handle, size_t offset, size_
 inline void gr_copy_effect_texture(EffectSnapshotMode mode = EffectSnapshotMode::Scene)
 {
 	gr_screen.gf_copy_effect_texture(mode);
+}
+inline AlcubierreLensSupport gr_alcubierre_lens_support()
+{
+	return gr_screen.gf_alcubierre_lens_support ? gr_screen.gf_alcubierre_lens_support()
+	                                           : AlcubierreLensSupport::LegacyDistortion;
 }
 
 #define gr_post_process_set_effect GR_CALL(gr_screen.gf_post_process_set_effect)

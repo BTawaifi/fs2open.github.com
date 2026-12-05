@@ -1,9 +1,11 @@
 #include "engine_frame_bridge.h"
+#include "engine_batched_sprites.h"
 #include "engine_direct_lens.h"
 #include "shader_pack.h"
 
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
+#include "graphics/matrix.h"
 #include "render/batching.h"
 
 #include <algorithm>
@@ -56,6 +58,7 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 	const auto primitive = requireShader(StockShader::DefaultMaterial);
 	_primitives = std::make_unique<EnginePrimitives>(device, primitive.vertex, primitive.pixel,
 		[this](bool needsDepthStencil) { return primitiveTarget(needsDepthStencil); });
+	_batchedSprites = std::make_unique<EngineBatchedSprites>(device, _primitives->buffers(), _primitives->bitmaps());
 	_models = std::make_unique<EngineForwardModels>(device, _primitives->buffers(), _primitives->uniforms(),
 		_primitives->bitmaps(), modelShader(StockShader::ForwardDiffuse), modelShader(StockShader::ForwardDiffuseHdr),
 		modelShader(StockShader::ForwardLit), modelShader(StockShader::ForwardLitHdr),
@@ -116,6 +119,7 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_push_debug_group);
 	remember(_dispatch.gf_pop_debug_group);
 	remember(_dispatch.gf_render_primitives);
+	remember(_dispatch.gf_render_primitives_batched);
 	remember(_dispatch.gf_render_model);
 	remember(_dispatch.gf_render_primitives_distortion);
 	remember(_dispatch.gf_setup_frame);
@@ -123,8 +127,10 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_scene_texture_begin);
 	remember(_dispatch.gf_scene_texture_end);
 	remember(_dispatch.gf_copy_effect_texture);
+	remember(_dispatch.gf_alcubierre_lens_support);
 	remember(_dispatch.gf_set_clear_color);
 	remember(_dispatch.gf_clear);
+	remember(_dispatch.gf_clear_states);
 	remember(_dispatch.gf_zbuffer_clear);
 	remember(_dispatch.gf_zbuffer_get);
 	remember(_dispatch.gf_zbuffer_set);
@@ -147,6 +153,22 @@ void EngineFrameBridge::install()
 	High_dynamic_range = false;
 	_primitives->install(_dispatch);
 	_models->install(_dispatch);
+	_dispatch.gf_render_primitives_batched = [this](batched_bitmap_material* material, primitive_type type,
+		vertex_layout* layout, int first, int count, gr_buffer_handle buffer) {
+		if (!count) {
+			return;
+		}
+		if (!material || !layout) {
+			throw std::invalid_argument("D3D12 stock batched sprite requires material and layout");
+		}
+		const auto stencil = _primitives->stencilMode();
+		const auto draw = primitiveTarget(stencil != GR_STENCIL_NONE || material->is_stencil_enabled() ||
+			material->get_depth_mode() != ZBUFFER_TYPE_NONE);
+		if (draw) {
+			_batchedSprites->draw(*draw, *material, type, *layout, first, count, buffer,
+				stencil, _primitives->colorWritesEnabled());
+		}
+	};
 	_dispatch.gf_sync_fence = [this]() -> gr_sync {
 		auto owned = std::make_unique<SwapChain::Checkpoint>(_viewport.synchronizationPoint());
 		const auto token = owned.get();
@@ -173,6 +195,10 @@ void EngineFrameBridge::install()
 			_viewport.captureEffectSnapshot(batching_warp_bubbles_queued(), mode == EffectSnapshotMode::LensRefresh);
 		}
 	};
+	_dispatch.gf_alcubierre_lens_support = [this] {
+		return _directLens && _phase == Phase::Scene && !_skipped && !_bitmapTarget
+			? AlcubierreLensSupport::DirectOnly : AlcubierreLensSupport::Unavailable;
+	};
 	if (_directLens) {
 		_dispatch.gf_render_primitives_distortion = [this](distortion_material* material, primitive_type type,
 			vertex_layout* layout, int first, int count, gr_buffer_handle buffer) {
@@ -196,6 +222,16 @@ void EngineFrameBridge::install()
 		};
 	}
 	_dispatch.gf_clear = [this] { clearColor(); };
+	_dispatch.gf_clear_states = [this] {
+		// Shared batching ends by resetting draw state. Cull, fill and
+		// depth bias are already drawn from each D3D12 material's PSO.
+		gr_zbuffering = gr_global_zbuffering = 1;
+		gr_zbuffering_mode = GR_ZBUFF_READ;
+		_alphaThreshold = 0;
+		_primitives->resetOutputState();
+		_primitives->uniforms().clearBindings();
+		gr_matrix_on_frame();
+	};
 	_dispatch.gf_set_clear_color = [this](int red, int green, int blue) {
 		auto& color = _dispatch.current_clear_color;
 		color.red = static_cast<ubyte>(std::clamp(red, 0, 255));
@@ -603,7 +639,7 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 	return EngineForwardModels::Frame{frame, _viewport.transientUpload(),
 		_viewport.transientDescriptors(), {color, depth, *vp, area},
 		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise,
-		false, _bitmapTarget.has_value()};
+		false, _bitmapTarget.has_value(), _primitives->colorWritesEnabled(), _primitives->stencilMode()};
 }
 
 } // namespace graphics::directx12

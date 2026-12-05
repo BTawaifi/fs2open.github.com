@@ -19,11 +19,18 @@ constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 1},
 };
 
+struct BatchedColorData {
+	float color[4];
+	float intensity;
+};
+static_assert(sizeof(BatchedColorData) == 20 && offsetof(BatchedColorData, intensity) == 16);
+static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, projMatrix) == 64);
+
 std::vector<std::uint8_t> shaderBytes(D3D12_SHADER_BYTECODE bytes)
 {
 	if (!bytes.pShaderBytecode || bytes.BytecodeLength < 4 ||
 		std::memcmp(bytes.pShaderBytecode, "DXBC", 4) != 0) {
-		throw std::invalid_argument("Expected stock default material shader bytecode");
+		throw std::invalid_argument("Expected stock primitive shader bytecode");
 	}
 	const auto* data = static_cast<const std::uint8_t*>(bytes.pShaderBytecode);
 	return {data, data + bytes.BytecodeLength};
@@ -186,8 +193,10 @@ D3D12_TEXTURE_ADDRESS_MODE samplerAddress(const material& state)
 
 } // namespace
 
-DefaultMaterialPass::DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
-	: _device(device), _layout(device, Registers, std::size(Registers)), _vertex(shaderBytes(vertex)), _pixel(shaderBytes(pixel))
+DefaultMaterialPass::DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
+	ShaderFamily family)
+	: _device(device), _layout(device, Registers, std::size(Registers)), _family(family),
+	  _vertex(shaderBytes(vertex)), _pixel(shaderBytes(pixel))
 {
 	requireStockShaderSupport(device);
 }
@@ -247,7 +256,7 @@ ID3D12PipelineState* DefaultMaterialPass::pipeline(const InputAssembly& ia, cons
 	}
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> compiled;
 	check(_device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(compiled.GetAddressOf())),
-		"Create shared stock default-material D3D12 pipeline");
+		"Create shared stock primitive D3D12 pipeline");
 	return _pipelines.emplace(std::move(key), std::move(compiled)).first->second.Get();
 }
 
@@ -267,28 +276,36 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	const auto ia = describeInput(draw.layout, (1u << VATTRIB_POSITION) | (1u << VATTRIB_COLOR) |
 		(1u << VATTRIB_TEXCOORD));
 	auto* pso = pipeline(ia, target, draw);
-	genericData_default_material_v_sdr data{};
-	const auto& plane = draw.state.get_clip_plane();
-	if (plane.enabled) {
-		data.modelMatrix = gr_model_matrix_stack.get_transform();
-		data.clipEnabled = 1;
-		data.clipEquation.a1d[0] = plane.normal.xyz.x;
-		data.clipEquation.a1d[1] = plane.normal.xyz.y;
-		data.clipEquation.a1d[2] = plane.normal.xyz.z;
-		data.clipEquation.a1d[3] = -vm_vec_dot(&plane.normal, &plane.position);
-	} else {
-		vm_matrix4_set_identity(&data.modelMatrix);
-	}
 	const auto rgba = draw.state.get_color();
-	for (unsigned i = 0; i < 4; ++i) {
-		data.color.a1d[i] = rgba.a1d[i];
-	}
-	data.baseMapIndex = static_cast<int>(draw.layer);
-	data.alphaTexture = draw.state.get_texture_type() == TCACHE_TYPE_AABITMAP;
-	data.noTexturing = draw.state.get_texture_map(TM_BASE_TYPE) < 0;
-	data.srgb = target.hdr;
-	data.intensity = draw.state.get_color_scale();
-	data.alphaThreshold = draw.alphaThreshold;
+	const auto generic = [&] {
+		if (_family == ShaderFamily::BatchedSprites) {
+			const BatchedColorData data{{rgba.a1d[0], rgba.a1d[1], rgba.a1d[2], rgba.a1d[3]},
+				draw.state.get_color_scale()};
+			return upload.uploadConstants(&data, sizeof(data));
+		}
+		genericData_default_material_v_sdr data{};
+		const auto& plane = draw.state.get_clip_plane();
+		if (plane.enabled) {
+			data.modelMatrix = gr_model_matrix_stack.get_transform();
+			data.clipEnabled = 1;
+			data.clipEquation.a1d[0] = plane.normal.xyz.x;
+			data.clipEquation.a1d[1] = plane.normal.xyz.y;
+			data.clipEquation.a1d[2] = plane.normal.xyz.z;
+			data.clipEquation.a1d[3] = -vm_vec_dot(&plane.normal, &plane.position);
+		} else {
+			vm_matrix4_set_identity(&data.modelMatrix);
+		}
+		for (unsigned i = 0; i < 4; ++i) {
+			data.color.a1d[i] = rgba.a1d[i];
+		}
+		data.baseMapIndex = static_cast<int>(draw.layer);
+		data.alphaTexture = draw.state.get_texture_type() == TCACHE_TYPE_AABITMAP;
+		data.noTexturing = draw.state.get_texture_map(TM_BASE_TYPE) < 0;
+		data.srgb = target.hdr;
+		data.intensity = draw.state.get_color_scale();
+		data.alphaThreshold = draw.alphaThreshold;
+		return upload.uploadConstants(&data, sizeof(data));
+	}();
 	graphics::matrix_uniforms matrices{gr_model_view_matrix, gr_projection_matrix};
 	if (target.flipClipY) {
 		for (std::size_t column = 0; column < 4; ++column) {
@@ -309,7 +326,6 @@ void DefaultMaterialPass::draw(ID3D12GraphicsCommandList* list, BufferStore& buf
 	default:
 		throw std::invalid_argument("Unknown clip-depth convention for engine primitive");
 	}
-	const auto generic = upload.uploadConstants(&data, sizeof(data));
 	const auto viewProj = upload.uploadConstants(&matrices, sizeof(matrices));
 	upload.retain(draw.texture.resource());
 	const auto tables = _layout.reserve(descriptors);

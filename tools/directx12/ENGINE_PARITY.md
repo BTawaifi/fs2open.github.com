@@ -153,9 +153,10 @@ Between lenses a dedicated refresh leaves the original distortion snapshot
 intact; if no dedicated source is available the ordinary snapshot is the
 fallback. An opt-in development hook now binds the stock direct Alcubierre
 ray pass to that HDR input and the active scene depth, with audited
-uniforms, stock batch vertices, and no cubemap. It does not advertise
-distortion support to the game: adaptive map, entry and resolve paths,
-ordinary distortion, and visible output still need validation.
+uniforms, stock batch vertices, and no cubemap. The private bridge now
+lets shared batching queue a direct-only lens inside an active scene.
+It does not advertise generic distortion: adaptive map, entry and resolve
+paths, ordinary distortion, and visible output still need validation.
 An embedded-shader fixture distinguishes the ordinary snapshot from the
 updated smallest lens mip. Linked fixtures also cover startup, target
 orientation, and known-pixel model blend/depth and fog. No linked Windows
@@ -164,9 +165,14 @@ engine runtime or physical GPU validation has run for this checkpoint.
 Private startup can own the platform object like `gr_init` and report
 native constant-buffer limits. The shared uniform ring can now take real
 queue checkpoints: unsubmitted work is pending and discarded frames resolve
-against the last actual submission. Primitive stencil and color-write gates
-are installed, but model clipping and actual HUD acceptance are unverified.
+against the last actual submission. Primitive and textured forward-model
+stencil and color-write gates are installed; actual HUD acceptance and
+untextured/outline model rendering remain unverified.
 A file-backed fixture covers indexed PNG and PCX, including independent
-palette color, raw indices and HUD coverage. The desktop dispatch audit
-reports null required hooks; complete UI, movies, remaining model passes
+palette color, raw indices and HUD coverage. Audited DXIL is checked at
+private startup; shader warmup maps only installed exact permutations.
+The batched sprite path uses stock single-texture color draws; animated
+arrays (including stock motion debris), layers and motion output remain
+gaps. The desktop dispatch audit reports null required hooks, not full
+capabilities. Complete UI, movies, remaining model passes, restart cleanup
 and actual game startup are still gates.

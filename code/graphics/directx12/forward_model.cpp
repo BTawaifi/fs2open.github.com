@@ -61,6 +61,16 @@ D3D12_RENDER_TARGET_BLEND_DESC blendState(const ForwardModel::Format& format)
 
 } // namespace
 
+bool ForwardModel::Stencil::operator==(const Stencil& other) const noexcept
+{
+	const auto sameFace = [](const D3D12_DEPTH_STENCILOP_DESC& a, const D3D12_DEPTH_STENCILOP_DESC& b) {
+		return a.StencilFailOp == b.StencilFailOp && a.StencilDepthFailOp == b.StencilDepthFailOp &&
+			a.StencilPassOp == b.StencilPassOp && a.StencilFunc == b.StencilFunc;
+	};
+	return enabled == other.enabled && (!enabled || (readMask == other.readMask && writeMask == other.writeMask &&
+		sameFace(front, other.front) && sameFace(back, other.back)));
+}
+
 ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
 	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
 	: _device(device), _layout(device, Registers, std::size(Registers)), _glow(format.glow),
@@ -70,6 +80,10 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
 		((format.depthCompare || format.depthWrite) && !_hasDepth)) {
 		throw std::invalid_argument("Stock model pipeline requires shaders, vertex input, color and any enabled depth");
+	}
+	if (format.stencil.enabled && format.depth != DXGI_FORMAT_D24_UNORM_S8_UINT &&
+		format.depth != DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+		throw std::invalid_argument("Stock model stencil requires a stencil-capable DSV");
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
 	pso.pRootSignature = _layout.signature();
@@ -84,9 +98,12 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 	pso.DepthStencilState.DepthEnable = format.depthCompare || format.depthWrite;
 	pso.DepthStencilState.DepthWriteMask = format.depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
 	pso.DepthStencilState.DepthFunc = format.depthCompare ? D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_ALWAYS;
-	pso.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
-		D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
-	pso.DepthStencilState.BackFace = pso.DepthStencilState.FrontFace;
+	const Stencil stencil = format.stencil.enabled ? format.stencil : Stencil{};
+	pso.DepthStencilState.StencilEnable = stencil.enabled;
+	pso.DepthStencilState.StencilReadMask = stencil.readMask;
+	pso.DepthStencilState.StencilWriteMask = stencil.writeMask;
+	pso.DepthStencilState.FrontFace = stencil.front;
+	pso.DepthStencilState.BackFace = stencil.back;
 	pso.BlendState.RenderTarget[0] = blendState(format);
 	pso.SampleMask = UINT_MAX;
 	pso.SampleDesc.Count = 1;
@@ -99,7 +116,7 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 
 void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
-	const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow) const
+	const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow, UINT8 stencilRef) const
 {
 	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
@@ -139,6 +156,7 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 	_layout.apply(list, descriptors, tables);
 	list->SetPipelineState(_pipeline.Get());
 	list->OMSetRenderTargets(1, &target.color, FALSE, _hasDepth ? &target.depth : nullptr);
+	list->OMSetStencilRef(stencilRef);
 	list->RSSetViewports(1, &target.viewport);
 	list->RSSetScissorRects(1, &target.scissor);
 }

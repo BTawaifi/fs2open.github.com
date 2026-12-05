@@ -12,6 +12,16 @@ class ForwardModel {
 public:
 	static constexpr UINT ModelDataBytes = 1260;
 	enum class Blend { Opaque, Additive, AlphaAdditive, StraightAlpha, SourceColor, PremultipliedAlpha };
+	struct Stencil {
+		BOOL enabled = FALSE;
+		UINT8 readMask = 0xff;
+		UINT8 writeMask = 0;
+		D3D12_DEPTH_STENCILOP_DESC front{D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+			D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+		D3D12_DEPTH_STENCILOP_DESC back = front;
+
+		bool operator==(const Stencil& other) const noexcept;
+	};
 	struct Format {
 		DXGI_FORMAT color;
 		DXGI_FORMAT depth;
@@ -23,6 +33,7 @@ public:
 		Blend blend = Blend::Opaque;
 		UINT8 colorWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 		bool coverageAlpha = false;
+		Stencil stencil{};
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -34,7 +45,7 @@ public:
 		D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel);
 	void bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 		const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
-		const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow = nullptr) const;
+		const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow = nullptr, UINT8 stencilRef = 0) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;

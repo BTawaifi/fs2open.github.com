@@ -10,6 +10,7 @@
 namespace graphics::directx12 {
 
 class EngineDirectLens;
+class EngineBatchedSprites;
 
 // Private development bridge for the game's shared draw dispatch. This is
 // deliberately not a selectable renderer. The screen and SDL_Window must
@@ -88,6 +89,7 @@ private:
 	Options _options;
 	std::vector<std::function<void()>> _restore;
 	std::unique_ptr<EnginePrimitives> _primitives;
+	std::unique_ptr<EngineBatchedSprites> _batchedSprites;
 	std::unique_ptr<EngineForwardModels> _models;
 	std::unique_ptr<EngineDirectLens> _directLens;
 	std::unique_ptr<FullscreenPass> _copy, _tone;

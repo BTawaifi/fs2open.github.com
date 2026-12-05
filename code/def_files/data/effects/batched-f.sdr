@@ -10,11 +10,13 @@ layout(location=0) out vec4 fragOut0;
 #ifdef VULKAN
 layout (location = 0) in vec4 fragTexCoord;
 layout (location = 1) in vec4 fragColor;
+#ifndef FSO_D3D12_BATCHED_COLOR
 layout (location = 2) in vec4 fragVelocityCurClip;
 layout (location = 3) in vec4 fragVelocityPrevClip;
 layout (location = 4) in float fragHasMotion;
 
 layout (location = 6) out vec4 fragOut6;
+#endif
 
 layout (set = 1, binding = 1) uniform sampler2DArray baseMap;
 
@@ -26,12 +28,16 @@ layout (set = 2, binding = 0, std140) uniform genericData {
 	float layer_width;
 	float layer_height;
 #endif
+#ifndef FSO_D3D12_BATCHED_COLOR
 	mat4 velocityViewProj;
 	mat4 velocityPrevViewProj;
 	vec2 velocityUvScale;
+#endif
 };
 
+#ifndef FSO_D3D12_BATCHED_COLOR
 #include "motion-vectors.sdr"
+#endif
 #else
 in vec4 fragTexCoord;
 in vec4 fragColor;
@@ -67,7 +73,7 @@ void main()
 	vec4 blendColor = vec4(srgb_to_linear(fragColor.rgb), fragColor.a);
 
 	fragOut0 = baseColor * blendColor * intensity;
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(FSO_D3D12_BATCHED_COLOR)
 	fragOut6 = effect_motion(fragVelocityCurClip, fragVelocityPrevClip, fragHasMotion, velocityUvScale, fragOut0);
 #endif
 }

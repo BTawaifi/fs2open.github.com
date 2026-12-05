@@ -8,11 +8,13 @@
 #include "graphics/grinternal.h"
 #include "graphics/material.h"
 #include "graphics/matrix.h"
+#include "graphics/shader_types.h"
 #include "graphics/util/uniform_structs.h"
 #include "graphics/util/UniformBufferManager.h"
 #include "graphics/directx12/viewport.h"
 #include "ship/alcubierre_render.h"
 #include "pcxutils/pcxutils.h"
+#include "render/batching.h"
 
 #include <SDL3/SDL.h>
 
@@ -20,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -201,7 +204,8 @@ std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRend
 }
 
 void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1,
-	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE, bool fog = false)
+	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE, bool fog = false,
+	const std::function<void(model_material&)>& configure = {})
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
@@ -257,6 +261,9 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	state.set_texture_map(TM_BASE_TYPE, bitmap);
 	if (glow >= 0) {
 		state.set_texture_map(TM_GLOW_TYPE, glow);
+	}
+	if (configure) {
+		configure(state);
 	}
 	dispatch.gf_render_model(&state, &source, &mesh, 0);
 	dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelData, 0, 0, {});
@@ -371,6 +378,10 @@ void runFrameBridge()
 		require(missingHook("gf_render_movie") && !missingHook("gf_sync_fence") &&
 			!missingHook("gf_get_property") && !Gr_inited,
 			"DX12 desktop startup audit accepted incomplete game hooks or omitted native properties");
+		require(dispatch.gf_maybe_create_shader(SDR_TYPE_DEFAULT_MATERIAL, 0) >= 0 &&
+			dispatch.gf_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, 0) >= 0 &&
+			dispatch.gf_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, SDR_FLAG_EFFECT_LAYERING) < 0,
+			"Private shader warmup did not distinguish audited and unavailable stock variants");
 		bool rejectedDuplicate = false;
 		try {
 			dx::EngineStartup duplicate(platform, props, options);
@@ -477,6 +488,54 @@ void runFrameBridge()
 			checkPixel(pixel, clearStencil ? Pixel{0, 0, 255, 255} : Pixel{255, 0, 0, 255});
 		}
 
+		for (const int readRef : {1, 3}) {
+			dispatch.gf_set_clear_color(255, 0, 0);
+			dispatch.gf_clear();
+			dispatch.gf_stencil_clear();
+			dispatch.gf_stencil_set(GR_STENCIL_READ);
+			drawStockModel(dispatch, greenBitmap, false, 0.5f, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_NONE, false,
+				[](model_material& state) {
+					state.set_stencil_test(true);
+					state.set_stencil_func(ComparisionFunction::Always, 3, 0xff);
+					state.set_stencil_mask(0xff);
+					state.set_stencil_op(StencilOperation::Keep, StencilOperation::Keep, StencilOperation::Replace);
+					state.set_color_mask(false, false, false, false);
+				});
+			drawStockModel(dispatch, blueBitmap, false, 0.5f, -1, ZBUFFER_TYPE_NONE, ALPHA_BLEND_NONE, false,
+				[readRef](model_material& state) {
+					state.set_stencil_test(true);
+					state.set_stencil_func(ComparisionFunction::Equal, readRef, 0xff);
+					state.set_stencil_mask(0);
+				});
+			dispatch.gf_clear_states();
+			require(bridge.flip(&pixel), "Stock explicit model stencil fixture did not present");
+			checkPixel(pixel, readRef == 3 ? Pixel{0, 0, 255, 255} : Pixel{255, 0, 0, 255});
+		}
+
+		struct SpriteVertex {
+			float xyz[3];
+			std::uint8_t rgba[4];
+			float uv[4];
+		};
+		const SpriteVertex sprite[] = {
+			{{-1,1,0}, {255,255,255,255}, {0.5f,0.5f,0,1}},
+			{{0,1,0}, {255,255,255,255}, {0.5f,0.5f,0,1}},
+			{{-1,0,0}, {255,255,255,255}, {0.5f,0.5f,0,1}},
+		};
+		vertex_layout spriteLayout;
+		spriteLayout.add_vertex_component(vertex_format_data::POSITION3, sizeof(SpriteVertex), offsetof(SpriteVertex, xyz));
+		spriteLayout.add_vertex_component(vertex_format_data::COLOR4, sizeof(SpriteVertex), offsetof(SpriteVertex, rgba));
+		spriteLayout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(SpriteVertex), offsetof(SpriteVertex, uv));
+		batched_bitmap_material spriteMaterial;
+		material_set_batched_opaque_bitmap(&spriteMaterial, greenBitmap, 1.0f);
+		spriteMaterial.set_depth_mode(ZBUFFER_TYPE_NONE);
+		const auto spriteBuffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
+		dispatch.gf_update_buffer_data(spriteBuffer, sizeof(sprite), sprite);
+		dispatch.gf_render_primitives_batched(&spriteMaterial, PRIM_TYPE_TRIS, &spriteLayout, 0, 3, spriteBuffer);
+		dispatch.gf_delete_buffer(spriteBuffer);
+		require(bridge.flip(&pixel), "Stock batched sprite fixture did not present");
+		checkPixel(pixel, {0, 255, 0, 255});
+
 		// The real gameplay call order clears before it declares a scene.
 		// That clear must not open a menu pass that blocks scene geometry.
 		dispatch.gf_setup_frame();
@@ -496,7 +555,6 @@ void runFrameBridge()
 		dispatch.gf_scene_texture_begin();
 		dispatch.gf_set_clear_color(0, 0, 255);
 		dispatch.gf_clear();
-		dispatch.gf_copy_effect_texture(EffectSnapshotMode::Scene);
 		dispatch.gf_set_viewport(0, 0, dispatch.max_w, dispatch.max_h);
 		AlcubierreBubbleView bubble{};
 		bubble.anchor.xyz.x = 10000.0f; // Offscreen, so the scene remains unchanged.
@@ -509,16 +567,24 @@ void runFrameBridge()
 		gr_projection_matrix.a1d[10] = -1.002002f;
 		gr_projection_matrix.a1d[11] = -1;
 		gr_projection_matrix.a1d[14] = -0.2002002f;
-		const float lensQuad[][4] = {{1,0,0,0}, {0,0,0,0}, {0,1,0,0}, {1,0,0,0}, {0,1,0,0}, {1,1,0,0}};
-		vertex_layout lensLayout;
-		lensLayout.add_vertex_component(vertex_format_data::TEX_COORD4, sizeof(lensQuad[0]), 0);
-		const auto lensBuffer = dispatch.gf_create_buffer(BufferType::Vertex, BufferUsageHint::Streaming, false);
-		dispatch.gf_update_buffer_data(lensBuffer, sizeof(lensQuad), lensQuad);
-		distortion_material lens;
-		material_set_distortion(&lens, -1, false);
-		lens.set_warp_bubble(&bubble);
-		dispatch.gf_render_primitives_distortion(&lens, PRIM_TYPE_TRIS, &lensLayout, 0, 6, lensBuffer);
-		dispatch.gf_delete_buffer(lensBuffer);
+		auto drawLens = dispatch.gf_render_primitives_distortion;
+		unsigned directTiles = 0;
+		dispatch.gf_render_primitives_distortion = [&](distortion_material* material, primitive_type type,
+			vertex_layout* layout, int first, int count, gr_buffer_handle handle) {
+			require(material && material->get_lens_pass() == 0, "Private lens queue dispatched a non-direct lens");
+			drawLens(material, type, layout, first, count, handle);
+			++directTiles;
+		};
+		batching_add_warp_bubble(greenBitmap, 1, bubble);
+		require(batching_warp_bubbles_queued(), "Private lens path did not admit a stock bubble");
+		batching_render_all(false);
+		dispatch.gf_copy_effect_texture(EffectSnapshotMode::Scene);
+		batching_render_all(true);
+		require(directTiles > 0, "Stock queue did not dispatch the private native lens");
+		dispatch.gf_render_primitives_distortion = std::move(drawLens);
+		// This probe exercises the process-global stock batcher once. Native
+		// game restart still needs to retire its backend-owned batch handles.
+		batching_shutdown();
 		dispatch.gf_scene_texture_end();
 		require(bridge.flip(&pixel), "Opt-in stock direct lens fixture did not present");
 		checkPixel(pixel, {0, 0, 255, 255});

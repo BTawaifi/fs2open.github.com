@@ -11,6 +11,7 @@ namespace graphics::directx12 {
 // default-material-v/f shaders, not a custom replacement for stock geometry.
 class DefaultMaterialPass {
 public:
+	enum class ShaderFamily { Default, BatchedSprites };
 	enum class ClipDepth { OpenGL, ZeroToOne };
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color;
@@ -44,7 +45,8 @@ public:
 		int globalStencilMode = GR_STENCIL_NONE;
 	};
 
-	DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel);
+	DefaultMaterialPass(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel,
+		ShaderFamily family = ShaderFamily::Default);
 	void draw(ID3D12GraphicsCommandList* list, BufferStore& buffers, FrameUpload& upload,
 		FrameDescriptors& descriptors, const Target& target, const Request& draw);
 
@@ -52,6 +54,7 @@ private:
 	ID3D12PipelineState* pipeline(const InputAssembly& geometry, const Target& target, const Request& draw);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	ShaderLayout _layout;
+	ShaderFamily _family;
 	std::vector<std::uint8_t> _vertex, _pixel;
 	std::map<std::vector<int64_t>, Microsoft::WRL::ComPtr<ID3D12PipelineState>> _pipelines;
 };
