@@ -7,7 +7,7 @@ namespace {
 
 constexpr UINT ModelSpace = 1, DiffuseRegister = 32, MaterialSlots = 16, SceneRegister = 160;
 // Match materialTextures[1] in the translated stock model shader.
-constexpr UINT GlowRegister = DiffuseRegister + 1;
+constexpr UINT GlowRegister = DiffuseRegister + 1, TransformRegister = 96;
 constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0, 1},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, DiffuseRegister, MaterialSlots},
@@ -15,6 +15,18 @@ constexpr ShaderLayout::Register Registers[] = {
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, ModelSpace, DiffuseRegister, MaterialSlots},
 	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, ModelSpace, SceneRegister, 1},
 };
+
+ShaderLayout modelLayout(ID3D12Device* device, const ForwardModel::Format& format)
+{
+	std::vector<ShaderLayout::Register> ranges(std::begin(Registers), std::end(Registers));
+	if (format.hullOptics) {
+		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 8, 1});
+	}
+	if (format.batchedTransforms) {
+		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ModelSpace, TransformRegister, 1});
+	}
+	return ShaderLayout(device, ranges.data(), ranges.size());
+}
 
 D3D12_SHADER_RESOURCE_VIEW_DESC nullTexture(D3D12_SRV_DIMENSION dimension)
 {
@@ -75,10 +87,12 @@ bool ForwardModel::Stencil::operator==(const Stencil& other) const noexcept
 
 ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D12_INPUT_LAYOUT_DESC& input,
 	D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel)
-	: _device(device), _layout(device, Registers, std::size(Registers)), _glow(format.glow),
+	: _device(device), _layout(modelLayout(device, format)),
+	  _glow(format.glow),
 	  _hasDepth(format.depth != DXGI_FORMAT_UNKNOWN),
 	  _hasGBuffer(std::any_of(format.gBufferFormats.begin(), format.gBufferFormats.end(),
-		  [](DXGI_FORMAT value) { return value != DXGI_FORMAT_UNKNOWN; }))
+		  [](DXGI_FORMAT value) { return value != DXGI_FORMAT_UNKNOWN; })), _hullOptics(format.hullOptics),
+	  _batchedTransforms(format.batchedTransforms)
 {
 	if (!vertex.BytecodeLength || !pixel.BytecodeLength || !vertex.pShaderBytecode || !pixel.pShaderBytecode ||
 		!input.NumElements || !input.pInputElementDescs || format.color == DXGI_FORMAT_UNKNOWN ||
@@ -89,12 +103,20 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 		format.depth != DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
 		throw std::invalid_argument("Stock model stencil requires a stencil-capable DSV");
 	}
+	if (_hullOptics && (_hasGBuffer || !_hasDepth || !format.depthCompare || !format.depthWrite ||
+		format.color != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+		format.blend != Blend::Opaque || format.colorWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL)) {
+		throw std::invalid_argument("Stock hull optics requires opaque color and depth writes to the signed-alpha HDR forward scene");
+	}
 	if (_hasGBuffer && (!_hasDepth || !format.depthWrite || !format.depthCompare ||
 		format.blend != Blend::Opaque || format.stencil.enabled ||
 		format.colorWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL ||
 		std::any_of(format.gBufferFormats.begin(), format.gBufferFormats.end(),
 			[](DXGI_FORMAT value) { return value == DXGI_FORMAT_UNKNOWN; }))) {
 		throw std::invalid_argument("Stock G-buffer model pipeline requires opaque MRT writes and depth");
+	}
+	if (_batchedTransforms && (!_hasGBuffer || _hullOptics)) {
+		throw std::invalid_argument("Native transform-buffer permutation is limited to private G-buffer geometry");
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
 	pso.pRootSignature = _layout.signature();
@@ -131,15 +153,19 @@ ForwardModel::ForwardModel(ID3D12Device* device, const Format& format, const D3D
 
 void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 	const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
-	const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow, UINT8 stencilRef) const
+	const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow, UINT8 stencilRef, const FrameUpload::Slice* warp,
+	const FrameUpload::Slice* transforms) const
 {
 	constexpr auto alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 	constexpr UINT paddedSize = (ModelDataBytes + alignment - 1) & ~(alignment - 1);
+	constexpr UINT warpPaddedSize = (ModelWarpBytes + alignment - 1) & ~(alignment - 1);
 	if (!list || !target.color.ptr || _hasDepth != (target.depth.ptr != 0) || target.viewport.Width <= 0 ||
 		target.viewport.Height <= 0 || target.scissor.left >= target.scissor.right ||
 		target.scissor.top >= target.scissor.bottom || !constants.resource || !constants.gpu ||
 		constants.gpu % alignment || constants.size < paddedSize || !diffuse.available(upload) ||
-		_glow != (glow != nullptr) || (glow && !glow->available(upload))) {
+		_glow != (glow != nullptr) || (glow && !glow->available(upload)) ||
+		_hullOptics != (warp != nullptr) || (warp &&
+			(!warp->resource || !warp->gpu || warp->gpu % alignment || warp->size < warpPaddedSize))) {
 		throw std::invalid_argument("Invalid stock model draw resources or targets");
 	}
 	if (std::any_of(target.gBuffer.begin(), target.gBuffer.end(), [this](D3D12_CPU_DESCRIPTOR_HANDLE handle) {
@@ -154,9 +180,32 @@ void ForwardModel::bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descr
 	const auto tables = _layout.reserve(descriptors);
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{constants.gpu, paddedSize};
 	_device->CreateConstantBufferView(&cbv, _layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 0));
+	if (warp) {
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC warpView{warp->gpu, warpPaddedSize};
+		_device->CreateConstantBufferView(&warpView,
+			_layout.cpuSlot(tables, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, ModelSpace, 8));
+	}
 	auto slotFor = [&](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg) {
 		return _layout.cpuSlot(tables, type, ModelSpace, reg);
 	};
+	if (_batchedTransforms != (transforms != nullptr) ||
+		(transforms && (!transforms->resource || transforms->offset % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT ||
+			!transforms->size || transforms->size % (16 * sizeof(float)) || transforms->size / sizeof(UINT) > UINT_MAX ||
+			transforms->offset > transforms->resource->GetDesc().Width ||
+			transforms->size > transforms->resource->GetDesc().Width - transforms->offset))) {
+		throw std::invalid_argument("Stock batched model requires its bounded native transform SRV");
+	}
+	if (transforms) {
+		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+		view.Format = DXGI_FORMAT_R32_TYPELESS;
+		view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Buffer.FirstElement = transforms->offset / sizeof(UINT);
+		view.Buffer.NumElements = static_cast<UINT>(transforms->size / sizeof(UINT));
+		view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+		_device->CreateShaderResourceView(transforms->resource, &view,
+			slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, TransformRegister));
+	}
 	const auto unusedMaterial = nullTexture(D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
 	diffuse.createArrayView(slotFor(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, DiffuseRegister));
 	for (UINT reg = DiffuseRegister + 1; reg < DiffuseRegister + MaterialSlots; ++reg) {

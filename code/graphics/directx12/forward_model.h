@@ -10,6 +10,7 @@ namespace graphics::directx12 {
 class ForwardModel {
 public:
 	static constexpr UINT ModelDataBytes = 1260;
+	static constexpr UINT ModelWarpBytes = 7152;
 	static constexpr UINT ExtraGBufferTargets = 4;
 	enum class Blend { Opaque, Additive, AlphaAdditive, StraightAlpha, SourceColor, PremultipliedAlpha };
 	struct Stencil {
@@ -35,6 +36,8 @@ public:
 		bool coverageAlpha = false;
 		Stencil stencil{};
 		std::array<DXGI_FORMAT, ExtraGBufferTargets> gBufferFormats{};
+		bool hullOptics = false;
+		bool batchedTransforms = false;
 	};
 	struct Target {
 		D3D12_CPU_DESCRIPTOR_HANDLE color, depth;
@@ -47,7 +50,8 @@ public:
 		D3D12_SHADER_BYTECODE vertex, D3D12_SHADER_BYTECODE pixel);
 	void bind(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
 		const Target& target, const FrameUpload::Slice& constants, const TextureUpload& diffuse,
-		const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow = nullptr, UINT8 stencilRef = 0) const;
+		const D3D12_SAMPLER_DESC& sampler, const TextureUpload* glow = nullptr, UINT8 stencilRef = 0,
+		const FrameUpload::Slice* warp = nullptr, const FrameUpload::Slice* transforms = nullptr) const;
 
 private:
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
@@ -56,6 +60,8 @@ private:
 	bool _glow;
 	bool _hasDepth;
 	bool _hasGBuffer;
+	bool _hullOptics;
+	bool _batchedTransforms;
 };
 
 } // namespace graphics::directx12

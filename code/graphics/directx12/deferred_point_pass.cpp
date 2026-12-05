@@ -1,0 +1,181 @@
+#include "deferred_point_pass.h"
+
+#include "frame_upload.h"
+#include "graphics/util/primitives.h"
+#include "graphics/util/uniform_structs.h"
+#include "lighting/lighting.h"
+#include "shader_pack.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace graphics::directx12 {
+namespace {
+
+constexpr ShaderLayout::Register Layout[] = {
+	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 0, 2},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1, 1},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32, 4},
+	{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32, 4},
+};
+
+// Stock deferred order, not the MRT write order.
+constexpr SceneTargets::Color Inputs[] = {
+	SceneTargets::Color::Scene, SceneTargets::Color::Normal, SceneTargets::Color::Position, SceneTargets::Color::Specular,
+};
+
+static_assert(sizeof(deferred_light_data) == 80 && offsetof(deferred_light_data, diffuseLightColor) == 0 &&
+	offsetof(deferred_light_data, scale) == 48 && offsetof(deferred_light_data, lightRadius) == 60 &&
+	offsetof(deferred_light_data, sourceRadius) == 72);
+static_assert(sizeof(matrix_uniforms) == 128 && offsetof(matrix_uniforms, projMatrix) == 64);
+static_assert(static_cast<int>(Light_Type::Point) == 1);
+static_assert(sizeof(deferred_global_data) == 112 && offsetof(deferred_global_data, invScreenWidth) == 64 &&
+	offsetof(deferred_global_data, invScreenHeight) == 68 && offsetof(deferred_global_data, nearPlane) == 72);
+
+void bindConstants(ID3D12Device* device, FrameUpload& upload, D3D12_CPU_DESCRIPTOR_HANDLE slot,
+	const void* data, UINT size)
+{
+	const auto block = upload.uploadConstants(data, size);
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{block.gpu, static_cast<UINT>(block.size)};
+	device->CreateConstantBufferView(&cbv, slot);
+}
+
+} // namespace
+
+DeferredPointPass::DeferredPointPass(ID3D12Device* device)
+	: _device(device), _geometry(device), _layout(device, Layout, std::size(Layout))
+{
+	requireStockShaderSupport(device);
+	const auto shader = embeddedStockShader(StockShader::DeferredPoint);
+	if (!shader) {
+		throw std::runtime_error("D3D12 deferred point light requires its audited stock shader");
+	}
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+	pso.pRootSignature = _layout.signature();
+	pso.VS = shader.vertex;
+	pso.PS = shader.pixel;
+	const D3D12_INPUT_ELEMENT_DESC position{
+		"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0,
+	};
+	pso.InputLayout = {&position, 1};
+	pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pso.RasterizerState.DepthClipEnable = TRUE;
+	pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+	pso.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+		D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+	pso.DepthStencilState.BackFace = pso.DepthStencilState.FrontFace;
+	auto& blend = pso.BlendState.RenderTarget[0];
+	blend.BlendEnable = TRUE;
+	blend.SrcBlend = blend.SrcBlendAlpha = blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ONE;
+	blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+	blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+	blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pso.SampleMask = UINT_MAX;
+	pso.SampleDesc.Count = 1;
+	pso.NumRenderTargets = 1;
+	pso.RTVFormats[0] = SceneTargets::colorFormat(SceneTargets::Color::Composite);
+	check(_device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(_pipeline.GetAddressOf())),
+		"Create stock D3D12 deferred point light pipeline");
+
+	const auto sphere = graphics::util::generate_sphere_mesh(16, 16);
+	_vertexBuffer = _geometry.create(BufferStore::Usage::Static);
+	_indexBuffer = _geometry.create(BufferStore::Usage::Static);
+	_geometry.replace(_vertexBuffer, sphere.vertices.size() * sizeof(float), sphere.vertices.data());
+	_geometry.replace(_indexBuffer, sphere.indices.size() * sizeof(std::uint16_t), sphere.indices.data());
+	_indexCount = static_cast<UINT>(sphere.indices.size());
+}
+
+void DeferredPointPass::draw(ID3D12GraphicsCommandList* list, FrameDescriptors& descriptors, FrameUpload& upload,
+	const SceneTargets::DeferredLightingViews& target, const matrix_uniforms& lightMatrices,
+	const vec3d& diffuseColor, float radius, float sourceRadius, float nearPlane, bool openGlClipDepth)
+{
+	const auto finiteMatrix = [](const matrix4& matrix) {
+		return std::all_of(std::begin(matrix.a1d), std::end(matrix.a1d), [](float v) { return std::isfinite(v); });
+	};
+	if (!list || !target.composite || !target.output.ptr || !target.width || !target.height ||
+		!std::isfinite(nearPlane) || nearPlane <= 0 || !std::isfinite(radius * 1.05f) || radius <= 0 ||
+		!std::isfinite(sourceRadius) || sourceRadius < 0 || !std::isfinite(diffuseColor.xyz.x) ||
+		!std::isfinite(diffuseColor.xyz.y) || !std::isfinite(diffuseColor.xyz.z) ||
+		!finiteMatrix(lightMatrices.modelViewMatrix) || !finiteMatrix(lightMatrices.projMatrix)) {
+		throw std::invalid_argument("Invalid D3D12 deferred point light inputs");
+	}
+	const auto matchesTarget = [&target](ID3D12Resource* image, DXGI_FORMAT format) {
+		if (!image) {
+			return false;
+		}
+		const auto desc = image->GetDesc();
+		return desc.Width == target.width && desc.Height == target.height && desc.Format == format &&
+			desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 &&
+			desc.MipLevels == 1 && desc.SampleDesc.Count == 1;
+	};
+	if (!matchesTarget(target.composite, SceneTargets::colorFormat(SceneTargets::Color::Composite))) {
+		throw std::invalid_argument("D3D12 deferred point light requires the stock non-MSAA composite");
+	}
+	for (const auto kind : Inputs) {
+		const auto& input = target.colors[static_cast<UINT>(kind)];
+		const auto format = SceneTargets::colorFormat(kind);
+		if (!matchesTarget(input.image, format) || input.image == target.composite || input.view.Format != format ||
+			input.view.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+			input.view.Texture2D.MostDetailedMip || input.view.Texture2D.MipLevels != 1) {
+			throw std::invalid_argument("D3D12 deferred point light requires independent stock G-buffer inputs");
+		}
+	}
+
+	deferred_light_data light{};
+	light.diffuseLightColor = diffuseColor;
+	light.lightType = static_cast<int>(Light_Type::Point);
+	light.lightRadius = radius;
+	light.sourceRadius = sourceRadius;
+	light.scale.xyz.x = light.scale.xyz.y = light.scale.xyz.z = radius * 1.05f;
+	matrix_uniforms matrices = lightMatrices;
+	if (openGlClipDepth) {
+		for (std::size_t column = 0; column < 4; ++column) {
+			auto* row = matrices.projMatrix.a1d + column * 4;
+			row[2] = (row[2] + row[3]) * 0.5f;
+		}
+	}
+	deferred_global_data global{};
+	global.invScreenWidth = 1.0f / target.width;
+	global.invScreenHeight = 1.0f / target.height;
+	global.nearPlane = nearPlane;
+	const auto tables = _layout.reserve(descriptors);
+	const auto slot = [&](D3D12_DESCRIPTOR_RANGE_TYPE kind, UINT space, UINT reg) {
+		return _layout.cpuSlot(tables, kind, space, reg);
+	};
+	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 0), &light, sizeof(light));
+	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, 1), &global, sizeof(global));
+	bindConstants(_device.Get(), upload, slot(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 1), &matrices, sizeof(matrices));
+	D3D12_SAMPLER_DESC sampler{};
+	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+	sampler.MaxAnisotropy = 1;
+	sampler.MaxLOD = D3D12_FLOAT32_MAX;
+	for (UINT i = 0; i < std::size(Inputs); ++i) {
+		const auto& input = target.colors[static_cast<UINT>(Inputs[i])];
+		upload.retain(input.image);
+		_device->CreateShaderResourceView(input.image, &input.view, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32 + i));
+		_device->CreateSampler(&sampler, slot(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 32 + i));
+	}
+	upload.retain(target.composite);
+	const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(target.width), static_cast<float>(target.height), 0, 1};
+	const D3D12_RECT rect{0, 0, static_cast<LONG>(target.width), static_cast<LONG>(target.height)};
+	_layout.apply(list, descriptors, tables);
+	list->OMSetRenderTargets(1, &target.output, FALSE, nullptr);
+	list->RSSetViewports(1, &viewport);
+	list->RSSetScissorRects(1, &rect);
+	list->SetPipelineState(_pipeline.Get());
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	const auto vertices = _geometry.bind(_vertexBuffer, list, upload);
+	const auto indices = _geometry.bind(_indexBuffer, list, upload);
+	const D3D12_VERTEX_BUFFER_VIEW vb{vertices.address, static_cast<UINT>(vertices.bytes), 3 * sizeof(float)};
+	const D3D12_INDEX_BUFFER_VIEW ib{indices.address, static_cast<UINT>(indices.bytes), DXGI_FORMAT_R16_UINT};
+	list->IASetVertexBuffers(0, 1, &vb);
+	list->IASetIndexBuffer(&ib);
+	list->DrawIndexedInstanced(_indexCount, 1, 0, 0, 0);
+}
+
+} // namespace graphics::directx12

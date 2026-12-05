@@ -34,6 +34,12 @@ enum class StockShader {
 	SoftParticle,
 	DeferredDiffuseHdr,
 	DeferredAmbient,
+	DeferredPoint,
+	DeferredDiffuseHdrBatched,
+	ForwardDiffuseHdrHull,
+	ForwardLitHdrHull,
+	ForwardGlowHdrHull,
+	ForwardLitGlowHdrHull,
 };
 
 struct StockShaderPair {

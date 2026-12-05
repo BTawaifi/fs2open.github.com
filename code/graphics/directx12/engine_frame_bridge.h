@@ -19,6 +19,8 @@ class EngineImGui;
 class EngineParticles;
 class EngineDeferredModels;
 class DeferredAmbientPass;
+class DeferredPointPass;
+class EngineModelTransforms;
 
 // Private development bridge for the game's shared draw dispatch. This is
 // deliberately not a selectable renderer. The screen and SDL_Window must
@@ -38,6 +40,13 @@ public:
 	};
 
 	struct Options {
+		struct PointLight {
+			matrix4 modelView;
+			matrix4 projection;
+			vec3d diffuse;
+			float radius = 0;
+			float sourceRadius = 0;
+		};
 		bool warp = false;
 		bool debug = false;
 		EngineForwardModels::ClipDepth sourceClipDepth = EngineForwardModels::ClipDepth::OpenGL;
@@ -56,6 +65,7 @@ public:
 		bool softParticles = false;
 		// Private ambient-only development path, not full deferred lighting.
 		std::optional<vec3d> deferredAmbient;
+		std::function<std::vector<PointLight>()> deferredPointLights;
 	};
 
 	EngineFrameBridge(SDL_Window* window, screen& dispatch, Options options);
@@ -114,6 +124,8 @@ private:
 	std::unique_ptr<EngineParticles> _particles;
 	std::unique_ptr<EngineDeferredModels> _deferredModels;
 	std::unique_ptr<DeferredAmbientPass> _deferredAmbient;
+	std::unique_ptr<DeferredPointPass> _deferredPoint;
+	std::unique_ptr<EngineModelTransforms> _modelTransforms;
 	std::unique_ptr<SavedFrame> _savedComposition;
 	int _savedCompositionId = 0;
 	std::unique_ptr<FullscreenPass> _copy, _tone;

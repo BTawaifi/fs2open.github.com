@@ -20,6 +20,7 @@ namespace {
 using ModelData = graphics::model_uniform_data;
 static_assert(offsetof(ModelData, projMatrix) == 192 && offsetof(ModelData, effect_num) == 952 &&
 	offsetof(ModelData, sBasemapIndex) == 956 &&
+	offsetof(ModelData, buffer_matrix_offset) == 860 &&
 	offsetof(ModelData, prev_transform_stride) + sizeof(int) == ForwardModel::ModelDataBytes);
 static_assert(SceneTargets::DeferredOutputCount == ForwardModel::ExtraGBufferTargets + 1);
 
@@ -43,8 +44,8 @@ D3D12_SAMPLER_DESC diffuseSampler(const model_material& material)
 } // namespace
 
 EngineDeferredModels::EngineDeferredModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms,
-	EngineBitmaps& bitmaps)
-	: _device(device), _buffers(buffers), _uniforms(uniforms), _bitmaps(bitmaps),
+	EngineBitmaps& bitmaps, EngineModelTransforms& transforms)
+	: _device(device), _buffers(buffers), _uniforms(uniforms), _bitmaps(bitmaps), _transforms(transforms),
 	  _shader(embeddedStockShader(StockShader::DeferredDiffuseHdr))
 {
 	if (!_shader) {
@@ -52,9 +53,10 @@ EngineDeferredModels::EngineDeferredModels(ID3D12Device* device, BufferStore& bu
 	}
 }
 
-const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise)
+const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise,
+	bool batched)
 {
-	std::vector<UINT> key{static_cast<UINT>(cullBack), static_cast<UINT>(frontCounterClockwise)};
+	std::vector<UINT> key{static_cast<UINT>(cullBack), static_cast<UINT>(frontCounterClockwise), static_cast<UINT>(batched)};
 	for (const auto& element : input.elements) {
 		key.insert(key.end(), {element.SemanticIndex, element.Format, element.AlignedByteOffset});
 	}
@@ -64,11 +66,16 @@ const ForwardModel& EngineDeferredModels::pipeline(const InputAssembly& input, b
 	ForwardModel::Format format{SceneTargets::colorFormat(SceneTargets::Color::Scene), SceneTargets::DepthFormat};
 	format.cull = cullBack ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
 	format.frontCounterClockwise = frontCounterClockwise;
+	format.batchedTransforms = batched;
 	for (UINT i = 0; i < format.gBufferFormats.size(); ++i) {
 		format.gBufferFormats[i] = SceneTargets::colorFormat(static_cast<SceneTargets::Color>(i + 1));
 	}
 	const D3D12_INPUT_LAYOUT_DESC layout{input.elements.data(), static_cast<UINT>(input.elements.size())};
-	auto state = std::make_unique<ForwardModel>(_device.Get(), format, layout, _shader.vertex, _shader.pixel);
+	const auto shader = batched ? embeddedStockShader(StockShader::DeferredDiffuseHdrBatched) : _shader;
+	if (!shader) {
+		throw std::runtime_error("D3D12 batched G-buffer shader is unavailable");
+	}
+	auto state = std::make_unique<ForwardModel>(_device.Get(), format, layout, shader.vertex, shader.pixel);
 	return *_pipelines.emplace(std::move(key), std::move(state)).first->second;
 }
 
@@ -85,8 +92,10 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	}
 	constexpr auto supported = MODEL_SDR_FLAG_DEFERRED | MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT;
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
+	const auto batched = material.is_batched();
 	const auto colorMask = material.get_color_mask();
-	if (flags != supported || material.get_shader_type() != SDR_TYPE_MODEL || material.get_hull_optics() ||
+	if (flags != (supported | (batched ? MODEL_SDR_FLAG_TRANSFORM : 0)) ||
+		material.get_shader_type() != SDR_TYPE_MODEL || material.get_hull_optics() ||
 		material.get_layer_filter() || material.get_clip_plane().enabled || material.uses_thick_outlines() ||
 		material.is_shadow_casting() || material.get_animated_effect() >= 0 || material.has_buffer_blend_modes() ||
 		material.get_fill_mode() != GR_FILL_MODE_SOLID || material.get_depth_bias() || material.is_stencil_enabled() ||
@@ -104,7 +113,8 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	if (scissor.left >= scissor.right || scissor.top >= scissor.bottom) {
 		return;
 	}
-	constexpr UINT attribs = (1u << VATTRIB_POSITION) | (1u << VATTRIB_TEXCOORD) |
+	const UINT attribs = (1u << VATTRIB_POSITION) | (1u << VATTRIB_TEXCOORD) |
+		(batched ? (1u << VATTRIB_MODELID) : 0) |
 		(1u << VATTRIB_NORMAL) | (1u << VATTRIB_TANGENT);
 	const auto input = describeInput(mesh.layout, attribs);
 	if (input.fallbackInputs || input.rgb3Offset || input.stride != mesh.stride || input.inputs != attribs) {
@@ -138,8 +148,15 @@ void EngineDeferredModels::draw(const SwapChain::Recording& recording, FrameUplo
 	}
 	ForwardModel::Target output{target.colors.front(), target.depth, viewport, scissor};
 	std::copy(target.colors.begin() + 1, target.colors.end(), output.gBuffer.begin());
-	pipeline(input, material.get_cull_mode(), frontCounterClockwise).bind(recording.commands, descriptors, upload,
-		output, constants, diffuse, diffuseSampler(material));
+	FrameUpload::Slice transforms{};
+	if (batched) {
+		int matrixOffset, previousStride;
+		std::memcpy(&matrixOffset, constants.cpu + offsetof(ModelData, buffer_matrix_offset), sizeof(matrixOffset));
+		std::memcpy(&previousStride, constants.cpu + offsetof(ModelData, prev_transform_stride), sizeof(previousStride));
+		transforms = _transforms.bind(upload, _buffers, source, mesh, group, matrixOffset, previousStride);
+	}
+	pipeline(input, material.get_cull_mode(), frontCounterClockwise, batched).bind(recording.commands, descriptors, upload,
+		output, constants, diffuse, diffuseSampler(material), nullptr, 0, nullptr, batched ? &transforms : nullptr);
 	recordModelPart(recording.commands, _buffers, upload, source, mesh, group);
 }
 

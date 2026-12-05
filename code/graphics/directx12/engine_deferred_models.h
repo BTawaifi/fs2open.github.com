@@ -2,6 +2,7 @@
 
 #include "engine_bitmaps.h"
 #include "engine_uniforms.h"
+#include "engine_model_transforms.h"
 #include "forward_model.h"
 #include "geometry.h"
 #include "scene_targets.h"
@@ -15,18 +16,20 @@ namespace graphics::directx12 {
 // permutation. Does not advertise deferred lighting capability.
 class EngineDeferredModels {
 public:
-	EngineDeferredModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms, EngineBitmaps& bitmaps);
+	EngineDeferredModels(ID3D12Device* device, BufferStore& buffers, EngineUniforms& uniforms, EngineBitmaps& bitmaps,
+		EngineModelTransforms& transforms);
 	void draw(const SwapChain::Recording& recording, FrameUpload& upload, FrameDescriptors& descriptors,
 		const SceneTargets::DeferredGeometryViews& target, const D3D12_VIEWPORT& viewport, D3D12_RECT scissor,
 		bool openGlClipDepth, BOOL frontCounterClockwise, const model_material& material,
 		const indexed_vertex_source& source, const vertex_buffer& mesh, std::size_t group);
 
 private:
-	const ForwardModel& pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise);
+	const ForwardModel& pipeline(const InputAssembly& input, bool cullBack, BOOL frontCounterClockwise, bool batched);
 	Microsoft::WRL::ComPtr<ID3D12Device> _device;
 	BufferStore& _buffers;
 	EngineUniforms& _uniforms;
 	EngineBitmaps& _bitmaps;
+	EngineModelTransforms& _transforms;
 	StockShaderPair _shader;
 	std::map<std::vector<UINT>, std::unique_ptr<ForwardModel>> _pipelines;
 };

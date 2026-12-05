@@ -20,7 +20,9 @@ function(fso_add_d3d12_shader_pack target repo_root)
 			model-forward-diffuse-fog model-forward-diffuse-hdr-fog model-forward-lit-fog model-forward-lit-hdr-fog
 			model-forward-glow-fog model-forward-glow-hdr-fog model-forward-lit-glow-fog model-forward-lit-glow-hdr-fog
 			scene-tonemap scene-copy scene-gamma alcubierre-direct batched-sprites-color stock-rocket_ui
-			stock-nanovg stock-video-yuv distortion-ordinary stock-particle-soft model-deferred-diffuse-hdr deferred-ambient)
+			stock-nanovg stock-video-yuv distortion-ordinary stock-particle-soft model-deferred-diffuse-hdr deferred-ambient deferred-point
+			model-deferred-diffuse-hdr-batched model-forward-diffuse-hdr-hull model-forward-lit-hdr-hull
+			model-forward-glow-hdr-hull model-forward-lit-glow-hdr-hull)
 		foreach(stage v f)
 			list(APPEND files "${pack}/${shader}-${stage}.dxil")
 		endforeach()

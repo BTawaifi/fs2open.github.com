@@ -7,13 +7,16 @@
 #include "engine_ordinary_distortion.h"
 #include "engine_particles.h"
 #include "engine_deferred_models.h"
+#include "engine_model_transforms.h"
 #include "deferred_ambient_pass.h"
+#include "deferred_point_pass.h"
 #include "engine_rocket_ui.h"
 #include "shader_pack.h"
 
 #include "bmpman/bmpman.h"
 #include "cmdline/cmdline.h"
 #include "graphics/matrix.h"
+#include "graphics/util/uniform_structs.h"
 #include "osapi/osapi.h"
 #include "pngutils/pngutils.h"
 #include "render/batching.h"
@@ -90,9 +93,13 @@ EngineFrameBridge::EngineFrameBridge(SDL_Window* window, screen& dispatch, Optio
 		_particles = std::make_unique<EngineParticles>(device, _primitives->buffers(), _primitives->bitmaps());
 	}
 	if (_options.deferredAmbient) {
+		_modelTransforms = std::make_unique<EngineModelTransforms>();
 		_deferredModels = std::make_unique<EngineDeferredModels>(device, _primitives->buffers(),
-			_primitives->uniforms(), _primitives->bitmaps());
+			_primitives->uniforms(), _primitives->bitmaps(), *_modelTransforms);
 		_deferredAmbient = std::make_unique<DeferredAmbientPass>(device);
+		if (_options.deferredPointLights) {
+			_deferredPoint = std::make_unique<DeferredPointPass>(device);
+		}
 	}
 	const auto copy = requireShader(StockShader::SceneCopy);
 	const auto tone = requireShader(StockShader::ToneMap);
@@ -159,6 +166,7 @@ void EngineFrameBridge::install()
 	remember(_dispatch.gf_deferred_lighting_begin);
 	remember(_dispatch.gf_deferred_lighting_end);
 	remember(_dispatch.gf_deferred_lighting_finish);
+	remember(_dispatch.gf_update_transform_buffer);
 	remember(_dispatch.gf_render_primitives_distortion);
 	remember(_dispatch.gf_render_primitives_particle);
 	remember(_dispatch.gf_save_screen);
@@ -476,6 +484,9 @@ void EngineFrameBridge::setupFrame() const
 
 void EngineFrameBridge::installDeferred()
 {
+	_dispatch.gf_update_transform_buffer = [this](void* data, std::size_t bytes) {
+		_modelTransforms->update(data, bytes);
+	};
 	_dispatch.gf_deferred_lighting_begin = [this](bool clearNonColor) {
 		if (_phase != Phase::Scene || _bitmapTarget || (!_skipped && !_sceneTone) || _deferredGeometry || _deferredLightViews) {
 			throw std::logic_error("D3D12 private deferred geometry requires a fresh HDR scene");
@@ -503,6 +514,14 @@ void EngineFrameBridge::installDeferred()
 		}
 		_deferredAmbient->draw(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
 			_viewport.transientUpload(), *_deferredLightViews, *_options.deferredAmbient, gr_near_plane);
+		if (_deferredPoint) {
+			for (const auto& light : _options.deferredPointLights()) {
+				const graphics::matrix_uniforms matrices{light.modelView, light.projection};
+				_deferredPoint->draw(_viewport.activeFrame()->commands, _viewport.transientDescriptors(),
+					_viewport.transientUpload(), *_deferredLightViews, matrices, light.diffuse, light.radius,
+					light.sourceRadius, gr_near_plane, _options.sourceClipDepth == EngineForwardModels::ClipDepth::OpenGL);
+			}
+		}
 		_viewport.finishDeferredLighting();
 		_deferredLightViews.reset();
 	};
@@ -669,6 +688,9 @@ void EngineFrameBridge::resetFrame() noexcept
 	_sceneTone.reset();
 	_deferredGeometry = false;
 	_deferredLightViews.reset();
+	if (_modelTransforms) {
+		_modelTransforms->clear();
+	}
 	_clears.clear();
 	_viewportRegion.reset();
 }
@@ -908,7 +930,8 @@ std::optional<EngineForwardModels::Frame> EngineFrameBridge::modelTarget()
 	return EngineForwardModels::Frame{frame, _viewport.transientUpload(),
 		_viewport.transientDescriptors(), {color, depth, *vp, area},
 		colorFormat, depthFormat, _options.sourceClipDepth, _options.modelFrontCounterClockwise,
-		false, _bitmapTarget.has_value(), _primitives->colorWritesEnabled(), _primitives->stencilMode()};
+		false, _bitmapTarget.has_value(), _primitives->colorWritesEnabled(), _primitives->stencilMode(),
+		_directLens && _phase == Phase::Scene && !_bitmapTarget && _sceneTone.has_value()};
 }
 
 } // namespace graphics::directx12

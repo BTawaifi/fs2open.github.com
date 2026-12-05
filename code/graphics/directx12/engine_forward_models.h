@@ -27,6 +27,7 @@ public:
 		bool flipClipY = false;
 		bool colorWritesEnabled = true;
 		int globalStencilMode = GR_STENCIL_NONE;
+		bool hullOptics = false;
 	};
 	using ActiveFrame = std::function<std::optional<Frame>()>;
 

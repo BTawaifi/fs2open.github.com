@@ -226,13 +226,22 @@ A non-MSAA G-buffer resource seam separates five writable targets from
 lighting input views and an independent composite image, then resumes
 forward drawing with scene depth preserved. A private opaque HDR diffuse
 G-buffer path and stock ambient additive resolve use these resources.
-Local lights, RTAO, shadows, deferred point particles and public capability
-remain gated. An opt-in fixture drives the real G-buffer and ambient hooks.
+An opt-in single-type point-light pass uses the stock indexed sphere,
+view-space attenuation and BRDF. The private G-buffer can consume a
+validated stock batched transform table through a frame-owned raw SRV.
+Other light types, RTAO, shadows, deferred point particles and public
+capability remain gated. Linked fixtures pass real stock model and
+transform data to these stages, but their Windows output is not verified.
 
 Bounded legacy DDS reading can stage a native six-face cube and authored
 mips; the direct lens can bind that cube or use stock no-environment
-fallback. DX10/multiple cubes, generated mips and native optical cube
-results are still unverified or unsupported. Bounded same-queue bitmap
+fallback. The loader also accepts stock-marked DX10 BC7 single cubes
+with authored mips and native UNORM sampling. Other DX10 formats,
+multiple cubes, resized software fallback and generated mips are gated.
+An opaque private HDR hull path consumes the stock 441-sample ModelWarp
+lattice and preserves the signed-alpha marker for the lens. Linked
+cube and hull fixtures have not verified runtime optical output.
+Bounded same-queue bitmap
 preloading now batches supported still and mask texture uploads during
 stock paging without presenting or waiting per bitmap. Unsupported cube
 and animation arrays retain the stock CPU/lazy fallback rather than

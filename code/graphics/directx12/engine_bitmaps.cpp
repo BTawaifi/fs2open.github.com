@@ -625,7 +625,7 @@ EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
 		(flags & 0x800000) || u32(24) > 1 || !width || width != height ||
 		width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || width != static_cast<UINT>(entry.bm.w) ||
 		height != static_cast<UINT>(entry.bm.h) || mips != static_cast<UINT>(std::max(1, entry.num_mipmaps))) {
-		throw std::invalid_argument("D3D12 cube requires one complete square legacy DDS with unchanged metadata");
+		throw std::invalid_argument("D3D12 cube requires one complete square DDS with unchanged metadata");
 	}
 	UINT maxMips = 1;
 	for (auto extent = width; extent > 1; extent >>= 1) {
@@ -637,12 +637,40 @@ EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
 	const auto pixelFlags = u32(80);
 	UINT blockBytes = 0, channels = 0;
 	bool opaque = false;
+	std::size_t payloadOffset = header.size();
 	DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
 	if (pixelFlags & 4) { // DDPF_FOURCC
 		switch (u32(84)) {
 		case 0x31545844: format = DXGI_FORMAT_BC1_UNORM; blockBytes = 8; break; // DXT1
 		case 0x33545844: format = DXGI_FORMAT_BC2_UNORM; blockBytes = 16; break; // DXT3
 		case 0x35545844: format = DXGI_FORMAT_BC3_UNORM; blockBytes = 16; break; // DXT5
+		case 0x30315844: { // DX10
+			std::array<std::uint8_t, 20> dx10{};
+			if (cfread(dx10.data(), 1, static_cast<int>(dx10.size()), file.get()) != static_cast<int>(dx10.size())) {
+				throw std::runtime_error("Truncated native D3D12 cube DDS DX10 header");
+			}
+			payloadOffset += dx10.size();
+			const auto field = [&dx10](std::size_t i) {
+				return static_cast<UINT>(dx10[i]) | (static_cast<UINT>(dx10[i + 1]) << 8) |
+					(static_cast<UINT>(dx10[i + 2]) << 16) | (static_cast<UINT>(dx10[i + 3]) << 24);
+			};
+			const auto typed = field(0);
+			const auto alphaMode = field(16);
+			// DDS DX10 resourceDimension=3 is TEXTURE2D, miscFlag=4
+			// is TEXTURECUBE, and arraySize counts complete cubes.
+			if (field(4) != 3 || field(8) != 4 || field(12) != 1 ||
+				(alphaMode != 0 && alphaMode != 1 && alphaMode != 3) ||
+				(typed != DXGI_FORMAT_BC7_TYPELESS && typed != DXGI_FORMAT_BC7_UNORM &&
+					typed != DXGI_FORMAT_BC7_UNORM_SRGB)) {
+				throw std::invalid_argument("D3D12 DX10 DDS cubes require a single stock BC7 cube");
+			}
+			// Stock bmpman collapses the accepted BC7 DX10 tags, and the
+			// Vulkan/GL environment input samples BC7 UNORM. Do not apply
+			// a second implicit sRGB decode specifically to native DX12.
+			format = DXGI_FORMAT_BC7_UNORM;
+			blockBytes = 16;
+			break;
+		}
 		default: throw std::invalid_argument("Unsupported compressed format for native D3D12 cube DDS");
 		}
 		if (width < 4 || width % 4) {
@@ -663,11 +691,11 @@ EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
 		}
 	}
 	const auto fileLength = cfilelength(file.get());
-	if (fileLength < static_cast<int>(header.size())) {
+	if (fileLength < static_cast<int>(payloadOffset)) {
 		throw std::runtime_error("D3D12 cube DDS does not contain a complete header");
 	}
 	const auto limit = static_cast<std::size_t>(fileLength);
-	std::size_t fileBytes = header.size(), nativeBytes = 0;
+	std::size_t fileBytes = payloadOffset, nativeBytes = 0;
 	Image image;
 	image.signature = entry.signature;
 	image.width = width;
@@ -719,7 +747,11 @@ EngineBitmaps::Image EngineBitmaps::decodeCube(const bitmap_entry& entry)
 const TextureUpload& EngineBitmaps::resolveCube(int handle, const SwapChain::Recording& frame, FrameUpload& upload)
 {
 	const auto* slot = handle >= 0 && bm_is_valid(handle) ? bm_get_slot(handle, true) : nullptr;
-	if (!slot || slot->entry.type != BM_TYPE_DDS || !isCubemap(slot->entry.comp_type)) {
+	// Supported DX10 BC7 uses a shared bitmap compression tag for both
+	// ordinary 2D and cubes when BPTC is advertised. The reopened header
+	// must establish the complete shape before allocating any cube.
+	if (!slot || slot->entry.type != BM_TYPE_DDS ||
+		(!isCubemap(slot->entry.comp_type) && slot->entry.comp_type != BM_TYPE_BC7)) {
 		throw std::invalid_argument("D3D12 cube sampling requires a live file-backed DDS cubemap");
 	}
 	auto found = _cubes.find(handle);

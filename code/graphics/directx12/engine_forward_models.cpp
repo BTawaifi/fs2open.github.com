@@ -38,9 +38,12 @@ static_assert(offsetof(ModelData, sBasemapIndex) == 956);
 static_assert(offsetof(ModelData, fogColor) == 960);
 static_assert(offsetof(ModelData, sGlowmapIndex) == 1024);
 static_assert(offsetof(ModelData, flags) == 1048);
+static_assert(offsetof(ModelData, warp_active) == 1052);
 static_assert(offsetof(ModelData, prevModelMatrix) == 1056);
 static_assert(offsetof(ModelData, velocity) == 1120);
 static_assert(offsetof(ModelData, prev_transform_stride) + sizeof(int) == ForwardModel::ModelDataBytes);
+static_assert(sizeof(model_warp_data) == ForwardModel::ModelWarpBytes &&
+	offsetof(model_warp_data, warp_lattice) == 96 && ALCUBIERRE_LATTICE_MAX == 441);
 
 std::vector<std::uint8_t> shaderBytes(D3D12_SHADER_BYTECODE code)
 {
@@ -57,7 +60,7 @@ void validateMaterial(const model_material& material)
 	constexpr auto supported = MODEL_SDR_FLAG_DIFFUSE | MODEL_SDR_FLAG_HDR | MODEL_SDR_FLAG_LIGHT |
 		MODEL_SDR_FLAG_GLOW | MODEL_SDR_FLAG_FOG;
 	const auto flags = material.get_shader_runtime_flags() | material.get_shader_runtime_early_flags();
-	if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported) || material.get_hull_optics() ||
+	if (!(flags & MODEL_SDR_FLAG_DIFFUSE) || (flags & ~supported) ||
 		material.uses_thick_outlines() || material.is_shadow_casting() || material.get_animated_effect() >= 0 ||
 		material.has_buffer_blend_modes() || material.get_fill_mode() != GR_FILL_MODE_SOLID ||
 		material.get_depth_bias()) {
@@ -249,7 +252,7 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 			f.depthWrite == format.depthWrite && f.cull == format.cull && f.glow == format.glow &&
 			f.depthCompare == format.depthCompare && f.blend == format.blend &&
 			f.colorWriteMask == format.colorWriteMask && f.coverageAlpha == format.coverageAlpha &&
-			f.stencil == format.stencil &&
+			f.stencil == format.stencil && f.hullOptics == format.hullOptics &&
 			f.frontCounterClockwise == format.frontCounterClockwise && entry.stride == mesh.stride &&
 			sameNativeLayout(entry.layout, mesh.layout)) {
 			return *entry.pipeline;
@@ -263,7 +266,15 @@ const ForwardModel& EngineForwardModels::pipeline(const vertex_buffer& mesh, con
 	}
 	const auto& shaders = lit ? (hdr ? _litHdr : _lit) : (hdr ? _diffuseHdr : _diffuse);
 	StockShaderPair selected{{shaders.vertex.data(), shaders.vertex.size()}, {shaders.pixel.data(), shaders.pixel.size()}};
-	if (fog) {
+	if (format.hullOptics) {
+		const auto shader = format.glow
+			? (lit ? StockShader::ForwardLitGlowHdrHull : StockShader::ForwardGlowHdrHull)
+			: (lit ? StockShader::ForwardLitHdrHull : StockShader::ForwardDiffuseHdrHull);
+		selected = embeddedStockShader(shader);
+		if (!selected) {
+			throw std::runtime_error("Stock native D3D12 hull-optics shader pack is unavailable");
+		}
+	} else if (fog) {
 		const auto kind = format.glow
 			? (lit ? (hdr ? StockShader::ForwardLitGlowHdrFog : StockShader::ForwardLitGlowFog)
 				   : (hdr ? StockShader::ForwardGlowHdrFog : StockShader::ForwardGlowFog))
@@ -310,8 +321,35 @@ void EngineForwardModels::install(screen& dispatch)
 		auto format = formatFor(*material, *frame, glowMap >= 0);
 		format.stencil = stencil.state;
 		const bool fog = material->is_fogged();
+		format.hullOptics = material->get_hull_optics() != nullptr;
+		if (format.hullOptics && (!frame->hullOptics || !material->is_hdr() || fog)) {
+			throw std::invalid_argument("D3D12 hull optics currently requires an opt-in HDR forward draw without fog");
+		}
 		const auto& selectedPipeline = pipeline(*mesh, format, material->is_hdr(), material->is_lit(), fog);
 		auto constants = _uniforms.constants(uniform_block_type::ModelData, frame->upload, ForwardModel::ModelDataBytes);
+		std::optional<FrameUpload::Slice> warp;
+		int packedWarp = 0;
+		std::memcpy(&packedWarp, constants.cpu + offsetof(ModelData, warp_active), sizeof(packedWarp));
+		if (format.hullOptics) {
+			if (packedWarp != 1) {
+				throw std::logic_error("D3D12 transiting hull is missing its shared ModelData flag");
+			}
+			warp = _uniforms.constants(uniform_block_type::ModelWarp, frame->upload, ForwardModel::ModelWarpBytes);
+			// The stock shader uses these dimensions as indices into exactly
+			// 441 samples. Do not let malformed bound data index outside it.
+			const auto dim = [&warp](std::size_t offset) {
+				float count;
+				std::memcpy(&count, warp->cpu + offset + 3 * sizeof(float), sizeof(count));
+				return count;
+			};
+			if (dim(offsetof(model_warp_data, warp_right)) != ALCUBIERRE_LATTICE_X ||
+				dim(offsetof(model_warp_data, warp_up)) != ALCUBIERRE_LATTICE_Y ||
+				dim(offsetof(model_warp_data, warp_forward)) != ALCUBIERRE_LATTICE_Z) {
+				throw std::invalid_argument("D3D12 ModelWarp dimensions do not match the stock shader lattice");
+			}
+		} else if (packedWarp) {
+			throw std::logic_error("D3D12 non-hull draw cannot carry active hull optics data");
+		}
 		// The shared model packer addresses animated frames in a logical bitmap
 		// array. Our texture table binds the selected frame as its own 1-layer
 		// native array, so rebase ONLY this draw-private snapshot.
@@ -347,7 +385,7 @@ void EngineForwardModels::install(screen& dispatch)
 			std::memcpy(constants.cpu + offsetof(ModelData, projMatrix), &projection, sizeof(projection));
 		}
 		selectedPipeline.bind(frame->recording.commands, frame->descriptors, frame->upload, frame->target,
-			constants, texture, sampler, glow, stencil.reference);
+			constants, texture, sampler, glow, stencil.reference, warp ? &*warp : nullptr);
 		recordModelPart(frame->recording.commands, _buffers, frame->upload, *source, *mesh, group);
 	};
 }

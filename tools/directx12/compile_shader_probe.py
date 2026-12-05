@@ -32,6 +32,10 @@ SHADERS.update({
     name + "-fog": (base, flags + ("MODEL_SDR_FLAG_FOG",))
     for name, (base, flags) in SHADERS.items() if name.startswith("model-forward-")
 })
+SHADERS.update({
+    name + "-hull": (SHADERS[name][0], SHADERS[name][1] + ("MODEL_SDR_FLAG_HULL_OPTICS",))
+    for name in ("model-forward-diffuse-hdr", "model-forward-lit-hdr", "model-forward-glow-hdr", "model-forward-lit-glow-hdr")
+})
 
 def stock_stages(root):
     table = (root.parents[2] / "graphics/shader_types.cpp").read_text(encoding="utf-8")
@@ -76,6 +80,9 @@ PRESENTATION_STAGES = (
     ("model-deferred-diffuse-hdr", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER",
         "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT")),
     ("deferred-ambient", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_AMBIENT",)),
+    ("deferred-point", "deferred-v.sdr", "deferred-f.sdr", ("FSO_D3D12_DEFERRED_POINT",)),
+    ("model-deferred-diffuse-hdr-batched", "main-v.sdr", "main-f.sdr", ("FSO_D3D12_GBUFFER",
+        "MODEL_SDR_FLAG_DEFERRED", "MODEL_SDR_FLAG_DIFFUSE", "MODEL_SDR_FLAG_HDR", "MODEL_SDR_FLAG_LIGHT", "MODEL_SDR_FLAG_TRANSFORM")),
 )
 
 def expand(root, name, flags, stack=()):
@@ -237,11 +244,15 @@ FORWARD_MODEL_OFFSETS = (
     1012, 1016, 1020, 1024, 1028, 1032, 1036, 1040, 1044, 1048, 1056, 1120, 1184, 1248, 1256,
 )
 
-def verify_forward_model_resources(actual, fragment):
+def verify_forward_model_resources(actual, fragment, hull=False, batched=False):
     # Match forward_model.cpp's deliberately narrow native root layout. A
     # reflected shader can agree with itself yet still need an unbound range.
     allowed = {("b", 0, 1): 1}
     required = dict(allowed)
+    if not fragment and hull:
+        allowed[("b", 8, 1)] = required[("b", 8, 1)] = 1
+    if not fragment and batched:
+        allowed[("t", 96, 1)] = required[("t", 96, 1)] = 1
     if fragment:
         material = {("t", 32, 1): 16, ("s", 32, 1): 16}
         allowed.update(material)
@@ -254,13 +265,14 @@ def verify_forward_model_resources(actual, fragment):
         raise RuntimeError(f"DXIL resource ranges disagree with native forward model bindings: {actual}")
 
 
-def verify_forward_model_constants(info, dump):
+def verify_forward_model_constants(info, dump, hull=False, fragment=False):
     blocks = [b for b in info.get("ubos", []) if (b["set"], b["binding"]) == (1, 0)]
     if len(blocks) != 1 or blocks[0]["block_size"] != 1260:
         raise RuntimeError("Unexpected forward ModelData block size or binding")
     block = blocks[0]
     members = info["types"][block["type"]]["members"]
-    if tuple(m["offset"] for m in members) != FORWARD_MODEL_OFFSETS:
+    offsets = tuple(sorted((*FORWARD_MODEL_OFFSETS, 1052))) if hull else FORWARD_MODEL_OFFSETS
+    if tuple(m["offset"] for m in members) != offsets:
         raise RuntimeError("SPIR-V ModelData member offsets disagree with host layout")
     # std140 aligns each of the eight shared model_light entries to a
     # 64-byte stride; top-level member offsets alone cannot catch repacking
@@ -273,9 +285,22 @@ def verify_forward_model_constants(info, dump):
     # Match each top-level variable by the numeric member suffix emitted by
     # SPIRV-Cross. Nested light fields have different names and offsets.
     section = dump.split("; Buffer Definitions:", 1)[-1].split("; Resource Bindings:", 1)[0]
+    if hull and not fragment:
+        candidates = re.split(r"(?m)^; cbuffer ", section)
+        model = [b for b in candidates if re.search(r"\bSize:\s*1260\b", b)]
+        warp = [b for b in candidates if re.search(r"\bSize:\s*7152\b", b)]
+        if len(model) != 1 or len(warp) != 1 or not re.search(r"_m6\[441\]", warp[0]):
+            raise RuntimeError("DXIL model warp lattice disagrees with native uniform storage")
+        w = [b for b in info.get("ubos", []) if (b["set"], b["binding"]) == (1, 8)]
+        if len(w) != 1 or w[0]["block_size"] != 7152:
+            raise RuntimeError("Unexpected stock model warp block")
+        m = info["types"][w[0]["type"]]["members"]
+        if tuple(p["offset"] for p in m) != (0, 16, 32, 48, 64, 80, 96) or m[6].get("array_stride") != 16 or m[6].get("array") != [441]:
+            raise RuntimeError("SPIR-V model warp samples disagree with native uniform storage")
+        section = model[0]
     rows = re.findall(r"(?m)^;\s*.*?\b_\d+_m(\d+)(?:\[\d+\])?;[; ]*; Offset:\s*(\d+)", section)
     actual = {int(name): int(offset) for name, offset in rows}
-    if actual != dict(enumerate(FORWARD_MODEL_OFFSETS)):
+    if actual != dict(enumerate(offsets)):
         raise RuntimeError("DXIL ModelData member offsets disagree with host layout")
     light_rows = re.findall(r"(?m)^;\s+(?:float\d*|int) _m(\d+);\s+; Offset:\s*(\d+)", section)
     expected_light_rows = {i: FORWARD_MODEL_OFFSETS[6] + offset for i, offset in enumerate(light_offsets)}
@@ -533,13 +558,14 @@ def main():
                 if any(k not in contract or contract[k]["count"] != n for k,n in actual.items()):
                     raise RuntimeError(f"DXIL descriptor binding disagrees with SPIR-V reflection: {actual}")
                 registers = sorted(set(re.findall(r"register\(([^)]+)\)", hlsl.read_text(encoding="utf-8"))))
-                if group.startswith("model-forward-") or group == "model-deferred-diffuse-hdr":
-                    verify_forward_model_constants(reflection, dump)
-                    verify_forward_model_resources(actual, fragment=name == "f")
+                if group.startswith("model-forward-") or group.startswith("model-deferred-diffuse-hdr"):
+                    verify_forward_model_constants(reflection, dump, hull=group.endswith("-hull"), fragment=name == "f")
+                    verify_forward_model_resources(actual, fragment=name == "f", hull=group.endswith("-hull"),
+                                                   batched=group.endswith("-batched"))
                 if group == "alcubierre-direct":
                     verify_direct_lens(reflection, dump, fragment=name == "f")
                 signature = dxil_signatures(dump)
-                if group == "model-deferred-diffuse-hdr" and name == "f" and set(signature["out"]) != {
+                if group.startswith("model-deferred-diffuse-hdr") and name == "f" and set(signature["out"]) != {
                     f"sv_target{i}" for i in range(5)
                 }:
                     raise RuntimeError("D3D12 G-buffer requires exactly five stock color attachments")
@@ -547,6 +573,12 @@ def main():
                     expected = {("b", 0, 0): 1, ("b", 1, 0): 1, ("t", 32, 1): 3, ("s", 32, 1): 3} if name == "f" else {}
                     if actual != expected:
                         raise RuntimeError("D3D12 deferred ambient resources disagree with native root layout")
+                if group == "deferred-point":
+                    expected = {("b", 0, 0): 1, ("b", 1, 2): 1}
+                    if name == "f":
+                        expected.update({("b", 1, 0): 1, ("t", 32, 1): 4, ("s", 32, 1): 4})
+                    if actual != expected:
+                        raise RuntimeError("D3D12 deferred point resources disagree with native root layout")
                 if group == "stock-rocket_ui":
                     verify_rocket_ui(reflection, dump, actual, signature, fragment=name == "f")
                 if group in ("stock-nanovg", "stock-video-yuv"):

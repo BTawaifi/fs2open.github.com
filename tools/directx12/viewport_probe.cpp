@@ -13,6 +13,7 @@
 #include "graphics/shader_types.h"
 #include "graphics/util/uniform_structs.h"
 #include "graphics/util/UniformBufferManager.h"
+#include "graphics/uniforms.h"
 #include "graphics/directx12/viewport.h"
 #include "ship/alcubierre_render.h"
 #include "pcxutils/pcxutils.h"
@@ -209,10 +210,12 @@ std::optional<dx::EngineForwardModels::Frame> activeModelTarget(dx::ViewportRend
 
 void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int glow = -1,
 	gr_zbuffer_type depth = ZBUFFER_TYPE_FULL, gr_alpha_blend blend = ALPHA_BLEND_NONE, bool fog = false,
-	const std::function<void(model_material&)>& configure = {})
+	const std::function<void(model_material&)>& configure = {}, bool batched = false,
+	const AlcubierreHullOptics* optics = nullptr)
 {
 	struct Vertex {
 		float position[4], uv[4], normal[3], tangent[4];
+		float modelId = 0;
 	};
 	const auto vertex = [z](float x, float y) -> Vertex {
 		return {{x, y, z, 1}, {0.5f, 0.5f, 0, 1}, {0, 0, 1}, {1, 0, 0, 1}};
@@ -225,6 +228,9 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	mesh.layout.add_vertex_component(vertex_format_data::TEX_COORD4, mesh.stride, offsetof(Vertex, uv));
 	mesh.layout.add_vertex_component(vertex_format_data::NORMAL, mesh.stride, offsetof(Vertex, normal));
 	mesh.layout.add_vertex_component(vertex_format_data::TANGENT, mesh.stride, offsetof(Vertex, tangent));
+	if (batched) {
+		mesh.layout.add_vertex_component(vertex_format_data::MODEL_ID, mesh.stride, offsetof(Vertex, modelId));
+	}
 	mesh.tex_buf.emplace_back();
 	mesh.tex_buf.front().n_verts = std::size(indices);
 	indexed_vertex_source source;
@@ -242,6 +248,7 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 		channel = 1;
 	}
 	data.effect_num = -1;
+	data.warp_active = optics ? 1 : 0;
 	data.blend_alpha = blend == ALPHA_BLEND_PREMULTIPLIED ? 1 : blend == ALPHA_BLEND_ADDITIVE ? 2 : 0;
 	data.sBasemapIndex = bm_get_array_index(bitmap);
 	data.sGlowmapIndex = glow < 0 ? -1 : bm_get_array_index(glow);
@@ -254,11 +261,21 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	data.ambientFactor.xyz.z = 1.0f;
 	dispatch.gf_update_buffer_data(uniform, sizeof(data), &data);
 	dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelData, 0, sizeof(data), uniform);
+	gr_buffer_handle warpBuffer;
+	if (optics) {
+		graphics::model_warp_data warp{};
+		graphics::uniforms::convert_model_warp(&warp, *optics);
+		warpBuffer = dispatch.gf_create_buffer(BufferType::Uniform, BufferUsageHint::Streaming, false);
+		dispatch.gf_update_buffer_data(warpBuffer, sizeof(warp), &warp);
+		dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelWarp, 0, sizeof(warp), warpBuffer);
+	}
 	model_material state;
 	state.set_cull_mode(false);
 	state.set_depth_mode(depth);
 	state.set_blend_mode(blend);
 	state.set_lighting(lit);
+	state.set_batching(batched);
+	state.set_hull_optics(optics);
 	if (fog) {
 		state.set_fog(255, 0, 0);
 	}
@@ -271,6 +288,10 @@ void drawStockModel(screen& dispatch, int bitmap, bool lit, float z = 0.5f, int 
 	}
 	dispatch.gf_render_model(&state, &source, &mesh, 0);
 	dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelData, 0, 0, {});
+	if (warpBuffer.isValid()) {
+		dispatch.gf_bind_uniform_buffer(uniform_block_type::ModelWarp, 0, 0, {});
+		dispatch.gf_delete_buffer(warpBuffer);
+	}
 	dispatch.gf_delete_buffer(uniform);
 	dispatch.gf_delete_buffer(source.Ibuffer_handle);
 	dispatch.gf_delete_buffer(source.Vbuffer_handle);
@@ -501,6 +522,7 @@ void runFrameBridge()
 	{
 		dx::EngineFrameBridge::Options options{};
 		bool deferredFixture = false;
+		bool pointFixture = false;
 		options.warp = true;
 		options.directLens = true;
 		options.ordinaryDistortion = true;
@@ -508,6 +530,23 @@ void runFrameBridge()
 		options.softParticles = true;
 		options.deferredAmbient = vmd_zero_vector;
 		options.deferredAmbient->xyz.y = 0.5f;
+		options.deferredPointLights = [&] {
+			std::vector<dx::EngineFrameBridge::Options::PointLight> lights;
+			if (pointFixture) {
+				dx::EngineFrameBridge::Options::PointLight light{};
+				vm_matrix4_set_identity(&light.modelView);
+				vm_matrix4_set_identity(&light.projection);
+				light.modelView.a1d[12] = -1;
+				light.modelView.a1d[13] = 1;
+				light.modelView.a1d[14] = -0.15f;
+				light.projection.a1d[10] = 0.1f;
+				light.radius = 0.8f;
+				light.sourceRadius = 0.05f;
+				light.diffuse.xyz.y = 0.25f;
+				lights.push_back(light);
+			}
+			return lights;
+		};
 		options.toneMapping = [&]() -> std::optional<dx::EngineFrameBridge::ToneMapping> {
 			return deferredFixture ? std::optional{dx::EngineFrameBridge::ToneMapping{}} : std::nullopt;
 		};
@@ -582,18 +621,59 @@ void runFrameBridge()
 			struct RestoreNear { float value = gr_near_plane; ~RestoreNear() { gr_near_plane = value; } } restoreNear;
 			gr_near_plane = 0.1f;
 			deferredFixture = true;
-			dispatch.gf_scene_texture_begin();
-			dispatch.gf_deferred_lighting_begin(true);
-			drawStockModel(dispatch, greenBitmap, true, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
-				[](model_material& material) {
-					material.set_high_dynamic_range(true);
-					material.set_deferred_lighting(true);
-				});
-			dispatch.gf_deferred_lighting_end();
-			dispatch.gf_deferred_lighting_finish();
-			dispatch.gf_scene_texture_end();
-			require(bridge.flip(&pixel), "Private G-buffer and stock ambient lighting did not present");
-			checkPixel(pixel, {0, 186, 0, 255});
+			for (int pass = 0; pass < 3; ++pass) {
+				const bool batched = pass == 1;
+				pointFixture = pass == 2;
+				dispatch.gf_scene_texture_begin();
+				dispatch.gf_deferred_lighting_begin(true);
+				if (batched) {
+					matrix4 transform;
+					vm_matrix4_set_identity(&transform);
+					transform.a1d[12] = 2;
+					transform.a1d[15] = 0; // Stock batch visibility marker.
+					dispatch.gf_update_transform_buffer(&transform, sizeof(transform));
+				}
+				drawStockModel(dispatch, greenBitmap, true, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE, false,
+					[](model_material& material) {
+						material.set_high_dynamic_range(true);
+						material.set_deferred_lighting(true);
+					}, batched);
+				dispatch.gf_deferred_lighting_end();
+				dispatch.gf_deferred_lighting_finish();
+				dispatch.gf_scene_texture_end();
+				require(bridge.flip(&pixel), "Private G-buffer and stock lighting did not present");
+				if (pointFixture) {
+					require(!pixel[0] && pixel[1] > 190 && !pixel[2], "Stock point light did not add to the ambient pixel");
+				} else {
+					checkPixel(pixel, batched ? Pixel{0, 0, 0, 255} : Pixel{0, 186, 0, 255});
+				}
+			}
+			pointFixture = false;
+			deferredFixture = false;
+		}
+
+		{
+			AlcubierreHullOptics optics{};
+			optics.right = vmd_x_vector;
+			optics.up = vmd_y_vector;
+			optics.forward = vmd_z_vector;
+			optics.box_min.xyz.x = optics.box_min.xyz.y = optics.box_min.xyz.z = -2;
+			optics.box_max.xyz.x = optics.box_max.xyz.y = optics.box_max.xyz.z = 2;
+			optics.any_image = true; // Some other lattice vertices may be valid.
+			deferredFixture = true; // Private HDR scene, but do not enter G-buffer.
+			for (const bool visible : {true, false}) {
+				for (auto& sample : optics.samples) {
+					sample.xyzw.w = visible ? 1.0f : 0.0f;
+				}
+				dispatch.gf_scene_texture_begin();
+				dispatch.gf_set_clear_color(0, 0, 255);
+				dispatch.gf_clear();
+				drawStockModel(dispatch, greenBitmap, false, -0.5f, -1, ZBUFFER_TYPE_FULL, ALPHA_BLEND_NONE,
+					false, [](model_material& m) { m.set_high_dynamic_range(true); }, false, &optics);
+				dispatch.gf_scene_texture_end();
+				require(bridge.flip(&pixel), "Private native hull optics fixture did not present");
+				checkPixel(pixel, visible ? Pixel{0, 255, 0, 255} : Pixel{0, 0, 255, 255});
+			}
 			deferredFixture = false;
 		}
 
@@ -1046,6 +1126,24 @@ void run()
 
 	dx::SwapChain::Recording frame{};
 	require(viewport.beginFrame(frame), "Could not acquire initial SDL frame");
+	{
+		dx12_fixture::BitmapVfs assets;
+		struct RestoreCapability {
+			screen& dispatch;
+			std::function<bool(gr_capability)> previous;
+			~RestoreCapability() { dispatch.gf_is_capable = std::move(previous); }
+		} caps{dispatch, dispatch.gf_is_capable};
+		dispatch.gf_is_capable = [](gr_capability flag) { return flag == gr_capability::CAPABILITY_BPTC; };
+		const auto handle = bm_load("dx12_vfs_cube_bc7", CF_TYPE_HUD);
+		require(handle >= 0, "Stock VFS failed to open the authored DX10 BC7 cube");
+		dx::EngineBitmaps loader(viewport.device().gpu.Get());
+		const auto& cube = loader.resolveCube(handle, frame, viewport.transientUpload());
+		const auto desc = cube.resource()->GetDesc();
+		require(cube.layerCount() == 6 && desc.MipLevels == 3 && desc.Format == DXGI_FORMAT_BC7_UNORM,
+			"Native DX10 BC7 cube view has incorrect faces, mips or stock transfer format");
+		cube.createCubeView(viewport.transientDescriptors().allocate().cpu);
+		bm_release(handle);
+	}
 	const auto initialWidth = frame.width;
 	const auto initialHeight = frame.height;
 	viewport.beginComposition();

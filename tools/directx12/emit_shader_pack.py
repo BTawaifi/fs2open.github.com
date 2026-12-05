@@ -30,10 +30,16 @@ FAMILIES = {
     "SoftParticle": "stock-particle-soft",
     "DeferredDiffuseHdr": "model-deferred-diffuse-hdr",
     "DeferredAmbient": "deferred-ambient",
+    "DeferredPoint": "deferred-point",
+    "DeferredDiffuseHdrBatched": "model-deferred-diffuse-hdr-batched",
 }
 FAMILIES.update({
     kind + "Fog": group + "-fog"
     for kind, group in FAMILIES.items() if group.startswith("model-forward-")
+})
+FAMILIES.update({
+    kind + "Hull": FAMILIES[kind] + "-hull"
+    for kind in ("ForwardDiffuseHdr", "ForwardLitHdr", "ForwardGlowHdr", "ForwardLitGlowHdr")
 })
 
 def check_dxil(data, profile):
