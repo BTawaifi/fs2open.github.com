@@ -1104,6 +1104,19 @@ int check_values(vec3d *N)
 
 int Parse_normal_problem_count = 0;
 
+static constexpr size_t model_vertex_heap_allocation_size(size_t packed_size)
+{
+	// Rigid models still use a base vertex in interp_vertex units (including Vulkan BLAS).
+	// Keep every allocation in the shared heap on that grid, even when the packed
+	// skinned vertex stride is different. Pad once per model, not per vertex.
+	constexpr auto rigid_stride = sizeof(interp_vertex);
+	return packed_size + (rigid_stride - packed_size % rigid_stride) % rigid_stride;
+}
+
+static_assert(model_vertex_heap_allocation_size(sizeof(interp_vertex)) == sizeof(interp_vertex));
+static_assert(model_vertex_heap_allocation_size(sizeof(interp_skinned_vertex)) % sizeof(interp_vertex) == 0);
+static_assert(model_vertex_heap_allocation_size(sizeof(interp_skinned_vertex)) >= sizeof(interp_skinned_vertex));
+
 void model_interp_submit_buffers(indexed_vertex_source *vert_src, size_t vertex_stride, bool use_vertex_byte_offset)
 {
 	Assert(vert_src != NULL);
@@ -1114,7 +1127,7 @@ void model_interp_submit_buffers(indexed_vertex_source *vert_src, size_t vertex_
 
 	if ( vert_src->Vertex_list != nullptr ) {
 		size_t offset;
-		gr_heap_allocate(GpuHeap::ModelVertex, vert_src->Vertex_list_size, vert_src->Vertex_list.get(), offset, vert_src->Vbuffer_handle);
+		gr_heap_allocate(GpuHeap::ModelVertex, model_vertex_heap_allocation_size(vert_src->Vertex_list_size), vert_src->Vertex_list.get(), offset, vert_src->Vbuffer_handle);
 
 		if (use_vertex_byte_offset) {
 			vert_src->Base_vertex_offset = 0;
@@ -1148,7 +1161,7 @@ static bool model_interp_pack_buffer(indexed_vertex_source *vert_src,
 	int i, n_verts = 0;
 	size_t j;
 	if ( vert_src->Vertex_list == nullptr ) {
-		vert_src->Vertex_list = make_shared<uint8_t[]>(vert_src->Vertex_list_size);
+		vert_src->Vertex_list = make_shared<uint8_t[]>(model_vertex_heap_allocation_size(vert_src->Vertex_list_size));
 
 		// return invalid if we don't have the memory
 		if ( vert_src->Vertex_list == nullptr ) {
