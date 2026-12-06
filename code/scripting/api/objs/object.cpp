@@ -585,8 +585,10 @@ ADE_FUNC(
 	hull_check.p1 = v3b;
 	hull_check.flags = flags;
 
-	// A debris object already has the detached piece as its object transform.
-	const bool posed_submodel = smh != nullptr && obj->type != OBJ_DEBRIS;
+	// Preserve the legacy named-submodel coordinate convention on ordinary models.
+	// Detached debris already has the piece pose as its object transform.
+	const auto* named_model = smh != nullptr && obj->type != OBJ_DEBRIS ? model_get(model_num) : nullptr;
+	const bool posed_submodel = named_model != nullptr && (named_model->flags & PM_FLAG_SKIN_COLLISION) != 0;
 	const auto hits = posed_submodel ? model_collide_posed_submodel_ray(&hull_check) : model_collide(&hull_check);
 	if (!hits) {
 		return ADE_RETURN_NIL;

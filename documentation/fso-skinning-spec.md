@@ -1,6 +1,6 @@
 # FreeSpace Open POF skinning (23.02)
 
-Skinning lets vertices on an existing POF mesh follow several animated POF submodels at once. The model's normal submodel animation drives the bones. This format does not add an animation timeline, an importer, a scripting API, or a separate bone hierarchy.
+Skinning lets vertices on an existing POF mesh follow several animated POF submodels at once. The model's normal submodel animation drives the bones. The SKIN format itself does not add an animation timeline, an importer, or a separate bone hierarchy. The engine separately exposes the Lua collision-proxy query described below.
 
 ## Asset format
 
@@ -21,7 +21,7 @@ Add a top-level chunk with literal bytes `SKIN` and the normal signed 32-bit POF
 
 ## Rendering and fallback
 
-The loader discards all skin sections, rather than attaching partial data, if a section is invalid (for example, a bad count, duplicate mesh ID, invalid influence, or cyclic bind chain). A missing/empty chunk leaves an ordinary rigid model. A usable base model also renders rigid when the active renderer cannot support the skinning layout/shaders or the model exceeds its transform-buffer limit. The load budget reserves up to 16 transform-buffer texels per submodel for current and previous rigid and skin matrices. An invalid chunk length that extends beyond the file has no trustworthy next chunk boundary: reading stops there, so this cannot rescue a POF whose essential chunks are missing or corrupt.
+The loader discards all skin sections, rather than attaching partial data, if a section is invalid (for example, a bad count, duplicate mesh ID, invalid influence, or cyclic bind chain). A missing/empty chunk leaves an ordinary rigid model. A usable base model also renders rigid when the active renderer cannot support the skinning layout/shaders or the model exceeds its transform-buffer limit. The load-time limit allows for up to 12 transform-buffer texels per submodel (three four-texel matrices at peak). The per-frame arena is shared, so model admission does not guarantee space for every simultaneous draw. An invalid chunk length that extends beyond the file has no trustworthy next chunk boundary: reading stops there, so this cannot rescue a POF whose essential chunks are missing or corrupt.
 
 The main draw uses the current skin palette. Vulkan motion-vector draws can additionally use the previous palette to account for animation within the mesh, not just camera/object motion. Without previous pose data they use the current pose for the previous projection. Raster shadow maps use the current pose. Skinned models are excluded from Vulkan ray-tracing acceleration structures; do not expect ray-traced skinned shadows. If the per-frame transform buffer fills up, the main draw uses a rigid instance fallback; the shadow pass skips the affected caster rather than reading outside the buffer.
 
