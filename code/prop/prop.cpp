@@ -835,8 +835,13 @@ void props_level_close()
 }
 
 // handles prop-ship/debris/asteroid/weapon collisions
-int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, collision_info_struct* prop_hit_info)
+int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, collision_info_struct* prop_hit_info,
+	bool* stock_moving_ship_hit)
 {
+	if (stock_moving_ship_hit != nullptr) {
+		*stock_moving_ship_hit = false;
+	}
+
 	mc_info	mc;
 
 	Assertion(prop_obj->type == OBJ_PROP, "Object is not a prop!");
@@ -965,6 +970,9 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 						if (mc.hit_dist < prop_hit_info->hit_time &&
 								set_moving_hit_struct_info(prop_hit_info, &mc, pm, pmi, flFrametime)) {
 							mc_ret_val = 1;
+							if (stock_moving_ship_hit != nullptr) {
+								*stock_moving_ship_hit = !(pm->flags & PM_FLAG_SKIN_COLLISION);
+							}
 
 							// set up debris_hit_info for rotating submodel
 							if (!prop_hit_info->edge_hit) {
@@ -999,6 +1007,9 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 					mc_ret_val = 1;
 
 					set_hit_struct_info(prop_hit_info, &mc);
+					if (stock_moving_ship_hit != nullptr) {
+						*stock_moving_ship_hit = false;
+					}
 
 					// get collision normal if not edge hit
 					if (!prop_hit_info->edge_hit) {

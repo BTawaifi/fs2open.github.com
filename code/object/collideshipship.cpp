@@ -1617,7 +1617,8 @@ int collide_prop_ship(obj_pair* pair)
 		prop_ship_hit_info.light = light_obj;		// light object, generally faster moving
 
 		vec3d world_hit_pos;
-		hit = prop_check_collision(prop_objp, ship_objp, &world_hit_pos, &prop_ship_hit_info);
+		bool stock_moving_ship_hit;
+		hit = prop_check_collision(prop_objp, ship_objp, &world_hit_pos, &prop_ship_hit_info, &stock_moving_ship_hit);
 
 		pair->next_check_time = timestamp(0);
 
@@ -1667,6 +1668,28 @@ int collide_prop_ship(obj_pair* pair)
 				if (prop_ship_hit_info.edge_hit) {
 					vm_vec_copy_normalize(&prop_ship_hit_info.collision_normal, &prop_ship_hit_info.r_light);
 					vm_vec_negate(&prop_ship_hit_info.collision_normal);
+				}
+
+				if (stock_moving_ship_hit) {
+					// Stock moving ship contacts evaluate the saved hit coordinate against the
+					// live pose after overrides. Authored SKIN proxies keep the detection snapshot.
+					auto& velocity = prop_ship_hit_info.moving_contact_velocity;
+					velocity = vmd_zero_vector;
+					const auto& shipp = Ships[ship_objp->instance];
+					const auto* pmi = shipp.model_instance_num >= 0 ? model_get_instance(shipp.model_instance_num) : nullptr;
+					const auto submodel = prop_ship_hit_info.heavy_submodel_num;
+					if (pmi != nullptr && pmi->model_num == prop_ship_hit_info.heavy_model_num && flFrametime > 0.0f) {
+						const auto* pm = model_get(pmi->model_num);
+						if (submodel >= 0 && submodel < pm->n_models && pm->submodel[submodel].rotation_type != MOVEMENT_TYPE_TURRET) {
+							vec3d previous, current;
+							model_instance_local_to_global_point(&previous, &prop_ship_hit_info.hit_pos, pm, pmi,
+								submodel, &ship_objp->orient, &ship_objp->pos, true);
+							model_instance_local_to_global_point(&current, &prop_ship_hit_info.hit_pos, pm, pmi,
+								submodel, &ship_objp->orient, &ship_objp->pos);
+							vm_vec_sub(&velocity, &current, &previous);
+							vm_vec_scale2(&velocity, 1.2f, flFrametime);
+						}
+					}
 				}
 
 				// do physics
