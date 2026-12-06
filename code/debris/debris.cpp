@@ -20,6 +20,7 @@
 #include "network/multimsgs.h"
 #include "network/multiutil.h"
 #include "object/objcollide.h"
+#include "object/stock_moving_ship_collision.h"
 #include "object/objectsnd.h"
 #include "particle/particle.h"
 #include "particle/ParticleEffect.h"
@@ -916,8 +917,12 @@ void debris_hit(object *debris_obj, object * /*other_obj*/, vec3d *hitpos, float
  * NOTE: debris_hit_info pointer NULL for debris:weapon collision, otherwise debris:ship collision.
  * @return true if hit, else return false.
  */
-int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, collision_info_struct *debris_hit_info, vec3d* hitNormal)
+static int debris_check_collision_impl(object *pdebris, object *other_obj, vec3d *hitpos, collision_info_struct *debris_hit_info, vec3d* hitNormal, bool* stock_moving_ship_hit)
 {
+	if (stock_moving_ship_hit) {
+		*stock_moving_ship_hit = false;
+	}
+
 	mc_info	mc;
 
 	Assert( pdebris->type == OBJ_DEBRIS );
@@ -1063,6 +1068,10 @@ int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, co
 								set_moving_hit_struct_info(debris_hit_info, &mc, pm, pmi, flFrametime)) {
 							mc_ret_val = 1;
 
+							if (stock_moving_ship_hit) {
+								*stock_moving_ship_hit = !(pm->flags & PM_FLAG_SKIN_COLLISION);
+							}
+
 							// set up debris_hit_info for rotating submodel
 							if (!debris_hit_info->edge_hit) {
 								model_instance_local_to_global_dir(&debris_hit_info->collision_normal, &mc.hit_normal, pm, pmi, mc.hit_submodel, &heavy_obj->orient);
@@ -1097,6 +1106,9 @@ int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, co
 					mc_ret_val = 1;
 
 					set_hit_struct_info(debris_hit_info, &mc);
+					if (stock_moving_ship_hit) {
+						*stock_moving_ship_hit = false;
+					}
 
 					// get collision normal if not edge hit
 					if (!debris_hit_info->edge_hit) {
@@ -1178,9 +1190,22 @@ int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, co
 
 		return 1;
 	} else {
+		if (stock_moving_ship_hit) {
+			*stock_moving_ship_hit = false;
+		}
 		// no hit
 		return 0;
 	}
+}
+
+int debris_check_collision(object *pdebris, object *other_obj, vec3d *hitpos, collision_info_struct *debris_hit_info, vec3d* hitNormal)
+{
+	return debris_check_collision_impl(pdebris, other_obj, hitpos, debris_hit_info, hitNormal, nullptr);
+}
+
+int debris_check_collision_with_stock_ship_response(object *pdebris, object *other_obj, vec3d *hitpos, collision_info_struct *debris_hit_info, bool& stock_moving_ship_hit)
+{
+	return debris_check_collision_impl(pdebris, other_obj, hitpos, debris_hit_info, nullptr, &stock_moving_ship_hit);
 }
 
 /**

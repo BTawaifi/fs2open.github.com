@@ -14,6 +14,7 @@
 #include "hud/hud.h"
 #include "io/timer.h"
 #include "object/objcollide.h"
+#include "object/stock_moving_ship_collision.h"
 #include "object/object.h"
 #include "scripting/global_hooks.h"
 #include "scripting/scripting.h"
@@ -78,7 +79,8 @@ int collide_debris_ship( obj_pair * pair )
 			debris_hit_info.light = debris_objp;
 		}
 
-		hit = debris_check_collision(debris_objp, ship_objp, &hitpos, &debris_hit_info );
+		bool stock_moving_ship_hit = false;
+		hit = debris_check_collision_with_stock_ship_response(debris_objp, ship_objp, &hitpos, &debris_hit_info, stock_moving_ship_hit);
 		if ( hit )
 		{
 			bool ship_override = false, debris_override = false;
@@ -112,6 +114,9 @@ int collide_debris_ship( obj_pair * pair )
 				float		debris_damage;
 
 				// do collision physics
+				if (stock_moving_ship_hit) {
+					refresh_stock_moving_ship_velocity(debris_hit_info);
+				}
 				calculate_ship_ship_collision_physics( &debris_hit_info );
 
 				if ( debris_hit_info.impulse < 0.5f )
@@ -285,7 +290,8 @@ int collide_asteroid_ship( obj_pair * pair )
 			asteroid_hit_info.light = asteroid_objp;
 		}
 
-		hit = asteroid_check_collision(asteroid_objp, ship_objp, &hitpos, &asteroid_hit_info );
+		bool stock_moving_ship_hit = false;
+		hit = asteroid_check_collision_with_stock_ship_response(asteroid_objp, ship_objp, &hitpos, &asteroid_hit_info, stock_moving_ship_hit);
 		if ( hit )
 		{
 			bool ship_override = false, asteroid_override = false;
@@ -321,6 +327,9 @@ int collide_asteroid_ship( obj_pair * pair )
 				vec3d asteroid_vel = asteroid_objp->phys_info.vel;
 
 				// do collision physics
+				if (stock_moving_ship_hit) {
+					refresh_stock_moving_ship_velocity(asteroid_hit_info);
+				}
 				calculate_ship_ship_collision_physics( &asteroid_hit_info );
 
 				if ( asteroid_hit_info.impulse < 0.5f )

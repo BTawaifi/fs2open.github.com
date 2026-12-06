@@ -23,6 +23,7 @@
 #include "network/multi.h"
 #include "network/multi_interpolate.h"
 #include "object/objcollide.h"
+#include "object/stock_moving_ship_collision.h"
 #include "object/object.h"
 #include "object/objectdock.h"
 #include "object/objectshield.h"
@@ -1086,7 +1087,7 @@ static void maybe_push_little_ship_from_fast_big_ship(object *big_obj, object *s
 	}
 }
 
-static void refresh_stock_moving_ship_velocity(collision_info_struct& hit)
+void refresh_stock_moving_ship_velocity(collision_info_struct& hit)
 {
 	Assert(hit.heavy->type == OBJ_SHIP);
 	// Stock moving ship contacts evaluate the saved hit coordinate against the
