@@ -5383,8 +5383,11 @@ void model_get_moving_submodel_list(SCP_vector<int> &submodel_vector, const obje
 	polymodel_instance *pmi = model_get_instance(model_instance_num);
 	
 	
-	model_iterate_submodel_tree(pm, pm->detail[0], [pm, pmi, &submodel_vector](int submodel, int /*currentLevel*/, bool /*isLeaf*/, bool& isMoving, bool& skipChildren) {
-		if (skipChildren)
+	const bool limit_proxy_history = (pm->flags & PM_FLAG_SKIN_COLLISION) != 0;
+	model_iterate_submodel_tree(pm, pm->detail[0],
+		[pm, pmi, &submodel_vector, limit_proxy_history](int submodel, int /*currentLevel*/, bool /*isLeaf*/,
+			bool& isMoving, bool& skipChildren, bool& historyBlocked) {
+		if (skipChildren || historyBlocked)
 			return;
 
 		const auto& child_submodel = pm->submodel[submodel];
@@ -5397,17 +5400,36 @@ void model_get_moving_submodel_list(SCP_vector<int> &submodel_vector, const obje
 			return;
 		}
 
-		if (child_submodel.rotation_type == MOVEMENT_TYPE_REGULAR || child_submodel.rotation_type == MOVEMENT_TYPE_INTRINSIC) {
-			isMoving |= submodel_rotated_less_than(&child_submodel_instance, MAX_SUBMODEL_COLLISION_ANGULAR_VELOCITY);
-		} else if (child_submodel.translation_type == MOVEMENT_TYPE_REGULAR || child_submodel.translation_type == MOVEMENT_TYPE_INTRINSIC) {
-			isMoving |= submodel_shifted_less_than(&child_submodel_instance, MAX_SUBMODEL_COLLISION_LINEAR_VELOCITY);
+		const bool declared_rotation = child_submodel.rotation_type == MOVEMENT_TYPE_REGULAR ||
+			child_submodel.rotation_type == MOVEMENT_TYPE_INTRINSIC;
+		const bool declared_translation = child_submodel.translation_type == MOVEMENT_TYPE_REGULAR ||
+			child_submodel.translation_type == MOVEMENT_TYPE_INTRINSIC;
+		// The object basis supplies the root pose; its submodel-local pose does not
+		// contribute. A descendant, however, uses every ancestor's local pose.
+		const bool limit_this_pose = limit_proxy_history && child_submodel.parent >= 0;
+		const bool rotation_in_budget = !declared_rotation ||
+			submodel_rotated_less_than(&child_submodel_instance, MAX_SUBMODEL_COLLISION_ANGULAR_VELOCITY);
+		const bool translation_in_budget = !declared_translation || (declared_rotation && !limit_this_pose) ||
+			submodel_shifted_less_than(&child_submodel_instance, MAX_SUBMODEL_COLLISION_LINEAR_VELOCITY);
+
+		if (limit_this_pose && (!rotation_in_budget || !translation_in_budget)) {
+			// Only forbid the historical sweep for this branch. The separate
+			// whole-model pass still checks this subtree at its current pose.
+			historyBlocked = true;
+			return;
+		}
+
+		if (declared_rotation) {
+			isMoving |= rotation_in_budget;
+		} else if (declared_translation) {
+			isMoving |= translation_in_budget;
 		} else if (child_submodel.flags[Model::Submodel_flags::Can_move]) {
 			isMoving = true;
 		}
 
 		if (isMoving && !child_submodel.flags[Model::Submodel_flags::Nocollide_this_only])
 			submodel_vector.push_back(submodel);
-	}, 0, false, false);
+	}, 0, false, false, false);
 }
 
 void model_get_submodel_tree_list(SCP_vector<int> &submodel_vector, const polymodel *pm, int mn)
