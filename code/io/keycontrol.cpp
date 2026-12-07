@@ -354,7 +354,8 @@ int Normal_key_set[] = {
 	COMMS_MENU_MOVE_DOWN,
 	COMMS_MENU_SELECT,
 
-	VR_RECENTER
+	VR_RECENTER,
+	BRACE_METRIC_BUFFER
 };
 
 int Dead_key_set[] = {
@@ -508,7 +509,8 @@ int Non_critical_key_set[] = {
 	COMMS_MENU_MOVE_DOWN,
 	COMMS_MENU_SELECT,
 
-	VR_RECENTER
+	VR_RECENTER,
+	BRACE_METRIC_BUFFER
 };
 
 int Ignored_keys[CCFG_MAX];
@@ -2641,6 +2643,10 @@ int button_function(int n)
 
 		case VR_RECENTER:
 			openxr_request_recenter();
+			break;
+
+		case BRACE_METRIC_BUFFER:
+			shipfx_alcubierre_buffer_brace(Player_obj);
 			break;
 
 		case HUD_TARGETBOX_TOGGLE_WIREFRAME:
