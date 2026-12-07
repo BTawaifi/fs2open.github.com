@@ -1161,7 +1161,7 @@ void opengl_tnl_set_material_distortion(distortion_material* material_info)
 	gr_matrix_set_uniforms();
 
 	Current_shader->program->Uniforms.setTextureUniform("baseMap", 0);
-	Current_shader->program->Uniforms.setTextureUniform("depthMap", 1);
+	Current_shader->program->Uniforms.setTextureUniform("depthMap", 1, true); // Optional for distortion shaders and overrides.
 
 	// A bubble reads the environment cubemap for light that comes from outside the render target.
 	bool environment_bound = false;
