@@ -346,6 +346,8 @@ cmdline_parm spec_arg("-nospec", NULL, AT_NONE);			// Cmdline_spec  --
 cmdline_parm normal_arg("-nonormal", NULL, AT_NONE);						// Cmdline_normal  -- disable normal mapping
 cmdline_parm height_arg("-noheight", NULL, AT_NONE);						// Cmdline_height  -- enable support for parallax mapping
 cmdline_parm softparticles_arg("-soft_particles", NULL, AT_NONE);
+cmdline_parm alc_lens_res_arg("-alc_lens_res", "Warp bubble lens resolution: 0 full, 1 adaptive (default), 2 half", AT_INT);
+cmdline_parm alc_lens_cover_arg("-alc_lens_cover", "Percentage of the screen the warp bubble must cover for the adaptive lens to render at half resolution (default 15)", AT_INT);
 cmdline_parm no_postprocess_arg("-no_post_process", "Disables post-processing", AT_NONE);
 cmdline_parm post_process_aa_arg("-aa", "Enables post-process antialiasing", AT_NONE);
 cmdline_parm post_process_aa_preset_arg("-aa_preset", "Sets the AA effect to use. See the wiki for details", AT_INT);
@@ -2300,6 +2302,18 @@ bool SetCmdlineParams()
 		Cmdline_softparticles = 1;
 		options::OptionsManager::instance()->setOverride("Graphics.SoftParticles",
 			std::unique_ptr<json_t>(json_true()), "-soft_particles");
+	}
+
+	if ( alc_lens_res_arg.found() )
+	{
+		options::OptionsManager::instance()->setOverride("Graphics.AlcubierreLensResolution",
+			std::unique_ptr<json_t>(json_integer(alc_lens_res_arg.get_int())), "-alc_lens_res");
+	}
+
+	if ( alc_lens_cover_arg.found() )
+	{
+		options::OptionsManager::instance()->setOverride("Graphics.AlcubierreLensCoverage",
+			std::unique_ptr<json_t>(json_integer(alc_lens_cover_arg.get_int())), "-alc_lens_cover");
 	}
 
 	if ( fb_explosions_arg.found() )

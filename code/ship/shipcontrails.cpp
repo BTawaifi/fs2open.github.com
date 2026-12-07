@@ -12,6 +12,7 @@
 #include "mission/missionparse.h"
 #include "ship/ship.h"
 #include "ship/shipcontrails.h"
+#include "ship/shipfx.h"
 
 
 
@@ -289,7 +290,8 @@ void ct_ship_process_ABtrails(ship *shipp)
 	shipp = &Ships[objp->instance];
 
 
-	if(!(objp->phys_info.flags & PF_AFTERBURNER_ON)){ //if the after burners aren't on -Bobboau
+	// A ship carried by an Alcubierre field has no exhaust, so the afterburner trail ends with the plume.
+	if(!(objp->phys_info.flags & PF_AFTERBURNER_ON) || shipfx_alcubierre_plume_factor(objp) <= 0.0f){ //if the after burners aren't on -Bobboau
 		for(idx=0; idx<MAX_SHIP_CONTRAILS; idx++){
 			if(shipp->ABtrail_ptr[idx] != NULL)
 			{

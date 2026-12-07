@@ -13,6 +13,8 @@
 #ifndef _SHIPHIT_H
 #define _SHIPHIT_H
 
+#include <cstdint>
+
 struct vec3d;
 class ship;
 class ship_subsys;
@@ -44,6 +46,9 @@ void blow_off_subsystem_submodels(const ship *shipp, const ship_subsys *subsys);
 
 // whether a subsystem's submodels are currently blown off, or its linked -destroyed submodel is shown
 bool subsystem_submodels_blown_off(const ship *shipp, const ship_subsys *subsys);
+
+// Changes whenever the model or subsystem list for a live ship is replaced.
+std::uint64_t ship_subsystem_generation(const ship* shipp);
 
 // function to destroy a subsystem.  Called internally and from multiplayer messaging code
 extern void do_subobj_destroyed_stuff( ship *ship_p, ship_subsys *subsys, const vec3d *hitpos, bool no_explosion = false );

@@ -813,8 +813,58 @@ static void test_solid_warp_broad_phase()
 		"exact contact on the last frame reaches the native model check");
 }
 
+static void test_shared_sweep_prefix()
+{
+	const Vec3 warp_start{-100, 0, 0}, warp_end{100, 0, 0};
+	const Vec3 obstacle_start{0, 100, 0};
+	const float prefix = 0.25f;
+	const auto endpoint = [&](Vec3 full_end) {
+		return obstacle_start + (full_end - obstacle_start) * sweep_sample_portion(prefix, 1.0f);
+	};
+	check(swept_hulls_may_touch(warp_start - obstacle_start, warp_end - endpoint({0, -700, 0}), 20),
+		"detect a crossing before a clipped warp endpoint");
+	check(!swept_hulls_may_touch(warp_start - obstacle_start, warp_end - endpoint({0, -100, 0}), 20),
+		"discard an apparent crossing that only occurs after the warp endpoint");
+	check(sweep_sample_portion(0.125f, prefix) == 0.5f,
+		"map accepted contact time back to a shorter hull's chord");
+	check(sweep_sample_portion(0.0f, 0.0f) == 1.0f,
+		"a zero-duration sweep retains its only pose");
+}
+
+static void test_solid_contact_clock()
+{
+	const Vec3 drift{11, 7, 40};
+	const auto departures = make_departure({}, {0, 0, 1}, 0.0, 2.0);
+	const auto arrivals = make_arrival({}, {0, 0, 1}, 0.0, 2.0);
+	for (const auto& flight : {departures, arrivals}) {
+		const double t0 = flight.lead_time, t1 = t0 + 2.0;
+		const auto start = center(flight, t0);
+		const auto chord = center(flight, t1) - start + drift * (t1 - t0);
+		const double hit = swept_contact_clock(flight, drift, t0, t1, 0.5);
+		check((flight.leg == Leg::Departure) == (hit > t0 + 1.0),
+			"accelerating and braking legs contact at different clock fractions");
+		const auto prefix = center(flight, hit) - start + drift * (hit - t0);
+		check(std::fabs(dot(prefix, chord) / dot(chord, chord) - 0.5) < 1.0e-8,
+			"clipped field interval ends at the contact's chord projection");
+		check(swept_contact_clock(flight, drift, t0, t1, 0.0) == t0 &&
+			swept_contact_clock(flight, drift, t0, t1, 1.0) == t1,
+			"exact start and end are retained");
+	}
+}
+
+static void test_moving_hull_contact_anchor()
+{
+	const auto tangent = moving_hull_contact_anchor({0, 0, 0}, {40, 0, 0}, {0, 1, 0}, 0.25);
+	check(tangent.x == 10 && tangent.y == 0, "keeps earliest contact, not later tangential carry");
+	const auto closing = moving_hull_contact_anchor({0, 0, 0}, {40, 20, 0}, {0, 1, 0}, 0.25);
+	check(closing.x == 10 && closing.y == 20, "only carries the advancing contact plane");
+	const auto retreat = moving_hull_contact_anchor({0, 0, 0}, {40, -20, 0}, {0, 1, 0}, 0.25);
+	check(retreat.x == 10 && retreat.y == -5, "a retreating hull does not drag the arriving ship");
+}
+
 int main()
 {
+	test_moving_hull_contact_anchor();
 	test_profile();
 	test_shapes();
 	test_trajectory();
@@ -826,6 +876,8 @@ int main()
 	test_particles();
 	test_braced_interception();
 	test_solid_warp_broad_phase();
+	test_shared_sweep_prefix();
+	test_solid_contact_clock();
 	test_spectral();
 	std::printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;

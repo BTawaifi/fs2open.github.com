@@ -26,6 +26,7 @@ struct batch_info {
 		VOLUME_EMISSIVE,
 		DISTORTION,
 		FLAT_OPAQUE,
+		WARP_BUBBLE,
 		NUM_RENDER_TYPES
 	};
 
@@ -33,6 +34,11 @@ struct batch_info {
 	int texture;
 	primitive_type prim_type;
 	bool thruster;	// only used by distortion
+	int warp_slot = -1;	// only used by WARP_BUBBLE: which bubble's uniforms the batch draws with
+	// 0 is drawn with the scene before the effect copy; 1 is drawn after the bubble lenses; 2 straddles the entry of
+	// the field of transit entry_id and is drawn in both, each fragment in the layer it lies in (MODEL.md section 12).
+	int layer = 0;
+	int entry_id = -1;
 
 	batch_info(): mat_type(FLAT_EMISSIVE), texture(-1), prim_type(PRIM_TYPE_TRIS), thruster(false) {}
 	batch_info(material_type mat, int tex, primitive_type prim, bool thrust): mat_type(mat), texture(tex), prim_type(prim), thruster(thrust) {}
@@ -50,7 +56,20 @@ struct batch_info {
 			return prim_type < batch.prim_type;
 		}
 
-		return thruster != batch.thruster;
+		if ( thruster != batch.thruster ) {
+			return thruster != batch.thruster;
+		}
+
+		// Per-bubble batches differ only by slot; every other batch has -1 and compares equal, as before.
+		if ( warp_slot != batch.warp_slot ) {
+			return warp_slot < batch.warp_slot;
+		}
+
+		if ( layer != batch.layer ) {
+			return layer < batch.layer;
+		}
+
+		return entry_id < batch.entry_id;
 	}
 };
 
@@ -116,7 +135,45 @@ struct primitive_batch_buffer {
 	SCP_vector<primitive_batch_item> items;
 };
 
-primitive_batch* batching_find_batch(int texture, batch_info::material_type material_id, primitive_type prim_type = PRIM_TYPE_TRIS, bool thruster = false);
+// The layer of an emitter (batch_info::layer) and, for a straddler, the transit whose field it straddles.
+struct batch_layer {
+	int layer = 0;
+	int entry_id = -1;
+};
+
+// Layer of an emitter that reaches `radius` around a point, a segment, or the corners of a polygon. With no field in view
+// the layer is 0, as in the unmodified engine.
+batch_layer batching_layer_of(const vec3d& centre, float radius);
+batch_layer batching_layer_of(const vec3d& start, const vec3d& end, float radius);
+batch_layer batching_layer_of_vertices(const vertex* verts, int count);
+
+primitive_batch* batching_find_batch(int texture, batch_info::material_type material_id, primitive_type prim_type = PRIM_TYPE_TRIS, bool thruster = false, int warp_slot = -1, batch_layer layer = batch_layer());
+
+// Multiplies the colour of every sprite and beam queued while it is alive: the spectral shift of the glows of a
+// transiting ship. Each factor is in [0, 1]; the brightness of a sprite stays in its alpha argument.
+class batching_tint_scope {
+  public:
+	batching_tint_scope(float red, float green, float blue);
+	~batching_tint_scope();
+	batching_tint_scope(const batching_tint_scope&) = delete;
+	batching_tint_scope& operator=(const batching_tint_scope&) = delete;
+
+  private:
+	float Previous[3];
+};
+
+// Names the Alcubierre transit whose hull the sprites and beams queued while it is alive sit on (-1: none). Light from
+// such an emitter is not bent by that transit's own field: its position already follows the hull image.
+class batching_emitter_scope {
+  public:
+	explicit batching_emitter_scope(int transit_id);
+	~batching_emitter_scope();
+	batching_emitter_scope(const batching_emitter_scope&) = delete;
+	batching_emitter_scope& operator=(const batching_emitter_scope&) = delete;
+
+  private:
+	int Previous;
+};
 
 void batching_add_bitmap(int texture, vertex *pnt, int orient, float rad, float alpha = 1.0f, float depth = 0.0f);
 // Optional motion is the world space movement since last frame, for motion vectors. Without it the effect takes the
@@ -124,6 +181,11 @@ void batching_add_bitmap(int texture, vertex *pnt, int orient, float rad, float 
 void batching_add_volume_bitmap(int texture, vertex *pnt, int orient, float rad, float alpha = 1.0f, float depth = 0.0f, const vec3d* motion = nullptr);
 void batching_add_volume_bitmap_rotated(int texture, vertex *pnt, float angle, float rad, float alpha = 1.0f, float depth = 0.0f, const vec3d* motion = nullptr);
 void batching_add_distortion_bitmap_rotated(int texture, vertex *pnt, float angle, float rad, float alpha = 1.0f, float depth = 0.0f);
+constexpr int WARP_BUBBLE_SLOTS = 16;
+void batching_add_warp_bubble(int texture, int bubble_id, const AlcubierreBubbleView& view);
+const AlcubierreBubbleView* batching_get_warp_bubble_view(int slot);
+// True when a warp bubble has been queued in this frame (its lens will read the scene copy).
+bool batching_warp_bubbles_queued();
 void batching_add_distortion_beam(int texture, vec3d *start, vec3d *end, float width, float intensity, float offset);
 void batching_add_beam(int texture, vec3d *start, vec3d *end, float width, float intensity);
 void batching_add_line(vec3d *start, vec3d *end, float widthStart, float widthEnd, color custom_color, bool translucent = true);
@@ -139,7 +201,6 @@ void batching_add_tri(int texture, vertex *verts, primitive_batch* batch);
 
 void batching_render_all(bool render_distortions = false);
 
-void batching_shutdown();
+// Builds the pipelines of the warp bubble lens and of the layered emitters once, with zero-area draws.
 
-// A warp lens is not queued until the scene enables warp batching.
-bool batching_warp_bubbles_queued();
+void batching_shutdown();

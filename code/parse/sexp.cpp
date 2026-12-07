@@ -16677,9 +16677,8 @@ void sexp_set_docked(int n)
 		return;
 	}
 
-	//Set docked
-	dock_orient_and_approach(docker->objp(), docker_point_index, dockee->objp(), dockee_point_index, DOA_DOCK_STAY);
-	ai_do_objects_docked_stuff(docker->objp(), docker_point_index, dockee->objp(), dockee_point_index, true);
+	// This validates the attach before aligning the docker's pose.
+	ai_do_objects_docked_stuff(docker->objp(), docker_point_index, dockee->objp(), dockee_point_index, true, true);
 }
 
 void sexp_cargo_no_deplete(int n)

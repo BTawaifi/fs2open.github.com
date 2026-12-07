@@ -162,6 +162,8 @@ void ShipCustomWarpDialog::updateUi(const bool firstrun)
 			SCP_string name = Warp_types[i];
 			if (i == WT_HYPERSPACE) {
 				name = "Star Wars";
+			} else if (i == WT_ALCUBIERRE) {
+				name = "Alcubierre (native)";
 			}
 			ui->comboBoxType->addItem(name.c_str());
 		}

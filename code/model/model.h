@@ -1460,11 +1460,12 @@ typedef struct mst_info {
 	float distortion_rad_factor;
 	float distortion_length_factor;
 	bool draw_distortion;
+	float intensity;
 
 	mst_info() : primary_bitmap(-1), primary_glow_bitmap(-1), secondary_glow_bitmap(-1), tertiary_glow_bitmap(-1), distortion_bitmap(-1),
 					use_ab(false), glow_noise(1.0f), rotvel(vmd_zero_vector), length(vmd_zero_vector), glow_rad_factor(1.0f),
 					secondary_glow_rad_factor(1.0f), tertiary_glow_rad_factor(1.0f), glow_length_factor(1.0f), distortion_rad_factor(1.0f), distortion_length_factor(1.0f),
-					draw_distortion(true)
+					draw_distortion(true), intensity(1.0f)
 				{}
 } mst_info;
 

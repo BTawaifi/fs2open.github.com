@@ -101,9 +101,7 @@ int Fred_mission_save::autosave_mission_file(char* pathname)
 
 	strcpy(backup_name + len, ".001");
 
-	save_mission_internal(backup_name);
-
-	return err;
+	return save_autosave_file(backup_name);
 }
 
 void Fred_mission_save::bypass_comment(const char* comment, const char* end)
@@ -2471,6 +2469,30 @@ int Fred_mission_save::save_mission_file(const char* pathname)
 		}
 	}
 
+	if (save_config.save_format == MissionFormat::COMPATIBILITY_MODE) {
+		for (int i = 0; i < MAX_SHIPS; ++i) {
+			const auto& shipp = Ships[i];
+			if (shipp.objnum < 0 || (Objects[shipp.objnum].type != OBJ_SHIP && Objects[shipp.objnum].type != OBJ_START)) {
+				continue;
+			}
+			const auto& sip = Ship_info[shipp.ship_info_index];
+			const auto has_native_override = [](int ship_params, int class_params) {
+				return ship_params >= 0 && class_params >= 0 &&
+						static_cast<size_t>(ship_params) < Warp_params.size() &&
+						static_cast<size_t>(class_params) < Warp_params.size() &&
+						Warp_params[ship_params].warp_type == WT_ALCUBIERRE &&
+						Warp_params[class_params].warp_type != WT_ALCUBIERRE;
+			};
+			if (has_native_override(shipp.warpin_params_index, sip.warpin_params_index) ||
+				has_native_override(shipp.warpout_params_index, sip.warpout_params_index)) {
+				Message(os::dialogs::MESSAGEBOX_ERROR,
+					"Compatibility Mode omits per-ship native Alcubierre warp type overrides. "
+					"Save in standard FSO format to retain them.");
+				break;
+			}
+		}
+	}
+
 	save_mission_internal(savepath);
 
 	if (!err) {
@@ -2501,6 +2523,14 @@ int Fred_mission_save::save_mission_file(const char* pathname)
 
 int Fred_mission_save::save_autosave_file(const char* pathname)
 {
+	// Undo/history and QtFRED crash recovery are internal snapshots, not
+	// older-build exports. Restore the user's export format even if saving fails.
+	struct RestoreFormat {
+		MissionFormat& current;
+		MissionFormat previous;
+		~RestoreFormat() { current = previous; }
+	} restore{save_config.save_format, save_config.save_format};
+	save_config.save_format = MissionFormat::STANDARD;
 	save_mission_internal(pathname);
 	return err;
 }
@@ -3526,6 +3556,13 @@ int Fred_mission_save::save_warp_params(WarpDirection direction, ship* shipp)
 			fout("\n%s type: %s", prefix, Fireball_info[shipp_params->warp_type & WT_FLAG_MASK].unique_id);
 		}
 		// probably a warp type
+		else if (shipp_params->warp_type == WT_ALCUBIERRE) {
+			// Builds without this syntax can share our version number. A version comment
+			// cannot safely hide the token from them, so leave it out of compatibility saves.
+			if (save_config.save_format == MissionFormat::STANDARD) {
+				fout("\n%s native type: Alcubierre", prefix);
+			}
+		}
 		else if (shipp_params->warp_type >= 0 && shipp_params->warp_type < Num_warp_types) {
 			fout("\n%s type: %s", prefix, Warp_types[shipp_params->warp_type]);
 		}

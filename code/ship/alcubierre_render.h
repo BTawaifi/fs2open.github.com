@@ -219,6 +219,8 @@ inline double alcubierre_fixed_step()
 	return step;
 }
 
+void shipfx_alcubierre_trace_event(const char* text);
+
 // Number of pipelines and shader programs created so far, with a log line for each when the counters are on.
 inline std::atomic<unsigned>& alcubierre_creation_counter()
 {
@@ -246,6 +248,7 @@ class AlcubierreCreationNote {
 			snprintf(text, sizeof(text), "Alcubierre creation %u: %s %s, %lld us", number, m_kind, m_what,
 				static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(now - m_start).count()));
 			mprintf(("%s\n", text));
+			shipfx_alcubierre_trace_event(text);
 		}
 	}
 
@@ -278,6 +281,7 @@ class AlcubierreSlowStep {
 			char text[160];
 			snprintf(text, sizeof(text), "Alcubierre slow step: %s, %lld us", m_what, us);
 			mprintf(("%s\n", text));
+			shipfx_alcubierre_trace_event(text);
 		}
 	}
 
