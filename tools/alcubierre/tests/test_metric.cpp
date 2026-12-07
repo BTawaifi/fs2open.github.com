@@ -1,6 +1,7 @@
 // Acceptance tests for code/ship/ship/alcubierre_metric.h written from tools/alcubierre/MODEL.md
 // (sections 3-8, 10). Expected values come from the spec formulas, not from the implementation.
 #include "ship/alcubierre_metric.h"
+#include "ship/alcubierre_tide_sweep.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -862,9 +863,30 @@ static void test_moving_hull_contact_anchor()
 	check(retreat.x == 10 && retreat.y == -5, "a retreating hull does not drag the arriving ship");
 }
 
+static void test_sphere_tide_sweep()
+{
+	check(tide_sphere_reaches({-10, 6, 0}, {10, 6, 0}, {}, 2, 6) == true,
+		"a swept spherical cell can enter between two outside endpoints");
+	check(tide_sphere_reaches({-10, 10, 0}, {10, 10, 0}, {}, 2, 6) == false,
+		"a separated cell does not enter");
+	check(tide_sphere_reaches({10, 0, 0}, {20, 0, 0}, {}, 2, 6) == false,
+		"closest point is clamped to the start of a retreating chord");
+	check(tide_sphere_reaches({20, 0, 0}, {3, 0, 0}, {}, 2, 6) == true,
+		"closest point is clamped to the end of an approaching chord");
+	check(tide_sphere_reaches({}, {}, {}, 2, 6) == true, "stationary overlapping cell");
+	check(tide_sphere_reaches({90, 0, 0}, {90, 0, 0}, {}, 2, 6) == false, "stationary separated cell");
+	check(!tide_sphere_reaches({-10, 8, 0}, {10, 8, 0}, {}, 2, 6).has_value(),
+		"exact tangency preserves the old sampler decision");
+	check(!tide_sphere_reaches({-6000, 8.001, 0}, {6000, 8.001, 0}, {}, 2, 6).has_value(),
+		"a long chord widens the conservative grazing window");
+	check(!tide_sphere_reaches({std::numeric_limits<double>::infinity(), 0, 0}, {}, {}, 2, 6).has_value(),
+		"non-finite geometry falls back to the old sampler");
+}
+
 int main()
 {
 	test_moving_hull_contact_anchor();
+	test_sphere_tide_sweep();
 	test_profile();
 	test_shapes();
 	test_trajectory();
