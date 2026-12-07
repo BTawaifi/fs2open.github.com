@@ -1406,6 +1406,19 @@ void sexp_startup()
 
 	sexp::dynamic_sexp_init();
 
+	// Legacy Lua operator names take precedence, even when a mod opts in.
+	if (Enable_alcubierre_interfaces) {
+		if (std::any_of(Operators.begin(), Operators.end(), [](const auto& op) {
+				return lcase_equal(op.text, "alcubierre-brace");
+			})) {
+			mprintf(("Using the mod's existing alcubierre-brace operator instead of the native operator.\n"));
+		} else if (Operators.size() < FIRST_OP) {
+			Operators.push_back({"alcubierre-brace", OP_ALCUBIERRE_BRACE, 1, 3, SEXP_ACTION_OPERATOR});
+		} else {
+			Warning(LOCATION, "There are too many total SEXPs. The native alcubierre-brace SEXP will not be added.");
+		}
+	}
+
 	// sort all operators case-insensitively by name
 	Sorted_operator_indexes.clear();
 	Sorted_operator_indexes.reserve(Operators.size());
@@ -1432,6 +1445,9 @@ void sexp_shutdown()
 	sexp_nodes_close();
 
 	sexp::dynamic_sexp_shutdown();
+	Operators.erase(std::remove_if(Operators.begin(), Operators.end(), [](const auto& op) {
+		return op.value == OP_ALCUBIERRE_BRACE;
+	}), Operators.end());
 }
 
 /**
@@ -2856,7 +2872,7 @@ int check_sexp_syntax(int node, int desired_return_type, int recursive, int *bad
 						break;
 
 					default:
-						if (op_const < First_available_operator_id) {
+						if (!is_dynamic_sexp_id(op_const)) {
 							ship_node = CDR(op_node);
 						} else {
 							int r_count = get_dynamic_parameter_index(Sexp_nodes[op_node].text, argnum);
@@ -3563,7 +3579,7 @@ int check_sexp_syntax(int node, int desired_return_type, int recursive, int *bad
 						if (op_const == OP_AI_DOCK) { // ai-dock with dockee
 							ship_node = CDR(z);
 						} else if (desired_argument_type == OPF_DOCKER_POINT) {
-							if (op_const >= First_available_operator_id) {
+							if (is_dynamic_sexp_id(op_const)) {
 								int r_count = get_dynamic_parameter_index(Sexp_nodes[op_node].text, argnum);
 								
 								if (r_count < 0)
@@ -3584,7 +3600,7 @@ int check_sexp_syntax(int node, int desired_return_type, int recursive, int *bad
 							}
 						} else if (desired_argument_type == OPF_DOCKEE_POINT) {
 							ship_node = CDDDR(z);
-						} else if (op_const >= First_available_operator_id) {
+						} else if (is_dynamic_sexp_id(op_const)) {
 							int r_count = get_dynamic_parameter_index(Sexp_nodes[op_node].text, argnum);
 							
 							if (r_count < 0)
@@ -18592,6 +18608,31 @@ void sexp_deal_with_warp(int n, bool repairable, bool damage_it)
 }
 
 // Goober5000
+// alcubierre-brace <ship> [<enable-auto> [<brace-now>]]: the static metric buffer, a ship's countermeasure against an Alcubierre wall.
+void sexp_alcubierre_brace(int node)
+{
+	object_ship_wing_point_team oswpt;
+	eval_object_ship_wing_point_team(&oswpt, node);
+	if (oswpt.type != oswpt_type::SHIP || !oswpt.has_objp()) {
+		return;
+	}
+	object* objp = oswpt.objp();
+	int n = CDR(node);
+	bool brace_now = true;
+	if (n != -1) {
+		shipfx_alcubierre_buffer_set_auto(objp, is_sexp_true(n));
+		n = CDR(n);
+		if (n != -1) {
+			brace_now = is_sexp_true(n);
+		}
+	}
+	if (brace_now) {
+		shipfx_alcubierre_buffer_brace(objp);
+	} else {
+		shipfx_alcubierre_buffer_release(objp, false);
+	}
+}
+
 void sexp_set_subspace_drive(int node)
 {
 	bool set_flag = !is_sexp_true(node);
@@ -29828,6 +29869,11 @@ int eval_sexp(int cur_node, int referenced_node)
 				sexp_val = SEXP_TRUE;
 				break;
 
+			case OP_ALCUBIERRE_BRACE:
+				sexp_alcubierre_brace(node);
+				sexp_val = SEXP_TRUE;
+				break;
+
 			// Goober5000 - sigh, was this messed up all along?
 			case OP_WARP_BROKEN:
 			case OP_WARP_NOT_BROKEN:
@@ -31983,6 +32029,7 @@ int query_operator_return_type(int op)
 		case OP_WARP_NEVER:
 		case OP_WARP_ALLOWED:
 		case OP_SET_SUBSPACE_DRIVE:
+		case OP_ALCUBIERRE_BRACE:
 		case OP_FLASH_HUD_GAUGE:
 		case OP_GOOD_PRIMARY_TIME:
 		case OP_GOOD_SECONDARY_TIME:
@@ -34002,6 +34049,12 @@ int query_operator_argument_type(int op_index, int argnum)
 				return OPF_BOOL;
 			else
 				return OPF_SHIP;
+
+		case OP_ALCUBIERRE_BRACE:
+			if (argnum == 0)
+				return OPF_SHIP;
+			else
+				return OPF_BOOL;
 
 		case OP_FLASH_HUD_GAUGE:
 			return OPF_BUILTIN_HUD_GAUGE;
@@ -37498,6 +37551,7 @@ int get_category(int op_id)
 		case OP_SET_PLAYER_THROTTLE_SPEED:
 		case OP_SET_DEBRIEFING_TOGGLED:
 		case OP_SET_SUBSPACE_DRIVE:
+		case OP_ALCUBIERRE_BRACE:
 		case OP_SET_ARRIVAL_INFO:
 		case OP_SET_DEPARTURE_INFO:
 		case OP_SET_SKYBOX_ORIENT:
@@ -37760,6 +37814,7 @@ int get_subcategory(int op_id)
 		case OP_SET_PLAYER_THROTTLE_SPEED:
 		case OP_SET_AFTERBURNER_ENERGY:
 		case OP_SET_SUBSPACE_DRIVE:
+		case OP_ALCUBIERRE_BRACE:
 		case OP_SET_SPECIAL_WARPOUT_NAME:
 		case OP_SET_PRIMARY_WEAPON:		// Karajorma
 		case OP_SET_SECONDARY_WEAPON:	// Karajorma
@@ -38259,7 +38314,7 @@ int get_subcategory(int op_id)
 bool usable_in_campaign(int op_id)
 {
 	// For now, all dynamic SEXPS are only valid in missions
-	if (op_id >= First_available_operator_id)
+	if (is_dynamic_sexp_id(op_id))
 		return false;
 
 	// exceptions to the general-by-category check below
@@ -41267,6 +41322,17 @@ SCP_vector<sexp_help_struct> Sexp_help = {
 		"\tAllows a ship which was previously not allowed to warp out to do so.  When this sexpression is "
 		"used, the given ships will be able to warp out again.  Takes 1 or more arguments...\r\n"
 		"\tAll:\tList of ships whose are allowed to warp out (ships do not need to be in-mission)"},
+
+	{ OP_ALCUBIERRE_BRACE, "alcubierre-brace\r\n"
+		"\tBraces the static metric buffer of a ship: the ship cancels the shift "
+		"gradient of an Alcubierre wall across its hull for the ship class\'s buffer duration, at a cost that the class "
+		"capacity limits, and cannot warp meanwhile. Does nothing for a ship class without an $Alcubierre Buffer block, "
+		"with the engines out, during the ship\'s own Alcubierre transit or during the lockout after an overload, and in "
+		"multiplayer. Takes 1 to 3 arguments...\r\n"
+		"\t1:\tThe ship\r\n"
+		"\t2:\t(Optional) True if the ship should brace by itself when a wall is predicted to reach its hull within about "
+		"1.5 seconds (the default for AI ships); false otherwise\r\n"
+		"\t3:\t(Optional) True to brace now (the default); false to release the brace without any lockout or cooldown" },
 
 	{ OP_SET_SUBSPACE_DRIVE, "set-subspace-drive\r\n"
 		"\tTurns on or off the subspace edrive for the given ships.  A ship with no "

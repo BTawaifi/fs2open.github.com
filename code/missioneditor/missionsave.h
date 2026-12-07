@@ -424,6 +424,8 @@ class Fred_mission_save {
 	 */
 	void save_mission_internal(const char* pathname);
 
+	bool save_sexp(SCP_string& output, int root);
+
 	/**
 	 * @brief Saves music entries to file
 	 *
