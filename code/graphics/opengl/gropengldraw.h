@@ -68,7 +68,7 @@ void opengl_scene_texture_shutdown();
 size_t opengl_get_scene_render_target_bytes();
 void gr_opengl_scene_texture_begin();
 void gr_opengl_scene_texture_end();
-void gr_opengl_copy_effect_texture();
+void gr_opengl_copy_effect_texture(EffectSnapshotMode mode);
 // The mip-mapped copy of the scene that this frame's warp bubbles read, or 0 when there is none.
 GLuint gr_opengl_get_lens_source_texture();
 

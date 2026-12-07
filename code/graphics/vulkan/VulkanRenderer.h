@@ -282,7 +282,7 @@ class VulkanRenderer {
 	 * pass, copies scene color → effect texture, then resumes the scene
 	 * render pass with loadOp=eLoad to preserve existing content.
 	 */
-	void copyEffectTexture();
+	void copyEffectTexture(EffectSnapshotMode mode);
 
 	/**
 	 * @brief Copy scene depth mid-scene for soft particle sampling

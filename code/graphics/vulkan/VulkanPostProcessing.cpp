@@ -19,6 +19,7 @@
 #include "graphics/openxr.h"
 #include "graphics/matrix.h"
 #include "render/batching.h"
+#include "ship/alcubierre_perf.h"
 #include "globalincs/systemvars.h"
 #include "lighting/lighting_profiles.h"
 #include "lighting/lighting.h"
@@ -847,18 +848,27 @@ bool VulkanPostProcessor::resize(vk::Extent2D newExtent, vk::Extent2D outputExte
 	return true;
 }
 
-void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd) const
+void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd, EffectSnapshotMode mode) const
 {
 	// Called mid-scene, outside a render pass.
 	// Scene color is in eShaderReadOnlyOptimal (from the ended scene render pass).
-	// Copies scene color → effect texture so distortion/soft particle shaders can sample it.
-	copyImageToImage(cmd,
-		m_sceneColor.image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eColorAttachmentOptimal,
-		m_sceneEffect.image, m_sceneEffectReady ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined,
-		vk::ImageLayout::eShaderReadOnlyOptimal, m_ctx.sceneExtent);
-	m_sceneEffectReady = true;
+	const bool needs_lens = m_lensSourceSupported && batching_warp_bubbles_queued();
+	// A current lens source has already been allocated, so this path only
+	// records a copy and mip generation. Missing/failed lens targets still
+	// use a fresh ordinary snapshot, including after resize.
+	const bool lens_only = mode == EffectSnapshotMode::LensRefresh && needs_lens &&
+		m_lensSource.view && m_lensSourceFrame == Framecount;
+	if (!lens_only) {
+		// Ordinary distortion reads this snapshot; keep its initial copy unchanged.
+		copyImageToImage(cmd,
+			m_sceneColor.image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eColorAttachmentOptimal,
+			m_sceneEffect.image, m_sceneEffectReady ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined,
+			vk::ImageLayout::eShaderReadOnlyOptimal, m_ctx.sceneExtent);
+		m_sceneEffectReady = true;
+		alcubierre_perf::note_snapshot_copy(false);
+	}
 
-	if (!m_lensSourceSupported || !batching_warp_bubbles_queued()) {
+	if (!needs_lens) {
 		return;
 	}
 
@@ -911,11 +921,19 @@ void VulkanPostProcessor::copyEffectTexture(vk::CommandBuffer cmd) const
 	// reads before overwriting each mip, including on subsequent frames.
 	const auto oldLayout = m_lensSourceFrame < 0
 		? vk::ImageLayout::eUndefined : vk::ImageLayout::eShaderReadOnlyOptimal;
+	GR_DEBUG_SCOPE("Warp lens source mips");
+	// The scene and ordinary snapshot have the same HDR format and extent.
+	// When copying directly from the scene, restore the same attachment
+	// layout needed by the renderer to resume the scene render pass.
+	const auto source = lens_only ? m_sceneColor.image : m_sceneEffect.image;
+	const auto source_final_layout = lens_only ? vk::ImageLayout::eColorAttachmentOptimal
+		: vk::ImageLayout::eShaderReadOnlyOptimal;
 	copyImageToImage(cmd,
-		m_sceneEffect.image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+		source, vk::ImageLayout::eShaderReadOnlyOptimal, source_final_layout,
 		m_lensSource.image, oldLayout, m_lensSourceLevels > 1
 			? vk::ImageLayout::eTransferDstOptimal : vk::ImageLayout::eShaderReadOnlyOptimal,
 		extent);
+	alcubierre_perf::note_snapshot_copy(true);
 
 	if (m_lensSourceLevels > 1) {
 		ImageBarrier2 barrier;

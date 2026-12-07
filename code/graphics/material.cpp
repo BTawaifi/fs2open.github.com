@@ -6,7 +6,11 @@
 #include "globalincs/systemvars.h"
 #include "cmdline/cmdline.h"
 #include "graphics/shader_types.h"
+#include "mission/missionparse.h"
+#include "ship/ship.h"
+#include "ship/shipfx.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 #define MODEL_SDR_FLAG_MODE_CPP
@@ -749,14 +753,48 @@ void model_material::reset_alpha_mult() {
 	Alpha_mult = 1.0f;
 }
 
-void material_prewarm_alcubierre_shaders_if_requested()
+static bool material_mission_can_use_alcubierre()
 {
-	const char* enabled = std::getenv("ALCUBIERRE_PREWARM_SHADERS");
-	if (!enabled || enabled[0] != '1' || enabled[1] != '\0' || (Game_mode & GM_MULTIPLAYER) ||
-		!gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+	const auto is_native = [](int index) {
+		return index >= 0 && static_cast<size_t>(index) < Warp_params.size() &&
+			Warp_params[index].warp_type == WT_ALCUBIERRE;
+	};
+	const auto has_native = [&is_native](const auto& ship) {
+		return is_native(ship.warpin_params_index) || is_native(ship.warpout_params_index);
+	};
+
+	// Parsed objects retain mission overrides, including ships and wings that have not arrived.
+	if (std::any_of(Parse_objects.begin(), Parse_objects.end(), has_native)) {
+		return true;
+	}
+	for (const auto& entry : Ship_registry) {
+		if (entry.status == ShipStatus::PRESENT) {
+			if (const auto* shipp = entry.shipp_or_null(); shipp && has_native(*shipp)) {
+				return true;
+			}
+		}
+	}
+
+	// A script can create or reclass a ship after loading, and support and loadout paths can
+	// select a class not listed in #Objects. Conservatively warm if any loaded class can supply
+	// native warp. Do not scan Warp_params itself: unreferenced parameters can outlive a mission.
+	return std::any_of(Ship_info.begin(), Ship_info.end(), has_native);
+}
+
+void material_prewarm_alcubierre_shaders_for_mission()
+{
+	if ((Game_mode & GM_MULTIPLAYER) || !gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+		return;
+	}
+	// Keep forced on/off modes for profiling. Ordinary players need neither.
+	const char* env = std::getenv("ALCUBIERRE_PREWARM_SHADERS");
+	const bool forced = env && env[0] == '1' && env[1] == '\0';
+	if ((env && env[0] == '0' && env[1] == '\0') ||
+		(!forced && !material_mission_can_use_alcubierre())) {
 		return;
 	}
 
+	shipfx_alcubierre_trace_event("Alcubierre shader prewarm begin");
 	// Compile the embedded variants without drawing a synthetic scene or allocating lens textures.
 	// Vulkan still creates the draw-specific pipelines (and the lens targets) on the first real draw.
 	if (gr_is_capable(gr_capability::CAPABILITY_LARGE_SHADER)) {
@@ -768,6 +806,7 @@ void material_prewarm_alcubierre_shaders_if_requested()
 	gr_maybe_create_shader(SDR_TYPE_EFFECT_DISTORTION, SDR_FLAG_DISTORT_ALCUBIERRE);
 	gr_maybe_create_shader(SDR_TYPE_EFFECT_PARTICLE, SDR_FLAG_EFFECT_LAYERING);
 	gr_maybe_create_shader(SDR_TYPE_BATCHED_BITMAP, SDR_FLAG_EFFECT_LAYERING);
+	shipfx_alcubierre_trace_event("Alcubierre shader prewarm end");
 }
 
 uint model_material::get_shader_flags() const

@@ -69,3 +69,20 @@ queries on the same collision clock.
   use a fresh output folder or move its generated `alcubierre-fbl.tbm` out of
   `data/tables` first: that old table required a retail animation that standalone
   games may not have.
+
+
+### First-warp shader warmup
+
+In a compatible single-player renderer, the engine precompiles the native warp
+shaders during mission load when the mission or loaded ship classes can use
+Alcubierre. This includes mission-file overrides and late arrivals, and covers
+classes a script may spawn or select after loading. Standard stock content and
+multiplayer do not prewarm. In a mixed mod, a native-capable class can trigger
+warmup even if that particular mission never spawns it.
+
+No launcher setting is required. For profiling only,
+`ALCUBIERRE_PREWARM_SHADERS=0` disables the warmup and `=1` forces it in a
+compatible single-player renderer. `ALCUBIERRE_TRACE_FILE` records warmup begin
+and end. Draw-specific Vulkan pipelines and size-dependent render targets still
+initialize when needed. Warmup moves a cost off the first combat frame; it does
+not reduce the cost of continuously drawing a visible warp bubble.
