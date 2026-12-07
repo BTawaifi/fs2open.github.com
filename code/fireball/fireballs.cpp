@@ -1239,14 +1239,18 @@ static float fireball_wormhole_flare_radius(fireball* fb) {
 
 extern void warpin_queue_render(model_draw_list *scene, object *obj, matrix *orient, vec3d *pos, int texture_bitmap_num, float radius, float life_percent, float flare_rad, float flicker_magnitude, float max_radius, bool warp_3d, int warp_glow_bitmap, int warp_ball_bitmap, int warp_model_id, bool warp_flash);
 
-void fireball_set_alcubierre_transit(const object* obj, int transit_id)
+void fireball_set_alcubierre_transit(const object* obj, int transit_id, bool visual_only)
 {
-	Fireballs[obj->instance].alcubierre_transit = transit_id;
+	auto& fb = Fireballs[obj->instance];
+	fb.alcubierre_transit = transit_id;
+	if (visual_only) {
+		fb.flags |= FBF_WARP_ALCUBIERRE_VISUAL;
+	}
 }
 
 bool fireball_is_alcubierre(const object* obj)
 {
-	return obj->type == OBJ_FIREBALL && (Fireballs[obj->instance].flags & FBF_WARP_ALCUBIERRE) != 0;
+	return obj->type == OBJ_FIREBALL && (Fireballs[obj->instance].flags & (FBF_WARP_ALCUBIERRE | FBF_WARP_ALCUBIERRE_VISUAL)) != 0;
 }
 
 // The gameplay leg is over: play the closing sound. The bubble keeps rendering while its light tail lasts.
@@ -1313,7 +1317,7 @@ void fireball_render(object* obj, model_draw_list *scene)
 
 		case FIREBALL_WARP_EFFECT: {
 			fireball_info* fi = &Fireball_info[fb->fireball_info_index];
-			if (fb->flags & FBF_WARP_ALCUBIERRE) {
+			if (fb->flags & (FBF_WARP_ALCUBIERRE | FBF_WARP_ALCUBIERRE_VISUAL)) {
 				AlcubierreBubbleView view;
 				if (shipfx_alcubierre_bubble_view(fb->alcubierre_transit, view)) {
 					const int texture = fi->warp_glow_bitmap >= 0 ? fi->warp_glow_bitmap : fb->current_bitmap;

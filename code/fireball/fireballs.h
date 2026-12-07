@@ -94,6 +94,7 @@ extern SCP_vector<fireball_info> Fireball_info;
 #define FBF_WARP_3D						(1<<3)	// Goober5000
 #define FBF_WARP_VIA_SEXP				(1<<4)	// Goober5000
 #define FBF_WARP_ALCUBIERRE				(1<<5)
+#define FBF_WARP_ALCUBIERRE_VISUAL		(1<<6)
 
 typedef struct fireball {
 	int		objnum;					// If -1 this object is unused
@@ -149,7 +150,7 @@ int fireball_is_warp(object * obj);
 // Returns life left of a fireball in seconds
 float fireball_lifeleft( object *obj );
 // Alcubierre bubbles render the field of a transit (shipfx.cpp) and live until the transit releases them.
-void fireball_set_alcubierre_transit(const object* obj, int transit_id);
+void fireball_set_alcubierre_transit(const object* obj, int transit_id, bool visual_only = false);
 bool fireball_is_alcubierre(const object* obj);
 void fireball_alcubierre_leg_end(const object* obj);
 void fireball_alcubierre_release(const object* obj);

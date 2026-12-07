@@ -678,6 +678,8 @@ public:
 
 	int warpin_params_index;
 	int warpout_params_index;
+	bool explicit_native_warpout = false;
+	bool cue_warpout_visual_only = false;
 
 	int	next_fireball;
 

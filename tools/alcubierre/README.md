@@ -37,6 +37,26 @@ For FRED, keep the standard FSO format to preserve native per-ship overrides.
 Compatibility exports omit that new type field; the editor's internal Undo
 snapshots retain it.
 
+### Scripted departures without transit interactions
+
+Single-player NPCs leaving on ship or wing departure cues keep the native
+Alcubierre movement and optics when the type was inherited from their class.
+Once the jump commits, the assembly is removed from hull collision checks;
+the warp contributes no tide, buffer demand, or interception. On release,
+the prior collision flags return without replaying the protected sweep.
+Player ships and explicitly authored native departures remain interactive;
+mission-specified gates keep conventional handling. Stock pre-jump checks
+remain in place. The protected transit uses the stock NPC approach-plus-crossing
+timeout for its flight deadline, then retains the native optical tail.
+
+Replay Playing Judas (sm2-08a.fs2): scan Eva and verify that she departs once,
+Lucifer appears, and the hull and bubble recede together. In a separate
+traffic test, compare an inherited warp and an explicit Alcubierre override
+at the same heading through a moving vessel. Verify the protected route
+leaves neither collision damage nor buffer load, while the explicit control
+still registers physical contact if the hull paths intersect.
+
+
 ### Near passes and interception
 
 A warp near pass shows the existing optical distortion, but does not deal

@@ -2260,7 +2260,7 @@ static int parse_and_add_briefing_icon_info()
  *
  * If we are creating a ship, we want to inherit the parameters of the ship class, then override on a field-by-field basis.
  */
-int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, const char *info_type_name, const char *info_name, bool set_supercap_warp_physics)
+int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, const char *info_type_name, const char *info_name, bool set_supercap_warp_physics, bool* explicit_native_type)
 {
 	Assert(info_type_name != nullptr);
 	Assert(info_name != nullptr);
@@ -2273,6 +2273,9 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 	if (inherit_from != nullptr)
 		params = *inherit_from;
 	params.direction = direction;
+	if (explicit_native_type) {
+		*explicit_native_type = false;
+	}
 
 	// Native warp reserves headroom for its additional timing stages. Preserve
 	// conventional warp's representable range and float multiply/truncation.
@@ -2321,6 +2324,9 @@ int parse_warp_params(const WarpParams *inherit_from, WarpDirection direction, c
 		stuff_string(buf, F_NAME, NAME_LENGTH);
 		if (!stricmp(buf, "Alcubierre")) {
 			params.warp_type = WT_ALCUBIERRE;
+			if (explicit_native_type) {
+				*explicit_native_type = true;
+			}
 		} else {
 			error_display(0, "Invalid %s '%s' specified for %s '%s'; value ignored", str, buf, info_type_name, info_name);
 		}
@@ -7263,6 +7269,8 @@ static void ship_set(int ship_index, int objnum, int ship_type)
 
 	shipp->warpin_params_index = sip->warpin_params_index;
 	shipp->warpout_params_index = sip->warpout_params_index;
+	shipp->explicit_native_warpout = false;
+	shipp->cue_warpout_visual_only = false;
 
 	// default cues, which will be changed later unless this is created in the lab or by ship-create
 	shipp->arrival_cue = Locked_sexp_true;
@@ -20022,7 +20030,7 @@ float ship_get_warpout_speed(object *objp, ship_info *sip, float half_length, fl
 		}
 	}
 
-	const auto* params = &shipfx_runtime_warp_params(Ships[objp->instance].warpout_params_index);
+	const auto* params = &shipfx_departure_warp_params(Ships[objp->instance]);
 
 	//WMC - Any speed is good for in place anims (aka BSG FTL effect)
 	//Asteroth - or for the sweeper (aka Homeworld FTL effect)

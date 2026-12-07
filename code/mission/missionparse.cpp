@@ -2571,6 +2571,7 @@ int parse_create_object_sub(p_object *p_objp, bool standalone_ship)
 		shipp->warpin_params_index = p_objp->warpin_params_index;
 	if (p_objp->warpout_params_index >= 0)
 		shipp->warpout_params_index = p_objp->warpout_params_index;
+	shipp->explicit_native_warpout = p_objp->explicit_native_warpout;
 
 	// now that we have our correct warpout params, set the warp effects
 	if (!Fred_running) {
@@ -3578,7 +3579,8 @@ int parse_object(mission *pm, int  /*flag*/, p_object *p_objp)
 
 	// look for warp parameters
 	p_objp->warpin_params_index = parse_warp_params(&Warp_params[p_objp->warpin_params_index], WarpDirection::WARP_IN, "Ship", p_objp->name);
-	p_objp->warpout_params_index = parse_warp_params(&Warp_params[p_objp->warpout_params_index], WarpDirection::WARP_OUT, "Ship", p_objp->name);
+	p_objp->warpout_params_index = parse_warp_params(&Warp_params[p_objp->warpout_params_index], WarpDirection::WARP_OUT, "Ship", p_objp->name,
+		false, &p_objp->explicit_native_warpout);
 
 	// dummy string; not used
 	if (optional_string("$Misc Properties:"))
@@ -8595,7 +8597,7 @@ bool mission_maybe_make_wing_arrive(int wingnum, bool force_arrival)
 /**
  * Called to make object objp depart.  Rewritten and expanded by Goober5000.
  */
-int mission_do_departure(object *objp, bool goal_is_to_warp)
+int mission_do_departure(object *objp, bool goal_is_to_warp, bool from_departure_cue)
 {
 	Assert(objp->type == OBJ_SHIP);
 	bool beginning_departure;
@@ -8712,6 +8714,12 @@ try_to_warp:
 			mprintf(("Setting mode to warpout\n"));
 
 			ai_set_mode_warp_out(objp, aip);
+			const auto* entry = ship_registry_get(shipp->ship_name);
+			shipp->cue_warpout_visual_only = shipfx_use_visual_departure(from_departure_cue,
+				(Game_mode & GM_MULTIPLAYER) != 0, objp == Player_obj || objp->flags[Object::Object_Flags::Player_ship],
+				shipp->explicit_native_warpout,
+				entry && entry->has_p_objp() && entry->p_objp()->warpout_params_index == shipp->warpout_params_index,
+				Warp_params[shipp->warpout_params_index].warp_type);
 			MONITOR_INC(NumShipDepartures, 1);
 		}
 
@@ -8780,7 +8788,7 @@ void mission_eval_departures()
 				if ( shipp->departure_delay <= 0 )
 					shipp->departure_delay = timestamp(-shipp->departure_delay * 1000 );
 				if ( timestamp_elapsed(shipp->departure_delay) )
-					mission_do_departure( objp );
+					mission_do_departure(objp, false, true);
 			}
 		}
 	}
@@ -8821,7 +8829,7 @@ void mission_eval_departures()
 				Assert ( shipp->objnum != -1 );
 				objp = &Objects[shipp->objnum];
 
-				mission_do_departure( objp );
+				mission_do_departure(objp, false, true);
 				// don't add to wingp->total_departed here -- this is taken care of in ship code.
 			}
 		}

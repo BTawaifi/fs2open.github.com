@@ -102,6 +102,38 @@ TEST_F(ShipInfoCloneTest, native_warp_keeps_legacy_fireball_ids_selectable)
 	saved_fireballs.swap(Fireball_info);
 }
 
+TEST(WarpDepartureStyle, only_inherited_native_mission_cues_use_the_visual_route)
+{
+	EXPECT_TRUE(shipfx_use_visual_departure(true, false, false, false, true, WT_ALCUBIERRE));
+	EXPECT_FALSE(shipfx_use_visual_departure(false, false, false, false, true, WT_ALCUBIERRE));
+	EXPECT_FALSE(shipfx_use_visual_departure(true, true, false, false, true, WT_ALCUBIERRE));
+	EXPECT_FALSE(shipfx_use_visual_departure(true, false, true, false, true, WT_ALCUBIERRE));
+	EXPECT_FALSE(shipfx_use_visual_departure(true, false, false, true, true, WT_ALCUBIERRE));
+	EXPECT_FALSE(shipfx_use_visual_departure(true, false, false, false, false, WT_ALCUBIERRE));
+	EXPECT_FALSE(shipfx_use_visual_departure(true, false, false, false, true, WT_DEFAULT));
+}
+
+TEST_F(ShipInfoCloneTest, mission_native_type_is_explicit_even_when_it_matches_the_class)
+{
+	const auto old_warp_count = Warp_params.size();
+	WarpParams inherited;
+	inherited.warp_type = WT_ALCUBIERRE;
+	inherited.direction = WarpDirection::WARP_OUT;
+	bool explicit_native = true;
+	SCP_string text = "#End\n";
+	reset_parse(text.data());
+	const auto implicit_index = parse_warp_params(&inherited, WarpDirection::WARP_OUT, "test ship", "Eva",
+		false, &explicit_native);
+	EXPECT_FALSE(explicit_native);
+	text = "$Warpout native type: Alcubierre\n#End\n";
+	reset_parse(text.data());
+	EXPECT_EQ(parse_warp_params(&inherited, WarpDirection::WARP_OUT, "test ship", "Eva",
+		false, &explicit_native), implicit_index);
+	EXPECT_TRUE(explicit_native);
+	reset_parse(nullptr);
+	Warp_params.resize(old_warp_count);
+}
+
 TEST_F(ShipInfoCloneTest, conventional_warp_keeps_large_representable_table_values)
 {
 	const auto old_warp_count = Warp_params.size();

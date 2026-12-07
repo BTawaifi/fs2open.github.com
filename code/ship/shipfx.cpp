@@ -435,7 +435,8 @@ static float shipfx_calculate_effect_radius( object *objp, WarpDirection warp_di
 	else
 	{
 		//WMC - see if a radius was specified
-		const float warp_radius = shipfx_runtime_warp_params(warp_dir == WarpDirection::WARP_IN ? shipp->warpin_params_index : shipp->warpout_params_index).radius;
+		const float warp_radius = (warp_dir == WarpDirection::WARP_IN ?
+			shipfx_runtime_warp_params(shipp->warpin_params_index) : shipfx_departure_warp_params(*shipp)).radius;
 		if (warp_radius > 0.0f)
 			return warp_radius;
 
@@ -474,7 +475,9 @@ static float shipfx_calculate_effect_radius( object *objp, WarpDirection warp_di
 
 float shipfx_calculate_warp_time(object *objp, WarpDirection warp_dir, float half_length, float warping_dist)
 {
-	const auto* params = &shipfx_runtime_warp_params(warp_dir == WarpDirection::WARP_IN ? Ships[objp->instance].warpin_params_index : Ships[objp->instance].warpout_params_index);
+	const auto& shipp = Ships[objp->instance];
+	const auto* params = &(warp_dir == WarpDirection::WARP_IN ?
+		shipfx_runtime_warp_params(shipp.warpin_params_index) : shipfx_departure_warp_params(shipp));
 
 	// warpin or warpout time defined
 	if (params->time > 0.0f) {
@@ -733,6 +736,8 @@ void WE_Default::compute_warpout_stuff(float *ship_move_time, vec3d *warp_pos)
 // where it flies forward for a set time period at a set
 // velocity, then disappears when that time is reached.  This
 // also starts the animating 3d effect playing.
+static std::unique_ptr<WarpEffect> shipfx_make_native_warpout(int objnum);
+
 WarpoutStartResult shipfx_warpout_start(object* objp)
 {
 	if (!objp || objp->type != OBJ_SHIP) {
@@ -776,6 +781,16 @@ WarpoutStartResult shipfx_warpout_start(object* objp)
 		return WarpoutStartResult::Rejected;
 	}
 
+	// Select the per-attempt effect after hooks, without replacing a simultaneous arrival effect.
+	if (shipp->warpout_effect && (shipp->warpout_effect->isAlcubierre() || shipp->warpout_effect->isVisualAlcubierre())) {
+		// A mission-specified gate still gets conventional handling.
+		const bool visual_only = shipp->cue_warpout_visual_only && shipfx_special_warp_objnum_valid(shipp->special_warpout_objnum);
+		if (visual_only && !shipp->warpout_effect->isVisualAlcubierre()) {
+			shipp->warpout_effect = std::make_unique<WE_Default>(OBJ_INDEX(objp), WarpDirection::WARP_OUT, true);
+		} else if (!visual_only && shipp->warpout_effect->isVisualAlcubierre()) {
+			shipp->warpout_effect = shipfx_make_native_warpout(OBJ_INDEX(objp));
+		}
+	}
 	const bool alcubierre = shipp->warpout_effect && shipp->warpout_effect->isAlcubierre() &&
 	    !shipp->flags[Ship::Ship_Flags::No_departure_warp];
 	const bool huge = Ship_info[shipp->ship_info_index].is_huge_ship();
@@ -3073,6 +3088,7 @@ class WE_Alcubierre final : public WarpEffect
 	struct TransitMember {
 		object_h handle;
 		bool physics;
+		bool collides;
 		vec3d pre_collision_pose{};
 		vec3d sweep_start{};
 		matrix sweep_orientation{};
@@ -3085,6 +3101,7 @@ class WE_Alcubierre final : public WarpEffect
 	double elapsed = 0.0;
 	bool active = false;
 	bool moving = false;
+	bool noninteractive = false;
 
 	bool captureMembers(object* objp);
 	void releaseMembers();
@@ -3127,6 +3144,18 @@ const WarpParams& shipfx_runtime_warp_params(int params_index)
 	return shipfx_runtime_warp_params(Warp_params[params_index], (Game_mode & GM_MULTIPLAYER) != 0);
 }
 
+const WarpParams& shipfx_departure_warp_params(const ship& shipp)
+{
+	// Use the same conventional parameters that the engine uses for native warp in multiplayer.
+	return shipfx_runtime_warp_params(Warp_params[shipp.warpout_params_index],
+		shipp.cue_warpout_visual_only || (Game_mode & GM_MULTIPLAYER) != 0);
+}
+
+static std::unique_ptr<WarpEffect> shipfx_make_native_warpout(int objnum)
+{
+	return std::make_unique<WE_Alcubierre>(objnum, WarpDirection::WARP_OUT);
+}
+
 static int shipfx_warp_effect_type(int params_index)
 {
 	const int type = shipfx_runtime_warp_params(params_index).warp_type;
@@ -3150,7 +3179,8 @@ void shipfx_prepare_warp_replacement(object* objp, int warpin_params_index, int 
 	}
 	if (shipp.warpout_effect && shipp.flags[Ship::Ship_Flags::Depart_warp] &&
 		(!shipp.flags[Ship::Ship_Flags::No_departure_warp] || shipfx_alcubierre_warpout_active(objp)) &&
-		(shipp.warpout_effect->isAlcubierre() || shipfx_warp_effect_type(warpout_params_index) == WT_ALCUBIERRE)) {
+		(shipp.warpout_effect->isAlcubierre() || shipp.warpout_effect->isVisualAlcubierre() ||
+			shipfx_warp_effect_type(warpout_params_index) == WT_ALCUBIERRE)) {
 		shipp.warpout_effect->warpAbort();
 		shipp.flags.remove(Ship::Ship_Flags::Depart_warp);
 		objp->phys_info.flags &= ~(PF_WARP_OUT | PF_SUPERCAP_WARP_OUT);
@@ -3323,8 +3353,8 @@ int WarpEffect::getWarpOrientation(matrix* output) const
 }
 
 //********************-----CLASS: WE_Default-----********************//
-WE_Default::WE_Default(int objnum, WarpDirection direction)
-	: WarpEffect(objnum, direction)
+WE_Default::WE_Default(int objnum, WarpDirection direction, bool visual_alcubierre)
+	: WarpEffect(objnum, direction), m_visual_alcubierre(visual_alcubierre)
 {}
 
 // ---------------------------------------------------------------------------------------------
@@ -3595,6 +3625,10 @@ struct AlcubierreTransit {
 	bool arriving = false;
 	object_h solid_contact; // assigned by ordinary collision processing, consumed after it
 	bool ship_active = true;
+	bool noninteractive = false; // native optics and movement, excluded from world interactions
+	bool interacts() const { return ship_active && !noninteractive; }
+	bool visual_only = false;  // no members, swept tests, gameplay fields, or hull optics
+	object_h visual_departing_ship; // position reference only; never owns the ship
 	float hull_radius = 0.0f;
 	double hull_exist_min = -1.0e9;   // arrivals: the hull does not exist before the transit starts
 	SCP_vector<object_h> members;
@@ -3712,6 +3746,13 @@ static alc::Vec3 alcubierre_drift_shift(const AlcubierreTransit& transit)
 static vec3d alcubierre_lab_center(const AlcubierreTransit& transit)
 {
 	return alcubierre_to_vec3d(alc::center(transit.field.trajectory, transit.clock) + alcubierre_drift_shift(transit));
+}
+
+static void alcubierre_anchor_departure_visual(AlcubierreTransit& transit, const object& ship)
+{
+	// The metric profile controls distortion; stock movement controls the visible center.
+	auto& trajectory = transit.field.trajectory;
+	trajectory.anchor = alcubierre_to_vec(ship.pos) - trajectory.heading * alc::center_offset(trajectory, transit.clock);
 }
 
 static void alcubierre_notify_transition(object* source, bool arriving, bool forming)
@@ -4559,6 +4600,9 @@ void shipfx_alcubierre_prepare_frame()
 		auto& transit = *transit_ptr;
 		const bool was_culled = transit.culled;
 		transit.culled = alcubierre_swept_bubble_outside(transit, frustum);
+		if (transit.visual_only) {
+			continue;
+		}
 		alcubierre_update_optics_pose(transit);
 		if (transit.culled) {
 			for (auto& set : transit.optics) {
@@ -5554,7 +5598,9 @@ bool shipfx_alcubierre_bubble_view(int transit_id, AlcubierreBubbleView& view)
 	// the clip-space depth, which is what happens to the bubble of an observer inside it.
 	const float nearest_plane = Min_draw_distance + 1.0f;
 	view.depth_plane = std::max(nearest_plane, std::min(z_now, z_old) - static_cast<float>(r_out));
-	alcubierre_buffer_fill_view(*transit, view);
+	if (!transit->visual_only && !transit->noninteractive) {
+		alcubierre_buffer_fill_view(*transit, view);
+	}
 	return true;
 }
 
@@ -5855,7 +5901,7 @@ static bool alcubierre_buffer_available(object* objp)
 // The wall of this transit is on the hull: its shell is within a hull radius of the ship's centre.
 static bool alcubierre_wall_on_hull(const AlcubierreTransit& transit, const object* objp)
 {
-	if (!transit.ship_active) {
+	if (!transit.interacts()) {
 		return false;
 	}
 	const alc::Vec3 relative = alcubierre_to_vec(objp->pos) - alcubierre_to_vec(transit.drift) * (transit.clock - transit.ref_time) -
@@ -6041,7 +6087,7 @@ static alc::Buffer alcubierre_make_buffer(const AlcubierreTransit& transit, cons
 static int alcubierre_buffer_wall_predicted(const object* objp)
 {
 	for (const auto& transit : Alcubierre_transits) {
-		if (!transit->ship_active) {
+		if (!transit->interacts()) {
 			continue;
 		}
 		const auto& trajectory = transit->field.trajectory;
@@ -6137,7 +6183,7 @@ static void alcubierre_buffer_update()
 	}
 	const double now = alcubierre_now();
 	const bool has_active_transit = std::any_of(Alcubierre_transits.cbegin(), Alcubierre_transits.cend(),
-		[](const auto& transit) { return transit->ship_active; });
+		[](const auto& transit) { return transit->interacts(); });
 	for (size_t i = 0; i < Alcubierre_buffers.size();) {
 		auto& state = Alcubierre_buffers[i];
 		auto* objp = state.object.objp_or_null();
@@ -6313,7 +6359,7 @@ static double alcubierre_buffer_contact_strength(const AlcubierreBufferState& st
 	const auto lab = start + (alcubierre_to_vec(objp->pos) - start) * (frame_offset / frametime);
 	double demand = 0.0;
 	for (const auto& transit : Alcubierre_transits) {
-		if (!transit->ship_active || transit->clock <= transit->previous_clock) {
+		if (!transit->interacts() || transit->clock <= transit->previous_clock) {
 			continue;
 		}
 		const double t = transit->previous_clock + frame_offset;
@@ -6346,7 +6392,7 @@ static void alcubierre_buffer_collect_dropouts(const AlcubierreBufferState& stat
 	for (const auto& transit : Alcubierre_transits) {
 		const double t0 = transit->previous_clock;
 		const double t1 = transit->clock;
-		if (!transit->ship_active || t1 <= t0) {
+		if (!transit->interacts() || t1 <= t0) {
 			continue;
 		}
 		const auto drift = alcubierre_to_vec(transit->drift);
@@ -6380,7 +6426,7 @@ static void alcubierre_buffer_clip_transits(const SCP_vector<AlcubierreDropout>&
 {
 	for (const auto& dropout : dropouts) {
 		auto* transit = alcubierre_find(dropout.transit_id);
-		if (!transit || !transit->ship_active || transit->members.empty()) {
+		if (!transit || !transit->interacts() || transit->members.empty()) {
 			continue;
 		}
 		const auto* attacker = transit->members.front().objp_or_null();
@@ -6418,7 +6464,7 @@ static void alcubierre_buffer_prepare(float frametime, SCP_vector<AlcubierreDrop
 		}
 		double total = 0.0;
 		for (const auto& transit : Alcubierre_transits) {
-			if (!transit->ship_active) {
+			if (!transit->interacts()) {
 				continue;
 			}
 			const double t0 = transit->previous_clock;
@@ -7258,7 +7304,7 @@ bool shipfx_alcubierre_prepare_collisions()
 {
 	bool has_sweep = !Alcubierre_released_this_frame.empty();
 	for (auto& transit : Alcubierre_transits) {
-		if (transit->ship_active) {
+		if (transit->interacts()) {
 			if (auto* effect = alcubierre_live_effect(*transit)) {
 				effect->snapshotCollisionPoses();
 				has_sweep = true;
@@ -7335,7 +7381,7 @@ void shipfx_alcubierre_record_solid_collision(const object* member, float hit_ti
 		return;
 	}
 	for (auto& transit : Alcubierre_transits) {
-		if (transit->solid_contact.sig >= 0) {
+		if (transit->noninteractive || transit->solid_contact.sig >= 0) {
 			continue;
 		}
 		for (const auto& handle : transit->members) {
@@ -7490,13 +7536,23 @@ void shipfx_alcubierre_process(float frametime)
 	SCP_vector<int> finished;
 	bool has_live_transit = false;
 	for (auto& transit : Alcubierre_transits) {
-		has_live_transit = has_live_transit || transit->ship_active;
+		has_live_transit = has_live_transit || transit->interacts();
 		if (!transit->ship_active) {
 			transit->previous_clock = transit->clock;
 			transit->clock += frametime;
 		}
 		if (auto* bubble = transit->bubble.objp_or_null()) {
-			bubble->pos = alcubierre_lab_center(*transit);
+			if (transit->visual_only) {
+				transit->clock = std::max(0.0, transit->tail_cap - fireball_lifeleft(bubble));
+				if (const auto* ship = transit->visual_departing_ship.objp_or_null()) {
+					alcubierre_anchor_departure_visual(*transit, *ship);
+				}
+			} else {
+				bubble->pos = alcubierre_lab_center(*transit);
+			}
+		} else if (transit->visual_only) {
+			finished.push_back(transit->id);
+			continue;
 		}
 		if (alcubierre_tail_finished(*transit, frametime)) {
 			finished.push_back(transit->id);
@@ -7537,7 +7593,7 @@ void shipfx_alcubierre_process_tide(float frametime)
 	const double step = alcubierre_step_for(frametime);
 	SCP_vector<AlcubierreTransit*> tiding;
 	for (auto& transit : Alcubierre_transits) {
-		if (transit->ship_active && transit->clock > transit->previous_clock) {
+		if (transit->interacts() && transit->clock > transit->previous_clock) {
 			tiding.push_back(transit.get());
 		}
 	}
@@ -7625,7 +7681,7 @@ void shipfx_alcubierre_process_tide(float frametime)
 
 bool WE_Alcubierre::captureMembers(object* objp)
 {
-	members.push_back({object_h(objp), objp->flags[Object::Object_Flags::Physics]});
+	members.push_back({object_h(objp), objp->flags[Object::Object_Flags::Physics], objp->flags[Object::Object_Flags::Collides]});
 	for (size_t i = 0; i < members.size(); ++i) {
 		auto* member = members[i].handle.objp();
 		for (auto* link = member->dock_list; link; link = link->next) {
@@ -7635,10 +7691,15 @@ bool WE_Alcubierre::captureMembers(object* objp)
 				visited |= saved.handle.sig == dockee->signature;
 			}
 			if (!visited) {
-				members.push_back({object_h(dockee), dockee->flags[Object::Object_Flags::Physics]});
+				members.push_back({object_h(dockee), dockee->flags[Object::Object_Flags::Physics], dockee->flags[Object::Object_Flags::Collides]});
 			}
 		}
 	}
+	// A player docked to the departing NPC must not inherit the scripted exemption.
+	noninteractive = noninteractive && std::none_of(members.cbegin(), members.cend(), [](const auto& saved) {
+		const auto* member = saved.handle.objp();
+		return member == Player_obj || member->flags[Object::Object_Flags::Player_ship];
+	});
 	// Claim atomically on the main thread, including conventional departures/arrivals.
 	// An arrival's non-leader flags belong to its leader, not to individual effects.
 	for (const auto& saved : members) {
@@ -7656,6 +7717,9 @@ bool WE_Alcubierre::captureMembers(object* objp)
 		auto flags = member->flags;
 		flags.remove(Object::Object_Flags::Physics);
 		flags.set(Object::Object_Flags::Alcubierre_transit);
+		if (noninteractive) {
+			flags.remove(Object::Object_Flags::Collides);
+		}
 		obj_set_flags(member, flags);
 	}
 	return true;
@@ -7740,6 +7804,11 @@ void WE_Alcubierre::releaseMembers()
 			}
 			auto flags = member->flags;
 			flags.set(Object::Object_Flags::Physics, saved.physics);
+			if (noninteractive) {
+				flags.set(Object::Object_Flags::Collides, saved.collides);
+				member->last_pos = member->pos; // do not sweep the protected chord on release
+				member->last_orient = member->orient;
+			}
 			if (saved.has_sweep) {
 				Alcubierre_released_this_frame.push_back({saved.handle, transit_id, member->pos});
 			} else {
@@ -7805,7 +7874,7 @@ int WE_Alcubierre::warpStart()
 	}
 	auto* obj = &Objects[m_objnum];
 	auto& ship = Ships[m_shipnum];
-	const auto& ship_class = Ship_info[m_ship_info_index];
+	auto& ship_class = Ship_info[m_ship_info_index];
 	const auto& params = Warp_params[m_warp_params_index];
 	const bool arriving = m_direction == WarpDirection::WARP_IN;
 	const bool docked = object_is_docked(obj);
@@ -7817,7 +7886,8 @@ int WE_Alcubierre::warpStart()
 	const bool manual_departure = !arriving && obj == Player_obj && Player &&
 		Player->control_mode == PCM_WARPOUT_STAGE1 && !Warpout_forced;
 	const double authored_time = std::clamp(time, 0.2f, 60.0f);
-	const double travel_time = manual_departure ? alc::manual_departure_seconds(authored_time) : authored_time;
+	double travel_time = manual_departure ? alc::manual_departure_seconds(authored_time) : authored_time;
+	double lead_time = alc::kDepartureLeadTime;
 
 	vec3d local_center;
 	if (docked) {
@@ -7828,8 +7898,22 @@ int WE_Alcubierre::warpStart()
 	vm_vec_unrotate(&center_offset, &local_center, &obj->orient);
 
 	// Everything captureMembers moves has to sit inside r_in, so the radius comes from the whole assembly.
+	noninteractive = !arriving && ship.cue_warpout_visual_only && !(Game_mode & GM_MULTIPLAYER);
 	if (!captureMembers(obj)) {
 		return 0;
+	}
+	if (noninteractive) {
+		// Match the conventional non-gate NPC timeout: approach plus crossing, not portal closing.
+		const float half_length = length * 0.5f;
+		const float conventional_speed = ship_get_warpout_speed(obj, &ship_class, half_length, length);
+		const float crossing = shipfx_calculate_warp_time(obj, WarpDirection::WARP_OUT, half_length, length);
+		if (std::isfinite(conventional_speed) && conventional_speed > 0.0f && std::isfinite(crossing) && crossing > 0.0f) {
+			const float approach_distance = ship_class.is_huge_ship() ? half_length :
+				conventional_speed * SHIPFX_WARP_DELAY + half_length * 0.5f;
+			const double deadline = std::clamp(static_cast<double>(approach_distance / conventional_speed + crossing), 0.2, 60.0);
+			lead_time = std::min(alc::kDepartureLeadTime, deadline * 0.4);
+			travel_time = deadline - lead_time;
+		}
 	}
 	active = true;
 	elapsed = 0.0;
@@ -7848,6 +7932,7 @@ int WE_Alcubierre::warpStart()
 	auto transit = std::make_unique<AlcubierreTransit>();
 	transit->id = Alcubierre_next_id++;
 	transit->arriving = arriving;
+	transit->noninteractive = noninteractive;
 	transit->heading = obj->orient;
 	transit->body = alcubierre_to_frame(obj->orient);
 	transit->hull_radius = hull_radius;
@@ -7875,9 +7960,10 @@ int WE_Alcubierre::warpStart()
 		transit->leg_end = travel_time;
 		transit->hull_exist_min = 0.0;
 	} else {
-		transit->field.trajectory = alc::make_departure(anchor, heading, 0.0, travel_time);
+		transit->field.trajectory = alc::make_departure(anchor, heading, 0.0, travel_time,
+			alc::kDefaultBetaPeak, alc::kGameLightSpeed, lead_time);
 		transit->ref_time = 0.0;
-		transit->leg_end = alc::kDepartureLeadTime + travel_time;
+		transit->leg_end = lead_time + travel_time;
 		transit->tail_cap = 2.0 * travel_time + 10.0;
 	}
 
@@ -7986,7 +8072,7 @@ int WE_Alcubierre::warpFrame(float frametime)
 		return 1; // never overwrite a pending final interval (including on a paused step)
 	}
 	const bool arriving = m_direction == WarpDirection::WARP_IN;
-	const double lead_time = arriving ? 0.0 : alc::kDepartureLeadTime;
+	const double lead_time = arriving ? 0.0 : transit->field.trajectory.lead_time;
 	elapsed = std::min(elapsed + step, transit->leg_end);
 	auto* obj = &Objects[m_objnum];
 	if (!moving && elapsed >= lead_time) {
@@ -8004,7 +8090,11 @@ int WE_Alcubierre::warpFrame(float frametime)
 			gameseq_post_event(GS_EVENT_PLAYER_WARPOUT_DONE_STAGE2);
 		}
 	}
-	applyPose(*transit, elapsed, true);
+	applyPose(*transit, elapsed, !transit->noninteractive);
+	if (transit->noninteractive) {
+		// No sweep or tide pass will consume this interval. The common post-physics pass still completes it.
+		transit->previous_clock = transit->clock;
+	}
 	transit->finish_after_mechanics = elapsed >= transit->leg_end;
 	return 1;
 }
@@ -8081,8 +8171,45 @@ int WE_Alcubierre::getWarpPosition(vec3d* output) const
 	return 1;
 }
 
+static int alcubierre_start_departure_visual(const object* portal, const object& ship, float effect_time,
+	float open_time, float radius)
+{
+	const auto& heading = ship.orient;
+	// This entry is only a background lens. The stock portal object keeps its own clock and audio.
+	auto transit = std::make_unique<AlcubierreTransit>();
+	transit->id = Alcubierre_next_id++;
+	transit->ship_active = false;
+	transit->visual_only = true;
+	transit->heading = heading;
+	transit->body = alcubierre_to_frame(heading);
+	transit->field.shape.kind = alc::ShapeKind::CompactPoly;
+	transit->field.shape.radius = radius;
+	transit->field.c = alc::kGameLightSpeed;
+	const double duration = std::max(0.25, static_cast<double>(effect_time - open_time * 0.5f));
+	const double peak = std::min(0.65 * transit->field.c, 4.0 * radius / duration);
+	const auto forward = alcubierre_to_vec(heading.vec.fvec);
+	transit->field.trajectory = alc::make_departure(alcubierre_to_vec(ship.pos), forward, 0.0, duration,
+		peak / transit->field.c, transit->field.c, open_time * 0.5);
+	transit->visual_departing_ship = object_h(OBJ_INDEX(&ship));
+	transit->tail_cap = effect_time;
+	transit->bubble = object_h(OBJ_INDEX(portal));
+	const int id = transit->id;
+	Alcubierre_transits.push_back(std::move(transit));
+	fireball_set_alcubierre_transit(portal, id, true);
+	return id;
+}
+
+void WE_Default::warpAbort()
+{
+	if (m_visual_transit >= 0) {
+		alcubierre_remove_transit(m_visual_transit);
+		m_visual_transit = -1;
+	}
+}
+
 int WE_Default::warpStart()
 {
+	warpAbort();
 	if (!this->isValid())
 		return 0;
 
@@ -8113,7 +8240,8 @@ int WE_Default::warpStart()
 
 	auto portal_objp = (m_portal_objnum < 0) ? nullptr : &Objects[m_portal_objnum];
 	auto sip = &Ship_info[m_ship_info_index];
-	const auto params = &shipfx_runtime_warp_params(m_warp_params_index);
+	const auto params = &(m_visual_alcubierre ? shipfx_departure_warp_params(*shipp) :
+		shipfx_runtime_warp_params(m_warp_params_index));
 
 	// determine the correct center of the model (which may not be the model's origin)
 	if (object_is_docked(objp))
@@ -8205,6 +8333,9 @@ int WE_Default::warpStart()
 	}
 
 	fvec = Objects[warp_objnum].orient.vec.fvec;
+	if (m_visual_alcubierre && m_portal_objnum < 0 && gr_is_capable(gr_capability::CAPABILITY_DISTORTION)) {
+		m_visual_transit = alcubierre_start_departure_visual(&Objects[warp_objnum], *objp, effect_time, open_time, radius);
+	}
 
 	stage_time_start = total_time_start = timestamp();
 	if (m_direction == WarpDirection::WARP_IN)
@@ -8258,7 +8389,8 @@ int WE_Default::warpFrame(float frametime)
 {
 	auto objp = &Objects[m_objnum];
 	auto shipp = &Ships[m_shipnum];
-	const auto params = &shipfx_runtime_warp_params(m_warp_params_index);
+	const auto params = &(m_visual_alcubierre ? shipfx_departure_warp_params(*shipp) :
+		shipfx_runtime_warp_params(m_warp_params_index));
 
 	if (m_direction == WarpDirection::WARP_IN)
 	{
@@ -8347,6 +8479,14 @@ int WE_Default::warpFrame(float frametime)
 			// MWA 10/21/97 -- added shipp->flags[Ship::Ship_Flags::No_departure_warp] part of next if statement.  For ships
 			// that don't get a wormhole effect, I wanted to drop into this code immediately.
 			if ( (warp_pos > objp->radius)  || (shipp->flags[Ship::Ship_Flags::No_departure_warp]) || timed_out )	{
+				if (auto* transit = alcubierre_find(m_visual_transit)) {
+					// Release the optical tail from the final ship position, without snapping back to the portal.
+					if (auto* bubble = transit->bubble.objp_or_null()) {
+						transit->clock = std::max(0.0, transit->tail_cap - fireball_lifeleft(bubble));
+					}
+					alcubierre_anchor_departure_visual(*transit, *objp);
+					transit->visual_departing_ship = object_h();
+				}
 				this->warpEnd();
 			} 
 		}
@@ -8359,6 +8499,23 @@ int WE_Default::warpShipClip(model_render_params *render_info)
 {
 	if(!this->isValid())
 		return 0;
+
+	if (m_visual_transit >= 0) {
+		// Keep stock departure completion, but do not slice the hull at the invisible portal.
+		const auto& obj = Objects[m_objnum];
+		const auto from_portal = obj.pos - pos;
+		const float distance_left = obj.radius + vm_vec_dot(&from_portal, &fvec);
+		const float fade_seconds = 0.75f;
+		const float fade_distance = std::max(1.0f, warping_speed * fade_seconds);
+		const float progress_left = std::clamp(std::min(timestamp_until(total_time_end) / (1000.0f * fade_seconds),
+			distance_left / fade_distance), 0.0f, 1.0f);
+		if (progress_left < 1.0f) {
+			const float opacity = progress_left * progress_left * (3.0f - 2.0f * progress_left);
+			const float base = render_info->is_alpha_mult_set() ? render_info->get_alpha_mult() : 1.0f;
+			render_info->set_alpha_mult(base * opacity);
+		}
+		return 1;
+	}
 
 	render_info->set_clip_plane(pos, fvec);
 

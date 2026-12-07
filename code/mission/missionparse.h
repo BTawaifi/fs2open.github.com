@@ -465,6 +465,7 @@ public:
 
 	int warpin_params_index = -1;
 	int warpout_params_index = -1;
+	bool explicit_native_warpout = false;
 
 	int	wingnum = -1;							// set to -1 if not in a wing -- Wing array index otherwise
 	int pos_in_wing = -1;						// Goober5000 - needed for FRED with the new way things work
@@ -635,7 +636,7 @@ int mission_parse_is_multi(const char *filename, char *mission_name );
 int mission_parse_get_multi_mission_info(const char *filename);
 
 // called externally from multiplayer code
-int mission_do_departure(object *objp, bool goal_is_to_warp = false);
+int mission_do_departure(object *objp, bool goal_is_to_warp = false, bool from_departure_cue = false);
 
 // called externally from freespace.cpp
 void mission_parse_fixup_players(void);

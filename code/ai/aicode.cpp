@@ -14699,6 +14699,7 @@ int maybe_request_support(object *objp)
 
 void ai_set_mode_warp_out(object *objp, ai_info *aip)
 {
+	Ships[objp->instance].cue_warpout_visual_only = false;
 	ai_abort_rearm_request(objp);
 
 	aip->mode = AIM_WARP_OUT;
@@ -14793,7 +14794,7 @@ void ai_warp_out(object *objp)
 	// Goober5000 - make sure the flag is clear (if it was previously set)
 	aip->ai_flags.remove(AI::AI_Flags::Trying_unsuccessfully_to_warp);
 
-	const auto* warp_params = &shipfx_runtime_warp_params(shipp->warpout_params_index);
+	const auto* warp_params = &shipfx_departure_warp_params(*shipp);
 
 	switch (aip->submode) {
 	case AIS_WARP_1:

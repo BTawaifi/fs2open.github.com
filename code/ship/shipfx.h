@@ -164,10 +164,17 @@ extern SCP_vector<WarpParams> Warp_params;
 // FRED, but multiplayer's conventional fallback uses conventional defaults.
 const WarpParams& shipfx_runtime_warp_params(const WarpParams& authored, bool multiplayer);
 const WarpParams& shipfx_runtime_warp_params(int params_index);
+const WarpParams& shipfx_departure_warp_params(const ship& shipp);
+inline bool shipfx_use_visual_departure(bool from_cue, bool multiplayer, bool player, bool explicit_native,
+	bool inherited_or_unchanged, int warp_type)
+{
+	return from_cue && !multiplayer && !player && !explicit_native && inherited_or_unchanged &&
+		warp_type == WT_ALCUBIERRE;
+}
 
 extern int find_or_add_warp_params(const WarpParams &params);
 int parse_warp_params(const WarpParams* inherit_from, WarpDirection direction, const char* info_type_name,
-	const char* info_name, bool set_supercap_warp_physics = false);
+	const char* info_name, bool set_supercap_warp_physics = false, bool* explicit_native_type = nullptr);
 
 extern float shipfx_calculate_warp_time(object *objp, WarpDirection warp_dir, float half_length, float warping_dist);
 extern float shipfx_calculate_arrival_warp_distance(object *objp);
@@ -271,6 +278,7 @@ public:
 	virtual int warpEnd();
 	virtual void warpAbort() {}
 	virtual bool isAlcubierre() const { return false; }
+	virtual bool isVisualAlcubierre() const { return false; }
 	virtual bool clipsAtPortal() const { return true; }
 
 	//For VM_WARP_CHASE
@@ -329,6 +337,8 @@ class WE_Default : public WarpEffect
 private:
 	//portal object
 	int m_portal_objnum = -1;
+	bool m_visual_alcubierre = false;
+	int m_visual_transit = -1;
 
 	//ship data
 	vec3d actual_local_center;	// center of the ship, not necessarily the model origin
@@ -355,7 +365,9 @@ private:
 	float	radius = 0.0f;
 
 public:
-	explicit WE_Default(int objnum, WarpDirection n_direction);
+	explicit WE_Default(int objnum, WarpDirection n_direction, bool visual_alcubierre = false);
+	bool isVisualAlcubierre() const override { return m_visual_alcubierre; }
+	void warpAbort() override;
 
 	int warpStart() override;
 	int warpFrame(float frametime) override;
