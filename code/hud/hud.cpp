@@ -2955,7 +2955,7 @@ void HudGaugeKills::render(float /*frametime*/, bool config)
 
 // Player settings for the metric buffer gauge: shown or hidden, and a shift from its table position as a fraction of the
 // gauge's base screen size (0 keeps the table position).
-static bool Alcubierre_buffer_gauge_shown = true;
+static bool Alcubierre_buffer_gauge_shown = false;
 static float Alcubierre_buffer_gauge_shift_x = 0.0f;
 static float Alcubierre_buffer_gauge_shift_y = 0.0f;
 
@@ -2965,7 +2965,7 @@ static auto AlcubierreBufferGaugeOption __UNUSED = options::OptionBuilder<bool>(
 	std::pair<const char*, int>{"Show the metric buffer gauge on the HUD when your ship has a metric buffer.", -1})
 	.category(std::make_pair("Game", 1824))
 	.level(options::ExpertLevel::Advanced)
-	.default_val(true)
+	.default_val(false)
 	.bind_to(&Alcubierre_buffer_gauge_shown)
 	.importance(39)
 	.flags({options::OptionFlags::AlcubierreInterface})
