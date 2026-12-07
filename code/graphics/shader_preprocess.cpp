@@ -4,12 +4,14 @@
 #include "def_files/def_files.h"
 #include "graphics/2d.h"
 #include "mod_table/mod_table.h"
+#include <iomanip>
 
 static void handle_includes_impl(SCP_vector<SCP_string>& include_stack,
                                  SCP_stringstream& output,
                                  int& include_counter,
                                  const SCP_string& filename,
-                                 const SCP_string& original)
+                                 const SCP_string& original,
+                                 ShaderSourcePolicy policy)
 {
 	include_stack.emplace_back(filename);
 	auto current_source_number = include_counter + 1;
@@ -96,7 +98,7 @@ static void handle_includes_impl(SCP_vector<SCP_string>& include_stack,
 			output << "#line 1 " << include_counter + 1 << "\n";
 
 			handle_includes_impl(include_stack, output, include_counter, file_name,
-			                     shader_load_source(file_name));
+			                     shader_load_source(file_name, policy), policy);
 
 			output << "#line " << line_num + 1 << " " << current_source_number << "\n";
 		} else if (include_start != SCP_string::npos - 1) {
@@ -109,12 +111,12 @@ static void handle_includes_impl(SCP_vector<SCP_string>& include_stack,
 	include_stack.pop_back();
 }
 
-SCP_string shader_load_source(const SCP_string& filename)
+SCP_string shader_load_source(const SCP_string& filename, ShaderSourcePolicy policy)
 {
 	SCP_string content;
 
 	// Check external shaders first (modding support)
-	if (Enable_external_shaders) {
+	if (policy == ShaderSourcePolicy::AllowExternal && Enable_external_shaders) {
 		CFILE* cf_shader = cfopen(filename.c_str(), "rt", CF_TYPE_EFFECTS);
 		if (cf_shader != nullptr) {
 			int len = cfilelength(cf_shader);
@@ -136,13 +138,13 @@ SCP_string shader_load_source(const SCP_string& filename)
 	return content;
 }
 
-SCP_string shader_preprocess_includes(const SCP_string& filename, const SCP_string& source)
+SCP_string shader_preprocess_includes(const SCP_string& filename, const SCP_string& source, ShaderSourcePolicy policy)
 {
 	SCP_stringstream output;
 	SCP_vector<SCP_string> include_stack;
 	auto include_counter = 0;
 
-	handle_includes_impl(include_stack, output, include_counter, filename, source);
+	handle_includes_impl(include_stack, output, include_counter, filename, source, policy);
 
 	return output.str();
 }
