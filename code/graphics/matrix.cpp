@@ -488,6 +488,13 @@ void gr_setup_viewport() {
 
 	matrix_uniform_up_to_date = false;
 }
+void gr_restore_projection_matrices(const matrix4& projection, const matrix4& last_projection)
+{
+	gr_projection_matrix = projection;
+	gr_last_projection_matrix = last_projection;
+	matrix_uniform_up_to_date = false;
+}
+
 void gr_reset_matrices() {
 	vm_matrix4_set_identity(&gr_projection_matrix);
 	vm_matrix4_set_identity(&gr_last_projection_matrix);

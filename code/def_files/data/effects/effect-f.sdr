@@ -46,6 +46,9 @@ uniform genericData {
 	int linear_depth;
 	int srgb;
 	int blend_alpha;
+#ifdef FLAG_ALCUBIERRE_LAYER
+	int layer_filter;
+#endif
 #ifdef VULKAN
 	mat4 velocityViewProj;
 	mat4 velocityPrevViewProj;
@@ -57,9 +60,18 @@ uniform genericData {
 #include "motion-vectors.sdr"
 #endif
 
+#ifdef FLAG_ALCUBIERRE_LAYER
+#include "alcubierre-layer.sdr"
+#endif
+
 
 void main()
 {
+#ifdef FLAG_ALCUBIERRE_LAYER
+	if (alcLayerRejects(layer_filter, window_width, window_height)) {
+		discard;
+	}
+#endif
 	vec4 fragmentColor = texture(baseMap, fragTexCoord.xyz);
 	fragmentColor.rgb = mix(fragmentColor.rgb, srgb_to_linear(fragmentColor.rgb), float(srgb));
 	fragmentColor *= mix(fragColor, vec4(srgb_to_linear(fragColor.rgb), fragColor.a), float(srgb));

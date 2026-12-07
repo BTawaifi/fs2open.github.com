@@ -1,0 +1,646 @@
+// ---------------------------------------------------------------------------------------------
+// Alcubierre bubble lensing (tools/alcubierre/MODEL.md sections 3 to 7). The camera ray is traced
+// backward through the time-dependent field. Lengths are engine units, times are seconds, positions
+// are relative to the field-frame origin and use the camera's view axes.
+// ---------------------------------------------------------------------------------------------
+
+const float ALC_INNER = 0.86;
+const float ALC_OUTER = 1.14;
+// Integration step through the wall, as a fraction of its width in the time a ray needs to cross it at the relative speed
+// of light and bubble. Changing the step from 0.2 to 0.1 or 0.3 moves the escape direction of the same pixels by about the
+// same amount (a quarter of a pixel or less for nearly all of them); the larger step is used while the lens is under load.
+const float ALC_WALL_STEP = 0.3;
+const float ALC_WALL_STEP_REDUCED = 0.45;
+
+float alcSpeedFraction(float u)
+{
+	u = clamp(u, 0.0, 1.0);
+	return u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+}
+
+float alcDepartureFraction(float u)
+{
+	u = clamp(u, 0.0, 1.0);
+	float u2 = u * u;
+	return u2 * u2 * (5.0 + u * (-6.0 + 2.0 * u));
+}
+
+// Bubble centre distance from the anchor along the heading (section 4).
+float alcCenterOffset(float t)
+{
+	float legTime = warp_clock.z;
+	float peak = warp_clock.w;
+	float legLength = 0.5 * peak * legTime;
+	if (warp_up.w < 0.5) {
+		float t1 = warp_clock.y;
+		if (t <= t1) {
+			return 0.0;
+		}
+		float u = (t - t1) / legTime;
+		return u <= 1.0 ? legLength * alcDepartureFraction(u) : legLength + peak * (t - t1 - legTime);
+	}
+	float u = t / legTime;
+	if (u < 0.0) {
+		return -legLength + peak * t;
+	}
+	return u <= 1.0 ? legLength * (2.0 * u - alcDepartureFraction(u) - 1.0) : 0.0;
+}
+
+float alcBubbleSpeed(float t)
+{
+	float legTime = warp_clock.z;
+	float peak = warp_clock.w;
+	if (warp_up.w < 0.5) {
+		float t1 = warp_clock.y;
+		if (t <= t1) {
+			return 0.0;
+		}
+		float u = (t - t1) / legTime;
+		return u <= 1.0 ? peak * alcSpeedFraction(u) : peak;
+	}
+	float u = t / legTime;
+	if (u < 0.0) {
+		return peak;
+	}
+	return u <= 1.0 ? peak * (1.0 - alcSpeedFraction(u)) : 0.0;
+}
+
+// Compact C2 shape function and its radial derivative.
+float alcShape(float r)
+{
+	float radius = warp_anchor.w;
+	float inner = ALC_INNER * radius;
+	float outer = ALC_OUTER * radius;
+	if (r <= inner) {
+		return 1.0;
+	}
+	if (r >= outer) {
+		return 0.0;
+	}
+	float q = (r - inner) / (outer - inner);
+	return 1.0 - q * q * q * (10.0 + q * (-15.0 + 6.0 * q));
+}
+
+float alcShapeSlope(float r)
+{
+	float radius = warp_anchor.w;
+	float inner = ALC_INNER * radius;
+	float outer = ALC_OUTER * radius;
+	if (r <= inner || r >= outer) {
+		return 0.0;
+	}
+	float q = (r - inner) / (outer - inner);
+	float complement = 1.0 - q;
+	return -30.0 * q * q * complement * complement / (outer - inner);
+}
+
+void alcDerivatives(float t, vec3 x, vec3 p, out vec3 dx, out vec3 dp)
+{
+	vec3 heading = warp_heading.xyz;
+	vec3 offset = x - heading * alcCenterOffset(t);
+	float r = length(offset);
+	float speed = alcBubbleSpeed(t);
+	dx = heading * (speed * alcShape(r)) + p * (warp_heading.w / max(length(p), 1.0e-6));
+	dp = r > 1.0e-4 ? offset * (-dot(heading, p) * speed * alcShapeSlope(r) / r) : vec3(0.0);
+}
+
+void alcStep(inout float t, inout vec3 x, inout vec3 p, float h)
+{
+	vec3 k1x, k1p, k2x, k2p, k3x, k3p, k4x, k4p;
+	alcDerivatives(t, x, p, k1x, k1p);
+	alcDerivatives(t + 0.5 * h, x + k1x * (0.5 * h), p + k1p * (0.5 * h), k2x, k2p);
+	alcDerivatives(t + 0.5 * h, x + k2x * (0.5 * h), p + k2p * (0.5 * h), k3x, k3p);
+	alcDerivatives(t + h, x + k3x * h, p + k3p * h, k4x, k4p);
+	x += (k1x + 2.0 * k2x + 2.0 * k3x + k4x) * (h / 6.0);
+	p += (k1p + 2.0 * k2p + 2.0 * k3p + k4p) * (h / 6.0);
+	t += h;
+}
+
+float alcRelativeRadius(float t, vec3 x)
+{
+	return length(x - warp_heading.xyz * alcCenterOffset(t));
+}
+
+// True if the camera ray (length c * history) stays farther than radius from the swept bubble centre path.
+bool alcRayMissesSweep(vec3 origin, vec3 direction, float rayLength, vec3 segmentA, vec3 segmentB, float radius)
+{
+	vec3 d2 = segmentB - segmentA;
+	vec3 r = origin - segmentA;
+	float e = dot(d2, d2);
+	float f = dot(d2, r);
+	float c = dot(direction, r);
+	float b = dot(direction, d2);
+	float denominator = e - b * b;
+	float s = denominator > 1.0e-6 ? clamp((b * f - c * e) / denominator, 0.0, rayLength) : 0.0;
+	float u = e > 1.0e-6 ? clamp((b * s + f) / e, 0.0, 1.0) : 0.0;
+	s = clamp(b * u - c, 0.0, rayLength);
+	return length((origin + direction * s) - (segmentA + d2 * u)) > radius;
+}
+
+// Rate of change of the distance to the bubble centre with respect to the (backward) integration time.
+float alcRadiusRate(float t, vec3 x, vec3 p, float r)
+{
+	vec3 dx, dp;
+	alcDerivatives(t, x, p, dx, dp);
+	vec3 heading = warp_heading.xyz;
+	vec3 offset = x - heading * alcCenterOffset(t);
+	return dot(offset, dx - heading * alcBubbleSpeed(t)) / max(r, 1.0e-6);
+}
+
+// The step of size h from (t, x, p) ended at radius r1 beyond `target` (on the side `side`, +1 outward). The distance
+// to the centre over the step is the cubic Hermite interpolant of its two end values and slopes; the fraction of the
+// step at which it equals the target (kept on the crossed side) is found with a bracketed secant search.
+float alcWallCrossing(float t, vec3 x, vec3 p, float h, float r0, float r1, float tEnd, vec3 xEnd, vec3 pEnd,
+	float target, float side, float width)
+{
+	float aim = target + side * (2.0e-4 * width);
+	if ((r1 - aim) * side <= 0.0) {
+		return 1.0;
+	}
+	float m0 = h * alcRadiusRate(t, x, p, r0);
+	float m1 = h * alcRadiusRate(tEnd, xEnd, pEnd, r1);
+	float a = 0.0;
+	float b = 1.0;
+	float fa = (r0 - aim) * side;
+	float fb = (r1 - aim) * side;
+	int last = 0;
+	for (int k = 0; k < 8; ++k) {
+		float s = (a * fb - b * fa) / (fb - fa);
+		float s2 = s * s;
+		float s3 = s2 * s;
+		float value = (2.0 * s3 - 3.0 * s2 + 1.0) * r0 + (s3 - 2.0 * s2 + s) * m0 + (-2.0 * s3 + 3.0 * s2) * r1 + (s3 - s2) * m1;
+		float fs = (value - aim) * side;
+		if (fs >= 0.0) {
+			b = s;
+			fb = fs;
+			if (last == 1) {
+				fa *= 0.5;
+			}
+			last = 1;
+		} else {
+			a = s;
+			fa = fs;
+			if (last == -1) {
+				fb *= 0.5;
+			}
+			last = -1;
+		}
+	}
+	return b;
+}
+
+// The interpolant is not exact: when the step ended a hair short of the wall, advance the remaining distance.
+void alcSettleOnSide(inout float t, inout vec3 x, inout vec3 p, float target, float side, float width)
+{
+	float r = alcRelativeRadius(t, x);
+	if ((r - target) * side < 0.0) {
+		float rate = alcRadiusRate(t, x, p, r);
+		float h = (target + side * (2.0e-4 * width) - r) / (abs(rate) > 1.0e-6 ? rate : 1.0e-6);
+		if (h < 0.0 && h > -0.1 * width / warp_heading.w) {
+			alcStep(t, x, p, h);
+		}
+	}
+}
+
+// Time at which the straight leg from (x at t) backwards crosses the outer sphere, between the scan steps `lo` (inside)
+// and `hi` (outside, gap fHi > 0). Returns the outside end of the bracket.
+float alcExteriorCrossing(vec3 x, vec3 travel, float t, float hi, float lo, float fHi, float fLo, float outer)
+{
+	int last = 0;
+	for (int k = 0; k < 8; ++k) {
+		float s = (lo * fHi - hi * fLo) / (fHi - fLo);
+		float fs = alcRelativeRadius(s, x - travel * (warp_heading.w * (t - s))) - outer;
+		if (fs > 0.0) {
+			hi = s;
+			fHi = fs;
+			if (last == 1) {
+				fLo *= 0.5;
+			}
+			last = 1;
+		} else {
+			lo = s;
+			fLo = fs;
+			if (last == -1) {
+				fHi *= 0.5;
+			}
+			last = -1;
+		}
+	}
+	return hi;
+}
+
+struct AlcTrace {
+	int kind;   // 0 untouched, 1 escaped to the sky, 3 horizon
+	float g;    // nu_obs / nu_emit
+	vec3 sky;   // direction the escaped light arrives from
+	float entry; // distance along the view ray at which it first reaches the outer sphere of the field (0 when it starts inside)
+};
+
+// ---------------------------------------------------------------------------------------------
+// Static metric buffer (tools/alcubierre/MODEL.md section 13): a braced defender D has its own compact shift shape and
+// the shift is the composite b = b_A (1 - s f_D) + s f_D u, u the matched flow of section 13.1. Only a pixel whose view
+// ray meets the swept sphere of D (warp_buf_a.x > 0 and the capsule test) takes this path; every other pixel runs the
+// single-field tracer above unchanged. Positions are relative to the field-frame origin, as everywhere in this file.
+// ---------------------------------------------------------------------------------------------
+const float ALC_BUFFER_RAMP = 0.25;
+
+float alcShapeFor(float r, float radius)
+{
+	float inner = ALC_INNER * radius;
+	float outer = ALC_OUTER * radius;
+	if (r <= inner) {
+		return 1.0;
+	}
+	if (r >= outer) {
+		return 0.0;
+	}
+	float q = (r - inner) / (outer - inner);
+	return 1.0 - q * q * q * (10.0 + q * (-15.0 + 6.0 * q));
+}
+
+float alcShapeSlopeFor(float r, float radius)
+{
+	float inner = ALC_INNER * radius;
+	float outer = ALC_OUTER * radius;
+	if (r <= inner || r >= outer) {
+		return 0.0;
+	}
+	float q = (r - inner) / (outer - inner);
+	float complement = 1.0 - q;
+	return -30.0 * q * q * complement * complement / (outer - inner);
+}
+
+const int ALC_BUFFER_HISTORY = 32;
+const int ALC_BUFFER_FINE = 20;
+const int ALC_COMPOSITE_WALL_STEPS = 96;
+
+// The defender's history is sampled at ALC_BUFFER_HISTORY ages in two stretches of equal spacing (MODEL.md section 13.4): the
+// first ALC_BUFFER_FINE samples from age 0 to the split age warp_buf_t.x (where the matched flow changes) and the rest from there
+// to the oldest age warp_buf_a.w, which is the history window of the trace. The bracket is a division, not a search. k0 and w:
+// the sample before the clock t and the weight of the next. The two constants are the engine's kBufferHistory and kBufferFine
+// (alcubierre_metric.h, asserted in uniforms.cpp).
+void alcBufferBracket(float t, out int k0, out float w)
+{
+	float age = max(warp_clock.x - t, 0.0);
+	float split = warp_buf_t.x;
+	float fine = float(ALC_BUFFER_FINE - 1);
+	float f = age <= split ? age / max(split, 1.0e-6) * fine :
+		fine + (age - split) / max(warp_buf_a.w - split, 1.0e-6) * float(ALC_BUFFER_HISTORY - ALC_BUFFER_FINE);
+	f = clamp(f, 0.0, float(ALC_BUFFER_HISTORY - 1));
+	k0 = min(int(f), ALC_BUFFER_HISTORY - 2);
+	w = f - float(k0);
+}
+
+// Centre of the defender (xyz) and its matched flow (w, u = flow * heading, MODEL.md section 13.1) at bubble clock t.
+vec4 alcBufferState(float t)
+{
+	int k0;
+	float w;
+	alcBufferBracket(t, k0, w);
+	return mix(warp_buf_c[k0], warp_buf_c[k0 + 1], w);
+}
+
+vec3 alcBufferCentre(float t)
+{
+	return alcBufferState(t).xyz;
+}
+
+// s(t): the C2 turn-on from warp_buf_b.x and turn-off from warp_buf_b.y.
+float alcBufferStrength(float t)
+{
+	float on = alcSpeedFraction((t - warp_buf_b.x) / ALC_BUFFER_RAMP);
+	float off = alcSpeedFraction((t - warp_buf_b.y) / ALC_BUFFER_RAMP);
+	return warp_buf_a.z * on * (1.0 - off);
+}
+
+void alcDerivativesC(float t, vec3 x, vec3 p, out vec3 dx, out vec3 dp)
+{
+	vec3 heading = warp_heading.xyz;
+	float speed = alcBubbleSpeed(t);
+	vec3 centreA = heading * alcCenterOffset(t);
+	vec3 offsetA = x - centreA;
+	float rA = length(offsetA);
+	float fA = alcShape(rA);
+	vec3 shiftA = heading * (speed * fA);
+	vec4 stateD = alcBufferState(t);
+	vec3 offsetD = x - stateD.xyz;
+	float rD = length(offsetD);
+	float fD = alcShapeFor(rD, warp_buf_a.x);
+	float s = alcBufferStrength(t);
+	vec3 u = heading * stateD.w;
+	vec3 shift = shiftA * (1.0 - s * fD) + u * (s * fD);
+	dx = shift + p * (warp_heading.w / max(length(p), 1.0e-6));
+	dp = vec3(0.0);
+	if (rA > 1.0e-4) {
+		dp -= offsetA * (((1.0 - s * fD) * dot(heading, p) * speed * alcShapeSlope(rA)) / rA);
+	}
+	if (rD > 1.0e-4) {
+		dp -= offsetD * (s * alcShapeSlopeFor(rD, warp_buf_a.x) * dot(u - shiftA, p) / rD);
+	}
+}
+
+void alcStepC(inout float t, inout vec3 x, inout vec3 p, float h)
+{
+	vec3 k1x, k1p, k2x, k2p, k3x, k3p, k4x, k4p;
+	alcDerivativesC(t, x, p, k1x, k1p);
+	alcDerivativesC(t + 0.5 * h, x + k1x * (0.5 * h), p + k1p * (0.5 * h), k2x, k2p);
+	alcDerivativesC(t + 0.5 * h, x + k2x * (0.5 * h), p + k2p * (0.5 * h), k3x, k3p);
+	alcDerivativesC(t + h, x + k3x * h, p + k3p * h, k4x, k4p);
+	x += (k1x + 2.0 * k2x + 2.0 * k3x + k4x) * (h / 6.0);
+	p += (k1p + 2.0 * k2p + 2.0 * k3p + k4p) * (h / 6.0);
+	t += h;
+}
+
+// Distance to the wall shell of a field of the given radius at distance r from its centre: 0 inside the shell.
+float alcShellDistance(float r, float radius)
+{
+	float inner = ALC_INNER * radius;
+	float outer = ALC_OUTER * radius;
+	return r < inner ? inner - r : (r > outer ? r - outer : 0.0);
+}
+
+bool alcBufferMissesSweep(vec3 origin, vec3 direction, float rayLength)
+{
+	float radius = ALC_OUTER * warp_buf_a.x * 1.1 + warp_buf_b.z;
+	return alcRayMissesSweep(origin, direction, rayLength, warp_buf_c[0].xyz, warp_buf_c[ALC_BUFFER_HISTORY - 1].xyz, radius);
+}
+
+// The composite tracer: one generic loop over the union of the two supports. kind 4: the ray reached the defender's
+// hull sphere, which keeps the pixels it was drawn with (the hull image of a braced defender is not traced).
+AlcTrace alcTraceComposite(vec3 viewDirection, bool entryOnly)
+{
+	AlcTrace result;
+	result.kind = 0;
+	result.g = 1.0;
+	result.sky = viewDirection;
+	result.entry = 0.0;
+
+	float c = warp_heading.w;
+	float radiusA = warp_anchor.w;
+	float radiusD = warp_buf_a.x;
+	float hullRadius = warp_buf_a.y;
+	vec3 heading = warp_heading.xyz;
+	float tNow = warp_clock.x;
+	float tMin = tNow - warp_right.w;
+	float vMax = abs(warp_clock.w);
+	float widthA = radiusA * (ALC_OUTER - ALC_INNER);
+	float widthD = radiusD * (ALC_OUTER - ALC_INNER);
+	float floorStep = 0.01 * min(radiusA, radiusD) * ALC_OUTER / (c + vMax);
+
+	float t = tNow;
+	vec3 x = -warp_anchor.xyz;
+	vec3 p = -viewDirection;
+	bool touched = false;
+	bool wallDLast = false;
+	// A ray that is still inside a wall after ALC_COMPOSITE_WALL_STEPS steps through it is a horizon ray, as in the
+	// single-field tracer (96 wall steps a segment): it is classed at once and not stepped through the rest of the history.
+	int wallSteps = 0;
+	bool trapped = false;
+	// A camera inside the hull sphere (the pilot of the braced ship) sees through its own hull.
+	bool testHull = length(x - alcBufferCentre(tNow)) >= hullRadius;
+	for (int i = 0; i < 256; ++i) {
+		if (t <= tMin) {
+			break;
+		}
+		float s = alcBufferStrength(t);
+		vec4 stateD = alcBufferState(t);
+		float rA = length(x - heading * alcCenterOffset(t));
+		float rD = length(x - stateD.xyz);
+		float dA = alcShellDistance(rA, radiusA);
+		// Where the flow equals the attacker's shift the defender's wall has no gradient to bend a ray by.
+		float speedNow = alcBubbleSpeed(t);
+		bool wallD = s > 0.0 && abs(stateD.w - speedNow * alcShape(rA)) > 1.0e-3 * c;
+		wallDLast = wallD;
+		float dD = wallD ? alcShellDistance(rD, radiusD) : 1.0e30;
+		float dist = min(dA, dD);
+		bool inside = rA < ALC_OUTER * radiusA || (wallD && rD < ALC_OUTER * radiusD);
+		if (inside && !touched) {
+			touched = true;
+			result.entry = c * (tNow - t);
+			if (entryOnly) {
+				result.kind = 1;
+				return result;
+			}
+		}
+		if (testHull && s > 0.0 && rD < hullRadius) {
+			result.kind = 4;
+			return result;
+		}
+		if (testHull && s > 0.0 && rD < ALC_INNER * radiusD) {
+			dist = min(dist, abs(rD - hullRadius));
+		}
+		float dt;
+		if (dist > 0.0) {
+			dt = max(dist / (c + vMax), floorStep);
+		} else {
+			// The step follows the width of the wall the point is in (the narrower of the two where they overlap).
+			float width = dA <= 0.0 ? (dD <= 0.0 ? min(widthA, widthD) : widthA) : widthD;
+			dt = (warp_misc.y > 0.5 ? ALC_WALL_STEP_REDUCED : ALC_WALL_STEP) * width / (c + abs(speedNow));
+			if (++wallSteps > ALC_COMPOSITE_WALL_STEPS) {
+				trapped = true;
+				break;
+			}
+		}
+		dt = min(dt, t - tMin);
+		alcStepC(t, x, p, -dt);
+		if (!(dot(x, x) < 1.0e30) || !(dot(p, p) < 1.0e30)) {
+			result.kind = touched ? 1 : 0;
+			return result;
+		}
+	}
+	float sEnd = alcBufferStrength(t);
+	bool stillInside = trapped || length(x - heading * alcCenterOffset(t)) < ALC_OUTER * radiusA ||
+		(sEnd > 0.0 && wallDLast && length(x - alcBufferCentre(t)) < ALC_OUTER * radiusD);
+	vec3 travel = normalize(p);
+	result.kind = stillInside ? 3 : (touched ? 1 : 0);
+	result.g = 1.0 / max(length(p), 1.0e-4);
+	result.sky = -travel;
+	return result;
+}
+
+// True when the straight view ray passes through the hull sphere of the braced defender at its present position: the hull
+// is drawn there and keeps its pixels (a camera inside the sphere sees through it).
+bool alcRayMeetsBufferHull(vec3 origin, vec3 direction)
+{
+	if (alcBufferStrength(warp_clock.x) <= 0.0) {
+		return false;
+	}
+	vec3 toCentre = alcBufferCentre(warp_clock.x) - origin;
+	float along = dot(toCentre, direction);
+	float hullRadius = warp_buf_a.y;
+	return along > 0.0 && dot(toCentre, toCentre) - along * along < hullRadius * hullRadius && dot(toCentre, toCentre) >= hullRadius * hullRadius;
+}
+
+// entryOnly: stop at the first touch of the field, which is all the entry of a ray needs.
+AlcTrace alcTraceRaw(vec3 viewDirection, bool entryOnly)
+{
+	if (warp_buf_a.x > 0.0 && !entryOnly && alcRayMeetsBufferHull(-warp_anchor.xyz, viewDirection)) {
+		AlcTrace hull;
+		hull.kind = 4;
+		hull.g = 1.0;
+		hull.sky = viewDirection;
+		hull.entry = 0.0;
+		return hull;
+	}
+	vec3 origin = -warp_anchor.xyz;
+	vec3 segmentA = warp_heading.xyz * alcCenterOffset(warp_clock.x);
+	vec3 segmentB = warp_heading.xyz * alcCenterOffset(warp_clock.x - warp_right.w);
+	if (warp_buf_a.x > 0.0 && !alcBufferMissesSweep(origin, viewDirection, warp_heading.w * warp_right.w)) {
+		// A flow that moves the image by under half a pixel leaves the composite equal to the attacker's field away from the
+		// attacker's own wall: then only rays that meet that wall as well as the defender's ball are traced as a composite.
+		if (warp_buf_b.w < 0.5 || !alcRayMissesSweep(origin, viewDirection, warp_heading.w * warp_right.w, segmentA, segmentB, ALC_OUTER * warp_anchor.w)) {
+			return alcTraceComposite(viewDirection, entryOnly);
+		}
+	}
+	AlcTrace result;
+	result.kind = 0;
+	result.g = 1.0;
+	result.sky = viewDirection;
+	result.entry = 0.0;
+
+	float c = warp_heading.w;
+	float radius = warp_anchor.w;
+	float inner = ALC_INNER * radius;
+	float outer = ALC_OUTER * radius;
+	vec3 heading = warp_heading.xyz;
+	float history = warp_right.w;
+	float tNow = warp_clock.x;
+	float tMin = tNow - history;
+	float vMax = abs(warp_clock.w);
+
+	if (alcRayMissesSweep(origin, viewDirection, c * history, segmentA, segmentB, outer)) {
+		return result;
+	}
+
+	float t = tNow;
+	vec3 x = origin;
+	vec3 p = -viewDirection;
+	float startRadius = alcRelativeRadius(t, x);
+	int phase = startRadius >= outer ? 0 : (startRadius <= inner ? 2 : 1);
+	bool touched = false;
+	if (entryOnly && phase != 0) {
+		result.kind = 1;
+		return result;
+	}
+
+	for (int segment = 0; segment < 6; ++segment) {
+		if (phase == 0) {
+			vec3 travel = normalize(p);
+			float gap = alcRelativeRadius(t, x) - outer;
+			float tEnter = t;
+			bool found = gap <= 0.0;
+			if (!found) {
+				float floorStep = 0.01 * outer / (c + vMax);
+				float tau = t;
+				for (int i = 0; i < 160; ++i) {
+					if (tau <= tMin) {
+						break;
+					}
+					float next = max(tau - max(gap / (c + vMax), floorStep), tMin);
+					float gapNext = alcRelativeRadius(next, x - travel * (c * (t - next))) - outer;
+					if (!(gapNext < 1.0e30)) {
+						break;
+					}
+					if (gapNext <= 0.0) {
+						tEnter = alcExteriorCrossing(x, travel, t, tau, next, gap, gapNext, outer);
+						found = true;
+						break;
+					}
+					tau = next;
+					gap = gapNext;
+				}
+			}
+			if (!found) {
+				result.kind = touched ? 1 : 0;
+				result.g = 1.0 / max(length(p), 1.0e-4);
+				result.sky = -travel;
+				return result;
+			}
+			if (!touched) {
+				result.entry = c * (tNow - tEnter);
+				if (entryOnly) {
+					result.kind = 1;
+					return result;
+				}
+			}
+			x -= travel * (c * (t - tEnter));
+			t = tEnter;
+			phase = 1;
+			touched = true;
+		} else if (phase == 1) {
+			int side = 0;
+			for (int iteration = 0; iteration < 96; ++iteration) {
+				if (t <= tMin) {
+					break;
+				}
+				float h = -min((warp_misc.y > 0.5 ? ALC_WALL_STEP_REDUCED : ALC_WALL_STEP) * (outer - inner) / (c + abs(alcBubbleSpeed(t))), t - tMin);
+				float startRadius = alcRelativeRadius(t, x);
+				float tTrial = t;
+				vec3 xTrial = x;
+				vec3 pTrial = p;
+				alcStep(tTrial, xTrial, pTrial, h);
+				float r = alcRelativeRadius(tTrial, xTrial);
+				if (!(r < 1.0e30)) {
+					result.kind = 1;
+					result.g = 1.0;
+					result.sky = viewDirection;
+					return result;
+				}
+				if (r > inner && r < outer) {
+					t = tTrial;
+					x = xTrial;
+					p = pTrial;
+					continue;
+				}
+				side = r >= outer ? 1 : -1;
+				float target = side > 0 ? outer : inner;
+				float fraction = alcWallCrossing(t, x, p, h, startRadius, r, tTrial, xTrial, pTrial, target, float(side), outer - inner);
+				alcStep(t, x, p, h * fraction);
+				alcSettleOnSide(t, x, p, target, float(side), outer - inner);
+				break;
+			}
+			if (side == 0) {
+				result.kind = 3;
+				result.g = 1.0 / max(length(p), 1.0e-4);
+				result.sky = -normalize(p);
+				return result;
+			}
+			phase = side > 0 ? 0 : 2;
+		} else {
+			vec3 q = x - heading * alcCenterOffset(t);
+			vec3 travel = normalize(p);
+			float maxLength = (t - tMin) * c;
+			float along = dot(q, travel);
+			float discExit = along * along - (dot(q, q) - inner * inner);
+			float exitLength = along + sqrt(max(discExit, 0.0));
+			if (exitLength > maxLength) {
+				result.kind = 3;
+				result.g = 1.0 / max(length(p), 1.0e-4);
+				result.sky = -travel;
+				return result;
+			}
+			t -= exitLength / c;
+			x = heading * alcCenterOffset(t) + (q - travel * exitLength);
+			phase = 1;
+			touched = true;
+		}
+	}
+	result.kind = 3;
+	result.g = 1.0 / max(length(p), 1.0e-4);
+	result.sky = -normalize(p);
+	return result;
+}
+
+// A ray whose integration went non-finite is treated as one that escaped unbent: it reads the sky in its own direction
+// and carries no Doppler shift, rather than shading from a NaN.
+AlcTrace alcTrace(vec3 viewDirection, bool entryOnly)
+{
+	AlcTrace result = alcTraceRaw(viewDirection, entryOnly);
+	if (result.kind != 0 && !(result.g > 0.0 && result.g < 1.0e30 && dot(result.sky, result.sky) < 1.0e30 && result.entry < 1.0e30)) {
+		result.kind = 1;
+		result.g = 1.0;
+		result.sky = viewDirection;
+		result.entry = result.entry < 1.0e30 ? result.entry : 0.0;
+	}
+	return result;
+}

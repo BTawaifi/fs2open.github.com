@@ -911,10 +911,16 @@ void VulkanDrawManager::setDistMapOverride(vk::DescriptorImageInfo info)
 	m_distMapInfo = info;
 }
 
+void VulkanDrawManager::setEnvMapOverride(vk::DescriptorImageInfo info)
+{
+	m_envMapInfo = info;
+}
+
 void VulkanDrawManager::clearDistortionOverrides()
 {
 	m_sceneColorInfo = vk::DescriptorImageInfo();
 	m_distMapInfo    = vk::DescriptorImageInfo();
+	m_envMapInfo     = vk::DescriptorImageInfo();
 }
 
 void VulkanDrawManager::onResize()
@@ -953,8 +959,9 @@ void VulkanDrawManager::clearStates()
 	stateTracker->setDepthBias(0.0f, 0.0f);
 	stateTracker->setLineWidth(1.0f);
 
-	// Clear pending uniform bindings
+	// The next draw must bind its camera matrices again along with the other uniforms.
 	clearPendingUniformBindings();
+	gr_matrix_on_frame();
 
 	// NOTE: Do NOT call resetClip() here. OpenGL's gr_opengl_clear_states() does
 	// not reset the clip region, and callers (e.g. model_render_immediate) rely on
@@ -1385,9 +1392,16 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 		DescriptorWriter writer;
 		writer.reset(descManager->getDevice(), descManager->getFallbacks());
 
+		const bool modelWarp = config.shaderType == SDR_TYPE_MODEL &&
+			(config.shaderFlags & MODEL_SDR_FLAG_HULL_OPTICS) != 0;
+
 		// Bind pending UBOs for a given descriptor set
 		auto bindPendingUBOs = [&](DescriptorSetIndex targetSet) {
 			for (const auto& entry : VulkanDescriptorManager::getUniformBindings(targetSet)) {
+				// Keep the writer's dummy binding for variants which cannot use ModelWarp.
+				if (entry.blockType == uniform_block_type::ModelWarp && !modelWarp) {
+					continue;
+				}
 				vk::DescriptorBufferInfo bufInfo;
 				const auto& pending = m_pendingUniformBindings[static_cast<size_t>(entry.blockType)];
 				if (pending.valid) {
@@ -1417,6 +1431,10 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 		// whole buffer, so any non-zero dynamic offset would push offset+range past the end of it.
 		uint32_t materialDynOffsets[MATERIAL_DYNAMIC_OFFSET_COUNT] = {};
 		materialDynOffsets[MaterialDynamicSlot::ModelData] = dynOffsetOf(uniform_block_type::ModelData);
+		// The shared pipeline layout still reserves an offset; it stays zero for non-warp draws.
+		if (modelWarp) {
+			materialDynOffsets[MaterialDynamicSlot::ModelWarp] = dynOffsetOf(uniform_block_type::ModelWarp);
+		}
 
 		uint32_t perDrawDynOffsets[PERDRAW_DYNAMIC_OFFSET_COUNT] = {};
 		perDrawDynOffsets[PerDrawDynamicSlot::GenericData] = dynOffsetOf(uniform_block_type::GenericData);
@@ -1430,7 +1448,8 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 		// or its pool is reset, so subsequent draws just rebind the cached set.
 		auto* pp = getPostProcessor();
 		const bool shadowReady = (pp && pp->shadow().isInitialized());
-		if (m_globalSetDirty || !m_cachedGlobalSet || shadowReady != m_cachedGlobalHadShadow) {
+		if (m_globalSetDirty || !m_cachedGlobalSet || shadowReady != m_cachedGlobalHadShadow ||
+		    m_envMapInfo.imageView != m_cachedGlobalEnvView) {
 			m_cachedGlobalSet = descManager->allocateFrameSet(DescriptorSetIndex::Global);
 			Assert(m_cachedGlobalSet);
 			writer.writeSet(DescriptorSetIndex::Global, m_cachedGlobalSet);
@@ -1439,7 +1458,11 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 				writer.setImage(GlobalBinding::ShadowMap, pp->getShadowTextureInfo());
 				writer.setImage(GlobalBinding::ShadowMapRaw, pp->getShadowRawTextureInfo());
 			}
+			if (m_envMapInfo.imageView) {
+				writer.setImage(GlobalBinding::EnvMap, m_envMapInfo);
+			}
 			m_cachedGlobalHadShadow = shadowReady;
+			m_cachedGlobalEnvView = m_envMapInfo.imageView;
 			m_globalSetDirty = false;
 		}
 		vk::DescriptorSet globalSet = m_cachedGlobalSet;
@@ -1473,6 +1496,13 @@ bool VulkanDrawManager::applyMaterial(material* mat, primitive_type prim_type, v
 			// both live in the descriptor.
 			const auto& md = m_pendingUniformBindings[static_cast<size_t>(uniform_block_type::ModelData)];
 			const auto& dg = m_pendingUniformBindings[static_cast<size_t>(uniform_block_type::DecalGlobals)];
+			// Like ModelData, ModelWarp is dynamic: its offset travels in materialDynOffsets.
+			if (modelWarp) {
+				const auto& mw = m_pendingUniformBindings[static_cast<size_t>(uniform_block_type::ModelWarp)];
+				matInputs.uboHandle[2] = mw.bufferHandle.value();
+				matInputs.uboSize[2] = mw.size;
+				matInputs.uboValid[2] = mw.valid;
+			}
 			matInputs.uboHandle[0] = md.bufferHandle.value();
 			matInputs.uboOffset[0] = 0;
 			matInputs.uboSize[0] = md.size; matInputs.uboValid[0] = md.valid;

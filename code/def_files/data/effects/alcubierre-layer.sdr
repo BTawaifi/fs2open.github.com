@@ -1,0 +1,30 @@
+// Per-fragment layering of emitters that straddle the field of an Alcubierre bubble. The entry map holds, for each
+// pixel of the scene, the view depth at which the view ray first reaches the field
+// (x) and 1 in w where it does. A fragment beyond that depth is in the scene the lens bends; the rest is seen
+// unbent after it. Both draws of a straddler test the same texel with the same comparison, so every fragment is
+// drawn exactly once.
+
+#ifdef VULKAN
+layout(set = 1, binding = 6) uniform sampler2DArray alcEntryMap;
+#else
+uniform sampler2DArray alcEntryMap;
+#endif
+
+// code: 0 draw everything; 1 keep fragments beyond the entry (drawn before the lens); 2 keep the nearer ones (drawn
+// after it). Bit 2 (value 4) marks a render area whose window y axis points down.
+bool alcLayerRejects(int code, float width, float height)
+{
+	int mode = code & 3;
+	if (mode == 0) {
+		return false;
+	}
+	float v = gl_FragCoord.y / height;
+	if ((code & 4) != 0) {
+		v = 1.0 - v;
+	}
+	ivec2 size = textureSize(alcEntryMap, 0).xy;
+	ivec2 at = clamp(ivec2(vec2(gl_FragCoord.x / width, v) * vec2(size)), ivec2(0), size - 1);
+	vec4 texel = texelFetch(alcEntryMap, ivec3(at, 0), 0);
+	bool beyond = texel.w > 0.5 && (1.0 / gl_FragCoord.w) >= texel.x;
+	return mode == 1 ? !beyond : beyond;
+}

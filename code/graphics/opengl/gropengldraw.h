@@ -69,6 +69,8 @@ size_t opengl_get_scene_render_target_bytes();
 void gr_opengl_scene_texture_begin();
 void gr_opengl_scene_texture_end();
 void gr_opengl_copy_effect_texture();
+// The mip-mapped copy of the scene that this frame's warp bubbles read, or 0 when there is none.
+GLuint gr_opengl_get_lens_source_texture();
 
 void opengl_render_primitives(primitive_type prim_type,
 	vertex_layout* layout,

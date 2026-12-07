@@ -37,4 +37,8 @@ SDR_FLAG(MODEL_SDR_FLAG_THICK_OUTLINES, (1 << 16), true)
 // handles the ordinary bits.
 SDR_FLAG(MODEL_SDR_FLAG_RT_SHADOWS    , (1 << 17), true)
 
+// Compiled in only for the draws of a transiting Alcubierre hull. Genuine compile-time ifdef,
+// so the stock model program carries none of the hull lattice code.
+SDR_FLAG(MODEL_SDR_FLAG_HULL_OPTICS  , (1 << 18), false)
+
 #endif

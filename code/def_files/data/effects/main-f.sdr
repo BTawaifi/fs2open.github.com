@@ -11,6 +11,7 @@ precision highp sampler2DArrayShadow;
 #include "shadows.sdr" //! #include "shadows.sdr"
 #include "lighting.sdr" //! #include "lighting.sdr"
 #include "gamma.sdr" //! #include "gamma.sdr"
+#include "alcubierre-spectrum.sdr" //! #include "alcubierre-spectrum.sdr"
 #include "z-compress.sdr" //! #include "z-compress.sdr"
 
 #conditional_include +"LARGE_SHADER" "main_large.sdr"
@@ -98,6 +99,9 @@ uniform modelData {
 	int sMiscmapIndex;
 	float alphaMult;
 	int flags;
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	int warpActive;
+#endif
 
 #ifdef VULKAN
 	mat4 prevModelMatrix;
@@ -146,6 +150,10 @@ layout(location = 0) in VertexOutput {
 	float fogDist;
 	vec4 velocityCurClip;
 	vec4 velocityPrevClip;
+// Keep the stock model interface compatible with individual legacy shader overrides.
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	vec2 warpData;
+#endif
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -193,6 +201,9 @@ in VertexOutput {
 	vec4 position;
 	vec3 normal;
 	vec4 texCoord;
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	vec2 warpData;
+#endif
 
 #prereplace IF_FLAG_COMPILED MODEL_SDR_FLAG_SHADOWS
 	vec4 shadowUV[NUM_SHADOW_CASCADES];
@@ -539,7 +550,26 @@ void main()
 		#prereplace ENDIF_FLAG //MODEL_SDR_FLAG_LIGHT
 	#prereplace ENDIF_FLAG //MODEL_SDR_FLAG_DEFERRED
 
+	// Alcubierre hull image: Doppler-shift what the hull sends toward the camera (MODEL.md section 7),
+	// and drop fragments between lattice points that have no image.
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	if (vertIn.warpData.x > 0.0) {
+		if (vertIn.warpData.y < 0.5) {
+			discard;
+		}
+		baseColor.rgb = alcubierreSpectrum(baseColor.rgb, vertIn.warpData.x);
+		emissiveColor.rgb = alcubierreSpectrum(emissiveColor.rgb, vertIn.warpData.x);
+		specColor.rgb = alcubierreSpectrum(specColor.rgb, vertIn.warpData.x);
+	}
+#endif
+
 	fragOut0 = baseColor;
+#ifdef MODEL_SDR_FLAG_HULL_OPTICS
+	if (vertIn.warpData.x > 0.0 && baseColor.a >= 0.99) {
+		// Marks the pixel as a transiting hull for the bubble lensing pass, which reads the scene copy's alpha.
+		fragOut0.a = ALC_HULL_MARK;
+	}
+#endif
 
 #ifdef VULKAN
 	// Alpha selects whether this replaces the motion already there: faint transparent surfaces keep what's behind them.
