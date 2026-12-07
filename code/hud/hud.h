@@ -444,6 +444,15 @@ public:
 	void pageIn() override;
 };
 
+// The static metric buffer of the player's ship (MODEL.md section 13): state, demand against capacity, strength and the time
+// left of a cooldown or lockout. Drawn only for a ship class that has a buffer.
+class HudGaugeAlcubierreBuffer: public HudGauge
+{
+public:
+	HudGaugeAlcubierreBuffer();
+	void render(float frametime, bool config = false) override;
+};
+
 class HudGaugeLag: public HudGauge
 {
 	hud_frames Netlag_icon;

@@ -2953,6 +2953,98 @@ void HudGaugeKills::render(float /*frametime*/, bool config)
 	renderString(x + fl2i(text_value_offsets[0] * scale) - w, y + fl2i(text_value_offsets[1] * scale), num_kills_string, scale, config);
 }
 
+// Player settings for the metric buffer gauge: shown or hidden, and a shift from its table position as a fraction of the
+// gauge's base screen size (0 keeps the table position).
+static bool Alcubierre_buffer_gauge_shown = true;
+static float Alcubierre_buffer_gauge_shift_x = 0.0f;
+static float Alcubierre_buffer_gauge_shift_y = 0.0f;
+
+// coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
+static auto AlcubierreBufferGaugeOption __UNUSED = options::OptionBuilder<bool>("Game.AlcubierreBufferGauge",
+	std::pair<const char*, int>{"Metric Buffer Gauge", -1},
+	std::pair<const char*, int>{"Show the metric buffer gauge on the HUD when your ship has a metric buffer.", -1})
+	.category(std::make_pair("Game", 1824))
+	.level(options::ExpertLevel::Advanced)
+	.default_val(true)
+	.bind_to(&Alcubierre_buffer_gauge_shown)
+	.importance(39)
+	.flags({options::OptionFlags::AlcubierreInterface})
+	.finish();
+
+// coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
+static auto AlcubierreBufferGaugeXOption __UNUSED = options::OptionBuilder<float>("Game.AlcubierreBufferGaugeX",
+	std::pair<const char*, int>{"Metric Buffer Gauge Left/Right", -1},
+	std::pair<const char*, int>{"Moves the metric buffer gauge left (negative) or right (positive), as a fraction of the screen width.", -1})
+	.category(std::make_pair("Game", 1824))
+	.level(options::ExpertLevel::Advanced)
+	.range(-0.5f, 0.5f)
+	.default_val(0.0f)
+	.bind_to(&Alcubierre_buffer_gauge_shift_x)
+	.importance(38)
+	.flags({options::OptionFlags::AlcubierreInterface})
+	.finish();
+
+// coverity[GLOBAL_INIT_ORDER] -- safe; OptionBuilder::finish() uses Meyers singleton
+static auto AlcubierreBufferGaugeYOption __UNUSED = options::OptionBuilder<float>("Game.AlcubierreBufferGaugeY",
+	std::pair<const char*, int>{"Metric Buffer Gauge Up/Down", -1},
+	std::pair<const char*, int>{"Moves the metric buffer gauge up (negative) or down (positive), as a fraction of the screen height.", -1})
+	.category(std::make_pair("Game", 1824))
+	.level(options::ExpertLevel::Advanced)
+	.range(-0.2f, 0.9f)
+	.default_val(0.0f)
+	.bind_to(&Alcubierre_buffer_gauge_shift_y)
+	.importance(37)
+	.flags({options::OptionFlags::AlcubierreInterface})
+	.finish();
+
+HudGaugeAlcubierreBuffer::HudGaugeAlcubierreBuffer():
+HudGauge(HUD_OBJECT_ALCUBIERRE_BUFFER, HUD_AFTERBURNER_ENERGY, false, false, (VM_EXTERNAL | VM_DEAD_VIEW | VM_WARP_CHASE | VM_PADLOCK_ANY | VM_OTHER_SHIP), 255, 255, 255)
+{
+}
+
+void HudGaugeAlcubierreBuffer::render(float /*frametime*/, bool config)
+{
+	AlcubierreBufferHud info;
+	if (config || !Alcubierre_buffer_gauge_shown || Player_ship == nullptr || !shipfx_alcubierre_buffer_hud(Player_ship, info)) {
+		return;
+	}
+
+	char first[48];
+	char second[48];
+	second[0] = '\0';
+	switch (info.state) {
+	case AlcubierreBufferHudState::Braced:
+		setGaugeColor(HUD_C_BRIGHT, config);
+		snprintf(first, sizeof(first), "METRIC BUFFER  BRACED  S %.2f", info.strength);
+		snprintf(second, sizeof(second), "DEMAND %.0f / %.0f", info.demand, info.capacity);
+		break;
+	case AlcubierreBufferHudState::Cooldown:
+		setGaugeColor(HUD_C_DIM, config);
+		snprintf(first, sizeof(first), "METRIC BUFFER  COOLDOWN  %.1f s", info.time_left);
+		break;
+	case AlcubierreBufferHudState::Lockout:
+		setGaugeColor(HUD_C_DIM, config);
+		snprintf(first, sizeof(first), "METRIC BUFFER  LOCKOUT  %.1f s", info.time_left);
+		break;
+	case AlcubierreBufferHudState::Offline:
+		setGaugeColor(HUD_C_DIM, config);
+		snprintf(first, sizeof(first), "METRIC BUFFER  OFFLINE");
+		break;
+	default:
+		setGaugeColor(HUD_C_NORMAL, config);
+		snprintf(first, sizeof(first), "METRIC BUFFER  READY");
+		snprintf(second, sizeof(second), "CAPACITY %.0f", info.capacity);
+		break;
+	}
+
+	const int x = position[0] + fl2i(Alcubierre_buffer_gauge_shift_x * base_w);
+	const int y = position[1] + fl2i(Alcubierre_buffer_gauge_shift_y * base_h);
+	renderString(x, y, first, 1.0f, config);
+	if (second[0] != '\0') {
+		renderString(x, y + gr_get_font_height() + 1, second, 1.0f, config);
+	}
+}
+
 HudGaugeLag::HudGaugeLag():
 HudGauge(HUD_OBJECT_LAG, HUD_LAG_GAUGE, false, false, (VM_EXTERNAL | VM_DEAD_VIEW | VM_WARP_CHASE | VM_PADLOCK_ANY | VM_OTHER_SHIP), 255, 255, 255)
 {
