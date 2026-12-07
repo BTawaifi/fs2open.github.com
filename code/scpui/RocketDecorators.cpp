@@ -3,6 +3,8 @@
 #include <Rocket/Core/RenderInterface.h>
 #include <Rocket/Core/Vertex.h>
 
+#include <array>
+
 namespace scpui {
 namespace decorators {
 
@@ -161,8 +163,10 @@ void DecoratorCornerBorders::RenderElement(Rocket::Core::Element* element,
 	Rocket::Core::RenderInterface* render_interface = element->GetRenderInterface();
 
 	// Create space for vertices and indices for the corner borders
-	std::vector<Rocket::Core::Vertex> vertices;
-	std::vector<int> indices;
+	// Two line segments per corner, each with four vertices and six indices.
+	constexpr size_t segment_count = 8;
+	std::array<Rocket::Core::Vertex, segment_count * 4> vertices;
+	std::array<int, segment_count * 6> indices;
 
 	int vertex_count = 0;
 
@@ -197,19 +201,20 @@ void DecoratorCornerBorders::RenderElement(Rocket::Core::Element* element,
 			v4.colour = border_color;
 
 			// Add vertices
-			vertices.push_back(v1);
-			vertices.push_back(v2);
-			vertices.push_back(v3);
-			vertices.push_back(v4);
+			vertices[vertex_count + 0] = v1;
+			vertices[vertex_count + 1] = v2;
+			vertices[vertex_count + 2] = v3;
+			vertices[vertex_count + 3] = v4;
 
 			// Add indices for two triangles
-			indices.push_back(vertex_count);
-			indices.push_back(vertex_count + 1);
-			indices.push_back(vertex_count + 2);
+			const int index = (vertex_count / 4) * 6;
+			indices[index + 0] = vertex_count;
+			indices[index + 1] = vertex_count + 1;
+			indices[index + 2] = vertex_count + 2;
 
-			indices.push_back(vertex_count + 1);
-			indices.push_back(vertex_count + 3);
-			indices.push_back(vertex_count + 2);
+			indices[index + 3] = vertex_count + 1;
+			indices[index + 4] = vertex_count + 3;
+			indices[index + 5] = vertex_count + 2;
 
 			vertex_count += 4;
 		};

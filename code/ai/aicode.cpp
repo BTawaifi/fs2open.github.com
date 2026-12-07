@@ -2341,16 +2341,25 @@ void evaluate_object_as_nearest_objnum(eval_nearest_objnum *eno)
 					dist = dist * 0.5f;
 				}
 
-				num_attacking = num_enemies_attacking(OBJ_INDEX(eno->trial_objp));
-                
-                if (!sip->is_big_or_huge() && num_attacking < eno->max_attackers) {
-                    dist *= (float)(num_attacking + 2) / 2.0f;				//	prevents lots of ships from attacking same target
-                }
-				
-                if ((sip->is_big_or_huge()) || (num_attacking < eno->max_attackers)) {	
+				const bool big_or_huge = sip->is_big_or_huge();
+				const bool player_ship = eno->trial_objp->flags[Object::Object_Flags::Player_ship];
 
-					if (eno->trial_objp->flags[Object::Object_Flags::Player_ship]){
-						dist *= 1.0f + (NUM_SKILL_LEVELS - Game_skill_level - 1)/NUM_SKILL_LEVELS;	//	Favor attacking non-players based on skill level.
+				// Recounting scans all ships and their active large-ship turrets. Big and
+				// huge targets do not use that count. For other targets, the scoring
+				// multipliers cannot improve a nonnegative distance at a valid skill.
+				if (!big_or_huge && dist >= 0.0f && dist >= eno->nearest_dist
+					&& (!player_ship || (Game_skill_level >= 0 && Game_skill_level < NUM_SKILL_LEVELS))) {
+					return;
+				}
+				num_attacking = big_or_huge ? 0 : num_enemies_attacking(OBJ_INDEX(eno->trial_objp));
+
+				if (!big_or_huge && num_attacking < eno->max_attackers) {
+					dist *= (float)(num_attacking + 2) / 2.0f; // Prevent lots of ships from attacking the same target.
+				}
+
+				if (big_or_huge || num_attacking < eno->max_attackers) {
+					if (player_ship) {
+						dist *= 1.0f + (NUM_SKILL_LEVELS - Game_skill_level - 1)/NUM_SKILL_LEVELS; // Favor attacking non-players based on skill level.
 					}
 
 					if (dist < eno->nearest_dist) {

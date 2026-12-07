@@ -510,7 +510,10 @@ int script_state::RunCondition(int action_type, const std::any& local_condition_
 		}
 	}
 
-	ProcessAddedHooks();
+	// Only rebuild the active-action lookup when a callback queued new hooks.
+	if (!AddedHooks.empty()) {
+		ProcessAddedHooks();
+	}
 	return num;
 }
 

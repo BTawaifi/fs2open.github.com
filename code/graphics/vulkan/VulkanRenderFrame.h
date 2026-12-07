@@ -27,6 +27,7 @@ class VulkanRenderFrame {
 	bool waitForFinish(uint64_t timeoutNs = std::numeric_limits<uint64_t>::max());
 
 	SwapChainStatus acquireSwapchainImage(uint32_t& outImageIndex);
+	uint32_t lastAcquiredSwapchainImage() const { return m_swapChainIdx; }
 
 	void onFrameFinished(std::function<void()> finishFunc);
 

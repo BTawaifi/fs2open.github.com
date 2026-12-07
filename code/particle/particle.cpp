@@ -273,7 +273,8 @@ namespace particle
 		part->last_pos = prev_pos;
 		part->pos += (part->velocity * vel_scalar) * frametime;
 
-		const auto& curve_input = std::forward_as_tuple(*part, part_velocity * vel_scalar);
+		const float post_curve_velocity = part_velocity * vel_scalar;
+		const auto curve_input = std::tie(*part, post_curve_velocity);
 
 		if (Detail.lighting > 3 && source_effect.m_light_source) {
 			const auto& light_source = *source_effect.m_light_source;
@@ -408,8 +409,10 @@ namespace particle
 		}
 
 		//For anything apart from the velocity curve, "Post-Curves Velocity" is well defined. This is needed to facilitate complex but common particle scaling and appearance curves.
-		const auto& curve_input = std::forward_as_tuple(*part,
-			vm_vec_mag_quick(&part->velocity) * source_effect.m_lifetime_curves.get_output(ParticleEffect::ParticleLifetimeCurvesOutput::VELOCITY_MULT, std::forward_as_tuple(*part, vm_vec_mag_quick(&part->velocity))));
+		const float raw_velocity = vm_vec_mag_quick(&part->velocity);
+		const float post_curve_velocity = raw_velocity * source_effect.m_lifetime_curves.get_output(
+			ParticleEffect::ParticleLifetimeCurvesOutput::VELOCITY_MULT, std::tie(*part, raw_velocity));
+		const auto curve_input = std::tie(*part, post_curve_velocity);
 
 		// figure out which frame we should be using
 		int framenum;
