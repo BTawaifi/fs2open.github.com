@@ -100,19 +100,26 @@ ADE_INDEXER(l_ModelInstanceTextures, "number/string IndexOrTextureFilename", "Ar
 
 ADE_OBJ(l_ModelInstance, modelinstance_h, "model_instance", "Model instance handle");
 
-modelinstance_h::modelinstance_h(int pmi_id)
+static polymodel_instance* get_model_instance_if_in_range(int pmi_id)
 {
-	_pmi_id = pmi_id;
+	return pmi_id >= 0 && pmi_id < num_model_instances() ? model_get_instance(pmi_id) : nullptr;
 }
+
+modelinstance_h::modelinstance_h(int pmi_id)
+	: modelinstance_h(get_model_instance_if_in_range(pmi_id))
+{}
 modelinstance_h::modelinstance_h(polymodel_instance *pmi)
-	: _pmi_id(pmi ? pmi->id : -1)
+	: _pmi_id(pmi ? pmi->id : -1), _generation(pmi ? pmi->generation : 0)
 {}
-modelinstance_h::modelinstance_h()
-	: _pmi_id(-1)
-{}
+modelinstance_h::modelinstance_h() = default;
+
 polymodel_instance *modelinstance_h::Get() const
 {
-	return isValid() ? model_get_instance(_pmi_id) : nullptr;
+	if (_generation == 0)
+		return nullptr;
+
+	auto pmi = get_model_instance_if_in_range(_pmi_id);
+	return pmi && pmi->generation == _generation ? pmi : nullptr;
 }
 int modelinstance_h::GetID() const
 {
@@ -120,52 +127,66 @@ int modelinstance_h::GetID() const
 }
 polymodel *modelinstance_h::GetModel() const
 {
-	return isValid() ? model_get(model_get_instance(_pmi_id)->model_num) : nullptr;
+	auto pmi = Get();
+	return pmi ? model_get(pmi->model_num) : nullptr;
 }
 int modelinstance_h::GetModelID() const
 {
-	return isValid() ? model_get_instance(_pmi_id)->model_num : -1;
+	auto pmi = Get();
+	return pmi ? pmi->model_num : -1;
 }
 bool modelinstance_h::isValid() const
 {
-	return (_pmi_id >= 0) && (_pmi_id < num_model_instances()) && (model_get_instance(_pmi_id) != nullptr);
+	return Get() != nullptr;
 }
 
 
 ADE_OBJ(l_SubmodelInstance, submodelinstance_h, "submodel_instance", "Submodel instance handle");
 
 submodelinstance_h::submodelinstance_h(int pmi_id, int submodel_num)
-	: _pmi_id(pmi_id), _submodel_num(submodel_num)
+	: _model_instance(pmi_id), _submodel_num(submodel_num)
 {}
 submodelinstance_h::submodelinstance_h(polymodel_instance *pmi, int submodel_num)
-	: _pmi_id(pmi ? pmi->id : -1), _submodel_num(submodel_num)
+	: _model_instance(pmi), _submodel_num(submodel_num)
 {}
-submodelinstance_h::submodelinstance_h()
-	: _pmi_id(-1), _submodel_num(-1)
-{}
+submodelinstance_h::submodelinstance_h() = default;
+
 polymodel_instance *submodelinstance_h::GetModelInstance() const
 {
-	return isValid() ? model_get_instance(_pmi_id) : nullptr;
+	if (_submodel_num < 0)
+		return nullptr;
+
+	auto pmi = _model_instance.Get();
+	if (!pmi || pmi->model_num < 0 || !pmi->submodel)
+		return nullptr;
+
+	auto pm = model_get(pmi->model_num);
+	return pm && _submodel_num < pm->n_models ? pmi : nullptr;
 }
 int submodelinstance_h::GetModelInstanceID() const
 {
-	return isValid() ? _pmi_id : -1;
+	auto pmi = GetModelInstance();
+	return pmi ? pmi->id : -1;
 }
 submodel_instance *submodelinstance_h::Get() const
 {
-	return isValid() ? &model_get_instance(_pmi_id)->submodel[_submodel_num] : nullptr;
+	auto pmi = GetModelInstance();
+	return pmi ? &pmi->submodel[_submodel_num] : nullptr;
 }
 polymodel *submodelinstance_h::GetModel() const
 {
-	return isValid() ? model_get(model_get_instance(_pmi_id)->model_num) : nullptr;
+	auto pmi = GetModelInstance();
+	return pmi ? model_get(pmi->model_num) : nullptr;
 }
 int submodelinstance_h::GetModelID() const
 {
-	return isValid() ? model_get_instance(_pmi_id)->model_num : -1;
+	auto pmi = GetModelInstance();
+	return pmi ? pmi->model_num : -1;
 }
 bsp_info *submodelinstance_h::GetSubmodel() const
 {
-	return isValid() ? &model_get(model_get_instance(_pmi_id)->model_num)->submodel[_submodel_num] : nullptr;
+	auto pm = GetModel();
+	return pm ? &pm->submodel[_submodel_num] : nullptr;
 }
 int submodelinstance_h::GetSubmodelIndex() const
 {
@@ -173,17 +194,7 @@ int submodelinstance_h::GetSubmodelIndex() const
 }
 bool submodelinstance_h::isValid() const
 {
-	if (_pmi_id >= 0 && _submodel_num >= 0 && _pmi_id < num_model_instances())
-	{
-		auto pmi = model_get_instance(_pmi_id);
-		if (pmi != nullptr && pmi->model_num >= 0)
-		{
-			auto pm = model_get(pmi->model_num);
-			if (pm != nullptr && _submodel_num < pm->n_models)
-				return true;
-		}
-	}
-	return false;
+	return GetModelInstance() != nullptr;
 }
 
 
@@ -221,7 +232,11 @@ ADE_FUNC(getModel, l_ModelInstance, nullptr, "Returns the model used by this ins
 	if (!ade_get_args(L, "o", l_ModelInstance.GetPtr(&mih)))
 		return ade_set_error(L, "o", l_Model.Set(model_h()));
 
-	return ade_set_args(L, "o", l_Model.Set(model_h(mih->Get()->model_num)));
+	auto pmi = mih->Get();
+	if (!pmi)
+		return ade_set_error(L, "o", l_Model.Set(model_h()));
+
+	return ade_set_args(L, "o", l_Model.Set(model_h(pmi->model_num)));
 }
 
 ADE_FUNC(getObject, l_ModelInstance, nullptr, "Returns the object that this instance refers to", "object", "An object")
@@ -230,10 +245,11 @@ ADE_FUNC(getObject, l_ModelInstance, nullptr, "Returns the object that this inst
 	if (!ade_get_args(L, "o", l_ModelInstance.GetPtr(&mih)))
 		return ade_set_error(L, "o", l_Object.Set(object_h()));
 
-	if (mih->Get()->objnum < 0)
+	auto pmi = mih->Get();
+	if (!pmi || pmi->objnum < 0)
 		return ade_set_error(L, "o", l_Object.Set(object_h()));
 
-	return ade_set_object_with_breed(L, mih->Get()->objnum);
+	return ade_set_object_with_breed(L, pmi->objnum);
 }
 
 ADE_VIRTVAR(Textures, l_ModelInstance, "modelinstancetextures", "Gets model instance textures", "modelinstancetextures", "Model instance textures, or invalid modelinstancetextures handle if modelinstance handle is invalid")

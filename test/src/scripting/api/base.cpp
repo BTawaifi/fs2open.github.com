@@ -1,6 +1,7 @@
 
 #include "mod_table/mod_table.h"
 #include "scripting/ade_args.h"
+#include "scripting/api/objs/modelinstance.h"
 #include "scripting/api/objs/shipclass.h"
 #include "scripting/scripting_doc.h"
 
@@ -120,4 +121,88 @@ TEST_F(ScriptingSerializationTest, serializeNumber)
 TEST_F(ScriptingSerializationTest, serializeTable)
 {
 	this->EvalTestScript();
+}
+
+
+extern polymodel* Polygon_models[MAX_POLYGON_MODELS];
+
+namespace {
+struct ModelInstanceFixture {
+	int model_id;
+	int instance_id = -1;
+	std::unique_ptr<polymodel> model = std::make_unique<polymodel>();
+
+	static int findUnusedModelId()
+	{
+		int id = 0;
+		while (id < MAX_POLYGON_MODELS && Polygon_models[id])
+			++id;
+		return id;
+	}
+
+	explicit ModelInstanceFixture(int id) : model_id(id)
+	{
+		model->id = id;
+		model->n_models = 1;
+		model->submodel = make_shared<bsp_info[]>(1);
+		Polygon_models[id] = model.get();
+	}
+
+	~ModelInstanceFixture()
+	{
+		removeInstance();
+		Polygon_models[model_id] = nullptr;
+	}
+
+	void removeInstance()
+	{
+		if (instance_id >= 0)
+			model_delete_instance(instance_id);
+		instance_id = -1;
+	}
+};
+}
+
+TEST_F(ScriptingBaseTest, modelInstanceHandlesExpireWhenSlotIsReused)
+{
+	using namespace ::scripting;
+	using namespace ::scripting::api;
+
+	const int model_id = ModelInstanceFixture::findUnusedModelId();
+	ASSERT_LT(model_id, MAX_POLYGON_MODELS);
+	ModelInstanceFixture fixture(model_id);
+
+	// No owning game object: model instance handles must work for skybox/cockpit-style use too.
+	auto L = _state->GetLuaSession();
+	const int old_id = model_create_instance(-1, model_id);
+	fixture.instance_id = old_id;
+	ade_set_args(L, "o", l_ModelInstance.Set(modelinstance_h(old_id)));
+	lua_setglobal(L, "oldModelInstance");
+	ASSERT_EQ(0, luaL_dostring(L, R"lua(
+		oldSubmodelCollection = oldModelInstance.SubmodelInstances
+		oldSubmodelInstance = oldSubmodelCollection[1]
+		assert(oldModelInstance:isValid() and oldSubmodelInstance:isValid())
+		assert(oldModelInstance:getModel():isValid())
+	)lua")) << lua_tostring(L, -1);
+
+	fixture.removeInstance();
+	ASSERT_EQ(0, luaL_dostring(L, R"lua(
+		assert(not oldModelInstance:isValid() and not oldSubmodelInstance:isValid())
+	)lua")) << lua_tostring(L, -1);
+
+	fixture.instance_id = model_create_instance(-1, model_id);
+	ASSERT_EQ(old_id, fixture.instance_id);
+	ade_set_args(L, "o", l_ModelInstance.Set(modelinstance_h(model_get_instance(fixture.instance_id))));
+	lua_setglobal(L, "newModelInstance");
+	ASSERT_EQ(0, luaL_dostring(L, R"lua(
+		local replacement = newModelInstance.SubmodelInstances[1]
+		assert(newModelInstance:isValid() and replacement:isValid())
+		assert(not oldModelInstance:isValid() and not oldSubmodelInstance:isValid())
+		assert(not oldSubmodelCollection:isValid())
+		local model = oldModelInstance:getModel()
+		local object = oldModelInstance:getObject()
+		assert(model == nil or not model:isValid())
+		assert(object == nil or not object:isValid())
+		assert(oldModelInstance ~= newModelInstance and oldSubmodelInstance ~= replacement)
+	)lua")) << lua_tostring(L, -1);
 }

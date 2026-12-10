@@ -208,7 +208,9 @@ struct polymodel_instance
 
 	std::shared_ptr<model_texture_replace> texture_replace = nullptr;
 
-	int objnum;								// id of the object using this pmi, or -1 if no object (e.g. skybox) 
+	int objnum;								// id of the object using this pmi, or -1 if no object (e.g. skybox)
+
+	uint64_t generation = 0;	// lifetime identity; model_create_instance assigns a nonzero value
 };
 
 #define MAX_MODEL_SUBSYSTEMS		200				// used in ships.cpp (only place?) for local stack variable DTP; bumped to 200

@@ -9,8 +9,9 @@ namespace api {
 
 class modelinstance_h
 {
- protected:
-	int _pmi_id;
+ private:
+	int _pmi_id = -1;
+	uint64_t _generation = 0;
 
  public:
 	explicit modelinstance_h(int pmi_id);
@@ -30,9 +31,9 @@ DECLARE_ADE_OBJ(l_ModelInstance, modelinstance_h);
 
 class submodelinstance_h
 {
-protected:
-	int _pmi_id;
-	int _submodel_num;
+private:
+	modelinstance_h _model_instance;
+	int _submodel_num = -1;
 
 public:
 	explicit submodelinstance_h(int pmi_id, int submodel_num);

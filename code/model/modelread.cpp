@@ -70,6 +70,8 @@ int model_render_flags_size = sizeof(model_render_flags)/sizeof(flag_def_list);
 
 polymodel *Polygon_models[MAX_POLYGON_MODELS];
 SCP_vector<polymodel_instance*> Polygon_model_instances;
+// Keep advancing across mission resets: Lua can retain a handle after the instance table is cleared.
+static uint64_t Model_instance_generation = 0;
 
 SCP_vector<bsp_collision_tree> Bsp_collision_tree_list;
 
@@ -3819,6 +3821,7 @@ int model_create_instance(int objnum, int model_num)
 	}
 
 	auto pmi = new polymodel_instance;
+	pmi->generation = ++Model_instance_generation;
 	pmi->model_num = model_num;
 	pmi->objnum = objnum;
 
