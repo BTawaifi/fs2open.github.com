@@ -1153,7 +1153,50 @@ void shadows_render_all(fov_t fov, matrix *eye_orient, vec3d *eye_pos,
 			vm_vec_sub(&eye_rel, eye_pos, &debris_obj->pos);
 			vm_vec_rotate(&view_pos_local, &eye_rel, &debris_obj->orient);
 
-			shadow_render_list::add_model_draws(&shadow_list, pm, pmi, db->objnum, &debris_obj->pos, &debris_obj->orient, nullptr, -1, &view_pos_local);
+			const int submodel = db->submodel_num;
+			if (submodel < 0 || submodel >= pm->n_models) {
+				break;
+			}
+			auto& sm = pm->submodel[submodel];
+			if (sm.flags[Model::Submodel_flags::Is_thruster]
+				|| (pmi != nullptr && pmi->submodel[submodel].blown_off)
+				|| !model_render_check_detail_box(&view_pos_local, pm, submodel, 0)) {
+				break;
+			}
+
+			// Match the visible debris draw: only this part, at the debris object's transform.
+			auto& buffer = sm.buffer;
+			const bool skinned = (buffer.flags & VB_FLAG_SKINNED) != 0;
+			if (buffer.tex_buf.empty() || !shadow_list.start_model_batch(pm->n_models, skinned, false)) {
+				break;
+			}
+			shadow_list.clear_transforms();
+			shadow_list.push_transform(&debris_obj->pos, &debris_obj->orient);
+			shadow_list.add_submodel_to_batch(submodel);
+			if (skinned) {
+				// The shadow shader still reads its skin palette. Apply a single rigid
+				// bind-to-debris transform to every possible influence of this piece.
+				matrix4 from_bind;
+				vm_matrix4_x_matrix4(&from_bind, &shadow_list.get_transform(), &pm->skin_inverse_bind_transforms[submodel]);
+				shadow_list.add_skin_matrices(SCP_vector<matrix4>(pm->n_models, from_bind));
+			}
+			matrix4 identity;
+			vm_matrix4_set_identity(&identity);
+			for (size_t texi = 0; texi < buffer.tex_buf.size(); ++texi) {
+				auto& bucket = buffer.tex_buf[texi];
+				const auto& map = pm->maps[bucket.texture];
+				if (bucket.n_verts == 0 || map.is_transparent) {
+					continue;
+				}
+				const int replacement = pmi && pmi->texture_replace
+					? (*pmi->texture_replace)[bucket.texture * TM_NUM_TYPES + TM_BASE_TYPE] : -1;
+				if (replacement == REPLACE_WITH_INVISIBLE
+					|| (replacement < 0 && map.textures[TM_BASE_TYPE].GetTexture() < 0)) {
+					continue;
+				}
+				shadow_list.add_draw(&pm->vert_source, &buffer, texi, identity, SCALE_IDENTITY_VECTOR, nullptr);
+			}
+			shadow_list.pop_transform();
 			break;
 		}
 
