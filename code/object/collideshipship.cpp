@@ -354,9 +354,8 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 	if (valid_hit_occured) {
 		WarpEffect* warp_effect = nullptr;
 
-		// this is extremely confusing but mc.hit_point_world isn't actually in world coords
-		// everything above was calculated relative to the heavy's position
-		vec3d actual_world_hit_pos = mc.hit_point_world + heavy_obj->pos;
+		// Clip the winning contact in world space, not the last temporary model query.
+		const vec3d actual_world_hit_pos = ship_ship_hit_info->hit_pos + heavy_obj->pos;
 
 		if (heavy_shipp->flags[Ship::Ship_Flags::Depart_warp] && heavy_shipp->warpout_effect != nullptr)
 			warp_effect = heavy_shipp->warpout_effect.get();
