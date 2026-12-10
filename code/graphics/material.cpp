@@ -632,14 +632,20 @@ int model_material::get_center_alpha() const
 	return Center_alpha;
 }
 
-void model_material::set_thrust_scale(float scale)
+void model_material::set_thrust_scale(float scale, float bind_z)
 {
 	Thrust_scale = scale;
+	Thruster_bind_z = bind_z;
 }
 
 float model_material::get_thrust_scale() const
 {
 	return Thrust_scale;
+}
+
+float model_material::get_thruster_bind_z() const
+{
+	return Thruster_bind_z;
 }
 
 void model_material::set_team_color(const team_color &team_clr)
@@ -685,9 +691,10 @@ float model_material::get_animated_effect_time() const
 	return Animated_timer;
 }
 
-void model_material::set_batching(bool enabled)
+void model_material::set_batching(bool enabled, bool has_skinning)
 {
 	Batched = enabled;
+	Skinned = has_skinning;
 }
 
 bool model_material::is_batched() const
@@ -753,6 +760,11 @@ uint model_material::get_shader_flags() const
     if (!gr_is_capable(gr_capability::CAPABILITY_LARGE_SHADER)) {
         Shader_flags |= get_shader_runtime_early_flags();
     }
+
+	// The large shader must also compile distinct vertex input interfaces.
+	if (Skinned) {
+		Shader_flags |= MODEL_SDR_FLAG_SKINNING;
+	}
 
 	if (Shadow_casting) {
 		// Shadow map generation now uses a dedicated shader (SDR_TYPE_MODEL_SHADOW_MAP)

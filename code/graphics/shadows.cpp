@@ -1057,7 +1057,16 @@ void shadows_render_all(fov_t fov, matrix *eye_orient, vec3d *eye_pos,
 				break;
 			}
 		}
-		if ( cull ) continue;
+		if (cull) {
+			// The ordinary radius describes the bind model, not arbitrarily
+			// articulated render vertices. Keep GPU-skinned casters with live
+			// poses; the cascade clip planes will still reject their triangles.
+			const auto* pm = (objp->type == OBJ_SHIP || objp->type == OBJ_RAW_POF || objp->type == OBJ_PROP)
+				? object_get_model(objp) : nullptr;
+			if (!pm || !(pm->flags & PM_FLAG_SKINNED) || object_get_model_instance_num(objp) < 0) {
+				continue;
+			}
+		}
 
 		switch (objp->type) {
 		case OBJ_SHIP: {
@@ -1367,6 +1376,7 @@ void shadow_render_list::add_draw(const indexed_vertex_source* vert_src,
 	entry.model_matrix = model_matrix;
 	entry.scale = scale;
 	entry.transform_buffer_offset = _batchBuffer.get_buffer_offset();
+	entry.skin_matrix_base = (buffer->flags & VB_FLAG_SKINNED) != 0 ? _batchBuffer.get_skin_matrix_base() : 0;
 
 	entry.flags = 0;
 	entry.vert_src = vert_src;
@@ -1416,7 +1426,8 @@ void shadow_render_list::build_uniform_buffer()
 		graphics::uniforms::convert_shadow_material(element,
 		                                            queued_draw.model_matrix,
 		                                            queued_draw.scale,
-		                                            queued_draw.transform_buffer_offset);
+		                                            queued_draw.transform_buffer_offset,
+		                                            queued_draw.skin_matrix_base);
 
 		element->clip_equation = queued_draw.clip_equation;
 		element->use_clip_plane = queued_draw.has_clip_plane ? 1 : 0;
@@ -1481,8 +1492,18 @@ void shadow_render_list::add_model_draws(shadow_render_list* list,
 	matrix4 identity_4;
 	vm_matrix4_set_identity(&identity_4);
 
+	const bool skinned = (pm->flags & PM_FLAG_SKINNED) != 0;
+	// Both shadow backends require the transform buffer. At capacity skip only
+	// this caster rather than queueing an out-of-range draw.
+	if (!list->start_model_batch(pm->n_models, skinned, false)) {
+		list->pop_transform();
+		return;
+	}
+
 	{
-		list->start_model_batch(pm->n_models);
+		if (skinned) {
+			list->add_skin_matrices(model_build_skin_matrices(pm, pmi, list->get_transform(), scale_identity));
+		}
 
 		auto& detail_buffer = pm->detail_buffers[detail_level];
 		for (size_t j = 0; j < detail_buffer.tex_buf.size(); j++) {

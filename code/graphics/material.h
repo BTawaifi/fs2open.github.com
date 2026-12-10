@@ -195,6 +195,7 @@ class model_material : public material
 	bool Shadow_casting = false;
 	bool Shadow_receiving = false;
 	bool Batched = false;
+	bool Skinned = false;
 
 	bool Deferred = false;
 	bool HDR = false;
@@ -207,6 +208,7 @@ class model_material : public material
 	float Animated_timer = 0.0f;
 
 	float Thrust_scale = -1.0f;
+	float Thruster_bind_z = 0.0f;
 
 	bool Team_color_set = false;
 	team_color Tm_color;
@@ -244,8 +246,9 @@ public:
 	void set_center_alpha(int center_alpha);
 	int get_center_alpha() const;
 
-	void set_thrust_scale(float scale = -1.0f);
+	void set_thrust_scale(float scale = -1.0f, float bind_z = 0.0f);
 	float get_thrust_scale() const;
+	float get_thruster_bind_z() const;
 
 	void set_team_color(const team_color &Team_clr);
 	void set_team_color();
@@ -261,7 +264,7 @@ public:
 	float get_outline_thickness() const;
 	bool uses_thick_outlines() const;
 
-	void set_batching(bool enabled);
+	void set_batching(bool enabled, bool has_skinning = false);
 	bool is_batched() const;
 
 	uint get_shader_flags() const override;
