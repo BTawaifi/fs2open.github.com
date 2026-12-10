@@ -12,6 +12,7 @@
 
 #define MODEL_LIB
 
+#include <array>
 #include <cmath>
 
 #include "cmdline/cmdline.h"
@@ -1116,6 +1117,376 @@ float model_instance_collision_radius(const polymodel* pm, const polymodel_insta
 		radius = std::max(radius, vm_vec_mag(&center) + submodel.rad);
 	}
 	return radius;
+}
+
+namespace {
+
+constexpr int hull_overlap_max_triangles = 512;
+constexpr int hull_overlap_max_vertices = 2048;
+constexpr double hull_overlap_epsilon = 1.0e-5;
+
+struct HullPoint {
+	double x, y, z;
+	HullPoint operator-(const HullPoint& r) const { return {x - r.x, y - r.y, z - r.z}; }
+};
+
+double hull_dot(const HullPoint& a, const HullPoint& b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+HullPoint hull_cross(const HullPoint& a, const HullPoint& b)
+{
+	return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
+}
+bool hull_finite(const HullPoint& a) { return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z); }
+
+struct HullBounds {
+	HullPoint lo{}, hi{};
+	bool populated = false;
+	void add(const HullPoint& p) {
+		if (!populated) {
+			lo = hi = p;
+			populated = true;
+		} else {
+			lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+			hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+		}
+	}
+	bool overlaps(const HullBounds& r) const {
+		return lo.x <= r.hi.x + hull_overlap_epsilon && r.lo.x <= hi.x + hull_overlap_epsilon
+			&& lo.y <= r.hi.y + hull_overlap_epsilon && r.lo.y <= hi.y + hull_overlap_epsilon
+			&& lo.z <= r.hi.z + hull_overlap_epsilon && r.lo.z <= hi.z + hull_overlap_epsilon;
+	}
+};
+
+struct HullTriangle {
+	std::array<HullPoint, 3> v;
+	std::array<HullPoint, 3> edge;
+	HullPoint normal;
+	HullBounds bounds;
+};
+struct HullMesh {
+	SCP_vector<HullTriangle> triangles;
+	SCP_vector<HullPoint> shell_points;
+	HullBounds bounds;
+};
+
+int hull_joint_find(SCP_vector<int>& parents, int n)
+{
+	while (parents[n] != n) {
+		parents[n] = parents[parents[n]];
+		n = parents[n];
+	}
+	return n;
+}
+
+class HullEdgeTable {
+	// At most 3 distinct edges per triangle, table <= 50% full.
+	static constexpr size_t capacity = 4096;
+	static_assert(capacity >= 6*hull_overlap_max_triangles);
+	std::array<uint, capacity> entries;
+	size_t mask;
+public:
+	explicit HullEdgeTable(const size_t triangle_count) {
+		size_t slots = 8;
+		while (slots < 6*triangle_count) {
+			slots *= 2;
+		}
+		mask = slots - 1;
+		std::fill_n(entries.begin(), slots, 0u);
+	}
+	bool add(const int a, const int b) {
+		const uint key = static_cast<uint>(std::min(a,b)*hull_overlap_max_vertices + std::max(a,b) + 1);
+		const uint hash = key * 2654435761u;
+		size_t slot = (hash ^ (hash >> 16)) & mask;
+		while (entries[slot] != 0 && (entries[slot] >> 3) != key) {
+			slot = (slot + 1) & mask;
+		}
+		const uint state = entries[slot] & 7;
+		const uint direction = a < b ? 1u : 2u;
+		if (state >= 3) {
+			return false; // third incident triangle: non-manifold edge
+		}
+		// States: 1/2 = one direction, 3 = opposite pair, 4 = same-way pair.
+		entries[slot] = (key << 3) | (state == 0 ? direction : (state != direction ? 3u : 4u));
+		return true;
+	}
+	bool watertight() const {
+		for (size_t i = 0; i <= mask; ++i) {
+			if (entries[i] != 0 && (entries[i] & 7) != 3) {
+				return false;
+			}
+		}
+		return true;
+	}
+};
+
+const char* make_overlap_hull(HullMesh& out, const polymodel* pm, const polymodel_instance* instance, int index,
+	const matrix& object_orient, const vec3d& object_offset)
+{
+	if (!pm || !instance || !instance->submodel || index < 0 || index >= pm->n_models ||
+		!(pm->flags & PM_FLAG_SKIN_COLLISION) || instance->model_num != pm->id) {
+		return "not_authored_proxy";
+	}
+	const auto& sm = pm->submodel[index];
+	if (!sm.flags[Model::Submodel_flags::Collide_invisible] ||
+		sm.flags[Model::Submodel_flags::Nocollide_this_only] || sm.collision_tree_index < 0) {
+		return "not_authored_proxy";
+	}
+	int ancestor = index;
+	int remaining = pm->n_models;
+	while (ancestor >= 0) {
+		if (ancestor >= pm->n_models || remaining-- <= 0) {
+			return "invalid_hierarchy";
+		}
+		if (instance->submodel[ancestor].blown_off ||
+			pm->submodel[ancestor].flags[Model::Submodel_flags::No_collisions]) {
+			return "inactive_proxy";
+		}
+		ancestor = pm->submodel[ancestor].parent;
+	}
+
+	const auto* tree = model_get_bsp_collision_tree(sm.collision_tree_index);
+	if (!tree || !tree->leaf_list || !tree->point_list || !tree->vert_list || tree->n_verts < 4 || tree->n_leaves < 4) {
+		return "unsupported_mesh";
+	}
+	if (tree->n_verts > hull_overlap_max_vertices || tree->n_leaves > hull_overlap_max_triangles) {
+		return "budget_exceeded";
+	}
+
+	vec3d origin;
+	matrix orientation;
+	model_instance_local_to_global_point_orient(&origin, &orientation, &vmd_zero_vector, &vmd_identity_matrix,
+		pm, instance, index, &object_orient, &object_offset);
+	const auto& r = orientation.vec.rvec;
+	const auto& u = orientation.vec.uvec;
+	const auto& f = orientation.vec.fvec;
+	SCP_vector<HullPoint> points;
+	points.reserve(tree->n_verts);
+	SCP_vector<int> parents(tree->n_verts, -1);
+	for (int i = 0; i < tree->n_verts; ++i) {
+		const auto& v = tree->point_list[i].xyz;
+		const double x = v.x, y = v.y, z = v.z;
+		auto p = HullPoint{
+			origin.xyz.x + x*r.xyz.x + y*u.xyz.x + z*f.xyz.x,
+			origin.xyz.y + x*r.xyz.y + y*u.xyz.y + z*f.xyz.y,
+			origin.xyz.z + x*r.xyz.z + y*u.xyz.z + z*f.xyz.z,
+		};
+		if (!hull_finite(p)) {
+			return "invalid_pose_or_mesh";
+		}
+		points.push_back(p);
+	}
+
+	// Size the flat table from the capped number of possible triangles, not
+	// n_verts: a proxy can have unused DEFPOINTS. Main scan still validates
+	// inputs in the same order and returns its specific original error.
+	int triangle_budget = 0;
+	for (int i = 0; i < tree->n_leaves && triangle_budget < hull_overlap_max_triangles; ++i) {
+		triangle_budget += std::max(0, static_cast<int>(tree->leaf_list[i].num_verts) - 2);
+	}
+	const auto triangle_count = std::min(triangle_budget, hull_overlap_max_triangles);
+	HullEdgeTable edges(triangle_count);
+	out.triangles.reserve(triangle_count);
+	for (int i = 0; i < tree->n_leaves; ++i) {
+		const auto& leaf = tree->leaf_list[i];
+		if (leaf.num_verts < 3 || leaf.vert_start < 0) {
+			return "unsupported_mesh";
+		}
+		if (out.triangles.size() + leaf.num_verts - 2 > hull_overlap_max_triangles) {
+			return "budget_exceeded";
+		}
+		// BSP leaves are normally convex. Verify any polygon we will fan out:
+		// otherwise a concave or twisted face could invent solid triangles in a hole.
+		for (int j = 0; j < leaf.num_verts; ++j) {
+			if (tree->vert_list[leaf.vert_start+j].vertnum >= static_cast<uint>(tree->n_verts)) {
+				return "unsupported_mesh";
+			}
+		}
+		if (leaf.num_verts > 3) {
+			const auto vertex = [&](const int j) -> const HullPoint& {
+				return points[tree->vert_list[leaf.vert_start+j].vertnum];
+			};
+			const auto normal = hull_cross(vertex(1) - vertex(0), vertex(2) - vertex(0));
+			const double normal_length = std::sqrt(hull_dot(normal, normal));
+			if (normal_length <= 1.0e-20) {
+				return "unsupported_polygon";
+			}
+			for (int j = 0; j < leaf.num_verts; ++j) {
+				if (std::abs(hull_dot(vertex(j) - vertex(0), normal)) >
+					hull_overlap_epsilon*normal_length) {
+					return "unsupported_polygon";
+				}
+			}
+			for (int j = 0; j < leaf.num_verts; ++j) {
+				const auto edge = vertex((j+1)%leaf.num_verts) - vertex(j);
+				const auto inward = hull_cross(normal, edge);
+				const double tolerance = hull_overlap_epsilon*std::sqrt(hull_dot(inward, inward));
+				for (int k = 0; k < leaf.num_verts; ++k) {
+					if (hull_dot(vertex(k) - vertex(j), inward) < -tolerance) {
+						return "unsupported_polygon";
+					}
+				}
+			}
+		}
+		for (int j = 1; j + 1 < leaf.num_verts; ++j) {
+			std::array<uint, 3> indices = {
+				tree->vert_list[leaf.vert_start].vertnum, tree->vert_list[leaf.vert_start+j].vertnum,
+				tree->vert_list[leaf.vert_start+j+1].vertnum,
+			};
+			HullTriangle tri{};
+			for (int k = 0; k < 3; ++k) {
+				if (indices[k] >= static_cast<uint>(tree->n_verts)) {
+					return "unsupported_mesh";
+				}
+				tri.v[k] = points[indices[k]];
+				tri.bounds.add(tri.v[k]);
+				out.bounds.add(tri.v[k]);
+				if (parents[indices[k]] < 0) {
+					parents[indices[k]] = indices[k];
+				}
+			}
+			for (int k = 0; k < 3; ++k) {
+				const int a = static_cast<int>(indices[k]), b = static_cast<int>(indices[(k+1)%3]);
+				if (a == b) {
+					return "degenerate_triangle";
+				}
+				tri.edge[k] = points[b] - points[a];
+				if (!edges.add(a, b)) {
+					return "mesh_not_watertight";
+				}
+				const int pa = hull_joint_find(parents, a), pb = hull_joint_find(parents, b);
+				if (pa != pb) {
+					parents[pb] = pa;
+				}
+			}
+			tri.normal = hull_cross(tri.edge[0], tri.edge[1]);
+			const auto scale = std::max({hull_dot(tri.edge[0], tri.edge[0]), hull_dot(tri.edge[1], tri.edge[1]),
+				hull_dot(tri.edge[2], tri.edge[2])});
+			if (scale <= 0.0 || hull_dot(tri.normal, tri.normal) <= scale*scale*1.0e-20) {
+				return "degenerate_triangle";
+			}
+			out.triangles.push_back(tri);
+		}
+	}
+	if (!edges.watertight()) {
+		return "mesh_not_watertight";
+	}
+	SCP_vector<bool> seen(tree->n_verts, false);
+	for (int i = 0; i < tree->n_verts; ++i) {
+		if (parents[i] < 0) {
+			continue;
+		}
+		const int root = hull_joint_find(parents, i);
+		if (!seen[root]) {
+			seen[root] = true;
+			out.shell_points.push_back(points[i]);
+		}
+	}
+	return nullptr;
+}
+
+bool separate_hull_triangles(const HullTriangle& a, const HullTriangle& b, const HullPoint& axis)
+{
+	const double lsq = hull_dot(axis, axis);
+	if (lsq <= 1.0e-40) {
+		return false;
+	}
+	const auto tolerance = std::sqrt(lsq)*hull_overlap_epsilon;
+	double alo = 0.0, ahi = 0.0;
+	double blo = hull_dot(b.v[0] - a.v[0], axis), bhi = blo;
+	for (int i = 1; i < 3; ++i) {
+		const double aa = hull_dot(a.v[i] - a.v[0], axis);
+		const double bb = hull_dot(b.v[i] - a.v[0], axis);
+		alo = std::min(alo, aa);
+		ahi = std::max(ahi, aa);
+		blo = std::min(blo, bb);
+		bhi = std::max(bhi, bb);
+	}
+	return ahi + tolerance < blo || bhi + tolerance < alo;
+}
+
+bool overlap_hull_triangles(const HullTriangle& a, const HullTriangle& b)
+{
+	if (!a.bounds.overlaps(b.bounds) || separate_hull_triangles(a, b, a.normal) ||
+		separate_hull_triangles(a, b, b.normal)) {
+		return false;
+	}
+	for (const auto& ae : a.edge) {
+		// Coplanar triangles need in-plane edge normals in addition to the 3D SAT axes.
+		if (separate_hull_triangles(a, b, hull_cross(a.normal, ae))) {
+			return false;
+		}
+		for (const auto& be : b.edge) {
+			if (separate_hull_triangles(a, b, hull_cross(ae, be))) {
+				return false;
+			}
+		}
+	}
+	for (const auto& be : b.edge) {
+		if (separate_hull_triangles(a, b, hull_cross(b.normal, be))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool inside_overlap_hull(const HullPoint& p, const HullMesh& mesh)
+{
+	HullBounds point_bounds;
+	point_bounds.add(p);
+	if (!point_bounds.overlaps(mesh.bounds)) {
+		return false;
+	}
+	// Signed winding distinguishes a closed ring bore or oppositely wound internal
+	// cavity from its solid. Surface contact was already checked by triangle SAT.
+	double angle_sum = 0.0;
+	for (const auto& t : mesh.triangles) {
+		const auto a = t.v[0] - p, b = t.v[1] - p, c = t.v[2] - p;
+		const double la = std::sqrt(hull_dot(a, a)), lb = std::sqrt(hull_dot(b, b)), lc = std::sqrt(hull_dot(c, c));
+		angle_sum += 2.0*std::atan2(hull_dot(a, hull_cross(b, c)),
+			la*lb*lc + hull_dot(a, b)*lc + hull_dot(a, c)*lb + hull_dot(b, c)*la);
+	}
+	return std::abs(angle_sum) > 6.283185307179586;
+}
+
+} // namespace
+
+bool model_check_hull_mesh_overlap(const polymodel* pa, const polymodel_instance* ia, int sa,
+	const matrix& orient_a, const vec3d& pos_a, const polymodel* pb, const polymodel_instance* ib, int sb,
+	const matrix& orient_b, const vec3d& pos_b, const char*& unsupported)
+{
+	unsupported = nullptr;
+	if (ia && ia == ib && sa == sb) {
+		unsupported = "same_proxy";
+		return false;
+	}
+	HullMesh a, b;
+	unsupported = make_overlap_hull(a, pa, ia, sa, orient_a, vmd_zero_vector);
+	if (!unsupported) {
+		const vec3d relative_pos = pos_b - pos_a;
+		unsupported = make_overlap_hull(b, pb, ib, sb, orient_b, relative_pos);
+	}
+	if (unsupported || !a.bounds.overlaps(b.bounds)) {
+		return false;
+	}
+	for (const auto& at : a.triangles) {
+		for (const auto& bt : b.triangles) {
+			if (overlap_hull_triangles(at, bt)) {
+				return true;
+			}
+		}
+	}
+	// Without surface intersection, one sample per connected shell is enough
+	// to detect containment, including otherwise-disconnected shells.
+	for (const auto& p : a.shell_points) {
+		if (inside_overlap_hull(p, b)) {
+			return true;
+		}
+	}
+	for (const auto& p : b.shell_points) {
+		if (inside_overlap_hull(p, a)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 MONITOR(NumFVI)

@@ -1,6 +1,6 @@
 # FreeSpace Open POF skinning (23.02)
 
-Skinning lets vertices on an existing POF mesh follow several animated POF submodels at once. The model's normal submodel animation drives the bones. The SKIN format itself does not add an animation timeline, an importer, or a separate bone hierarchy.
+Skinning lets vertices on an existing POF mesh follow several animated POF submodels at once. The model's normal submodel animation drives the bones. The SKIN format itself does not add an animation timeline, an importer, or a separate bone hierarchy. The engine separately exposes the Lua collision-proxy query described below.
 
 ## Asset format
 
@@ -26,6 +26,16 @@ The loader discards all skin sections, rather than attaching partial data, if a 
 The main draw uses the current skin palette. Vulkan motion-vector draws can additionally use the previous palette to account for animation within the mesh, not just camera/object motion. Without previous pose data they use the current pose for the previous projection. Raster shadow maps use the current pose. Skinned models are excluded from Vulkan ray-tracing acceleration structures; do not expect ray-traced skinned shadows. If the per-frame transform buffer fills up, the main draw uses a rigid instance fallback; the shadow pass skips the affected caster rather than reading outside the buffer.
 
 Skinning does not deform collision triangles, shields, or hitboxes. Author rigid collision proxies as needed (for example, animated invisible submodels flagged for collision). The collision broad-phase radius can expand to cover those moving proxies; it does not track every rendered vertex.
+
+## Checking two posed collision meshes
+
+Lua exposes `submodel_instance:checkHullMeshOverlap(other)` for two distinct authored collision proxies, including two links of one model or links on different models. It compares the current transforms of the rigid BSP triangles, not the blended render mesh or a radius. Separation returns `false`; touching, surface intersection, or containment returns `true`. Unsupported inputs return `nil, reason`, not a miss.
+
+Use validated SKIN models with real `$collide_invisible` proxy submodels. Each proxy must have closed, consistently wound, shared-index geometry within the query limits (512 triangles and 2,048 points per proxy). Concave solids and holes are supported through triangulated or convex planar faces. Open or malformed geometry, non-convex individual polygon faces, disabled proxies and expired handles are rejected rather than approximated. The query is read-only and is not intended to run unbounded on every physics pair.
+
+For an artist-authored shape, use the [POF Tools skeletal authoring workflow](https://github.com/BTawaifi/pof-tools/blob/cee14a723afbe8a5bbfabb6ed04bc7fce6b338dc/SKELETAL_AUTHORING.md) to attach a triangulated mesh to a named bone in a SKIN POF. The supplied mesh stays rigid in bone-local space even where the visible skin bends.
+
+This does not simulate articulated bodies. Callers choose which pairs to query, including whether to skip adjacent joints. The API does not apply forces or damage, run a contact solver, or sweep between poses. Normal in-game ray and projectile collision still use the authored proxy faces; normal ship-to-ship physics retains its existing hull/core approximation.
 
 ## Renderer acceptance test
 

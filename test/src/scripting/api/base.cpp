@@ -206,3 +206,38 @@ TEST_F(ScriptingBaseTest, modelInstanceHandlesExpireWhenSlotIsReused)
 		assert(oldModelInstance ~= newModelInstance and oldSubmodelInstance ~= replacement)
 	)lua")) << lua_tostring(L, -1);
 }
+
+TEST_F(ScriptingBaseTest, checkHullMeshOverlapRejectsStaleAndOwnerlessHandles)
+{
+	using namespace ::scripting;
+	using namespace ::scripting::api;
+
+	const int model_id = ModelInstanceFixture::findUnusedModelId();
+	ASSERT_LT(model_id, MAX_POLYGON_MODELS);
+	ModelInstanceFixture fixture(model_id);
+	auto L = _state->GetLuaSession();
+	const int old_id = model_create_instance(-1, model_id);
+	fixture.instance_id = old_id;
+	ade_set_args(L, "o", l_ModelInstance.Set(modelinstance_h(old_id)));
+	lua_setglobal(L, "oldModelInstance");
+	ASSERT_EQ(0, luaL_dostring(L, R"lua(
+		oldSubmodelInstance = oldModelInstance.SubmodelInstances[1]
+		assert(oldSubmodelInstance:isValid())
+	)lua")) << lua_tostring(L, -1);
+
+	fixture.removeInstance();
+	fixture.instance_id = model_create_instance(-1, model_id);
+	ASSERT_EQ(old_id, fixture.instance_id);
+	ade_set_args(L, "o", l_ModelInstance.Set(modelinstance_h(fixture.instance_id)));
+	lua_setglobal(L, "newModelInstance");
+	ASSERT_EQ(0, luaL_dostring(L, R"lua(
+		local replacement = newModelInstance.SubmodelInstances[1]
+		assert(replacement:isValid())
+		local overlap, reason = oldSubmodelInstance:checkHullMeshOverlap(replacement)
+		assert(overlap == nil and reason == "invalid_handle")
+		overlap, reason = replacement:checkHullMeshOverlap(oldSubmodelInstance)
+		assert(overlap == nil and reason == "invalid_handle")
+		overlap, reason = replacement:checkHullMeshOverlap(replacement)
+		assert(overlap == nil and reason == "no_owner")
+	)lua")) << lua_tostring(L, -1);
+}
