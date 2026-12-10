@@ -182,6 +182,11 @@ void VulkanRaytracingManager::shutdown()
 
 	for (auto& frame : m_frameTlas) {
 		frame.tlas.reset();
+		for (auto& blas : frame.skinBlases) {
+			releaseSkinBlas(blas);
+		}
+		frame.skinBlases.clear();
+		releaseSkinBuffer(frame.skinScratch, frame.skinScratchMemory);
 		if (frame.tlasBuffer) {
 			m_device.destroyBuffer(frame.tlasBuffer);
 			frame.tlasBuffer = nullptr;

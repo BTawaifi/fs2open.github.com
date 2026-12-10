@@ -1310,6 +1310,14 @@ void interp_pack_vertex_buffers(polymodel *pm, int mn)
 	if ( !rval ) {
 		Error( LOCATION, "Unable to pack vertex buffer for '%s'\n", pm->filename );
 	}
+
+	if ((model->buffer.flags & VB_FLAG_SKINNED) && gr_is_capable(gr_capability::CAPABILITY_RAYTRACED_SHADOWS)) {
+		const auto& raster = *model->buffer.model_list;
+		model->rt_skin_vertices.reserve(raster.n_verts);
+		for (int i = 0; i < raster.n_verts; ++i) {
+			model->rt_skin_vertices.push_back({raster.vert[i].world, raster.source_vertices[i]});
+		}
+	}
 }
 
 void model_interp_set_buffer_layout(vertex_layout *layout, bool skinned)

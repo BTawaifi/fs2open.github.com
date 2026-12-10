@@ -7,8 +7,13 @@
 // the per-frame TLAS/scene-gather code in VulkanRaytracingTlas.cpp.
 
 #include "VulkanRaytracing.h"
+#include "VulkanBarrier.h"
+#include "VulkanDeletionQueue.h"
+#include "VulkanState.h"
 
 #include "model/model.h"
+
+#include <cmath>
 
 namespace graphics::vulkan {
 
@@ -156,6 +161,203 @@ bool VulkanRaytracingManager::buildBlas(BlasEntry& entry, int pm_id, int submode
 	entry.indexBufferGeneration = m_bufferManager->getBufferGeneration(pm->vert_source.Ibuffer_handle);
 
 	return true;
+}
+
+void VulkanRaytracingManager::releaseSkinBuffer(vk::Buffer& buffer, VulkanAllocation& allocation)
+{
+	if (buffer) {
+		m_device.destroyBuffer(buffer);
+		buffer = nullptr;
+	}
+	if (allocation.isValid()) {
+		m_memoryManager->freeAllocation(allocation);
+		allocation = VulkanAllocation{};
+	}
+}
+
+void VulkanRaytracingManager::releaseSkinBlas(SkinBlas& blas)
+{
+	blas.accel.reset();
+	releaseSkinBuffer(blas.storage, blas.storageMemory);
+	if (blas.vertexMemory.mappedPtr) {
+		m_memoryManager->unmapMemory(blas.vertexMemory);
+	}
+	releaseSkinBuffer(blas.vertices, blas.vertexMemory);
+	blas.storageCapacity = 0;
+	blas.vertexCapacity = 0;
+}
+
+vk::DeviceAddress VulkanRaytracingManager::buildSkinBlas(const polymodel& pm, const polymodel_instance* pmi,
+	int submodelNum, const matrix4* palette)
+{
+	const auto& sm = pm.submodel[submodelNum];
+	const auto& vertices = sm.rt_skin_vertices;
+	if (vertices.empty()) {
+		return 0;
+	}
+
+	const auto indices = m_bufferManager->getVkBuffer(pm.vert_source.Ibuffer_handle);
+	if (!indices) {
+		return 0;
+	}
+	const auto indexBase = m_device.getBufferAddress(vk::BufferDeviceAddressInfo{indices}) + pm.vert_source.Index_offset;
+	static_assert(sizeof(vec3d) == 3 * sizeof(float), "Vulkan RT skin positions must be tightly packed");
+
+	SCP_vector<vk::AccelerationStructureGeometryKHR> geometries;
+	SCP_vector<uint32_t> primitiveCounts;
+	SCP_vector<vk::AccelerationStructureBuildRangeInfoKHR> ranges;
+	for (const auto& bucket : sm.buffer.tex_buf) {
+		const int texture = bucket.texture;
+		if (bucket.n_verts < 3 || texture < 0 || pm.maps[texture].is_transparent) {
+			continue;
+		}
+		const int replacement = pmi && pmi->texture_replace
+			? (*pmi->texture_replace)[texture * TM_NUM_TYPES + TM_BASE_TYPE] : -1;
+		if (replacement == REPLACE_WITH_INVISIBLE ||
+			(replacement < 0 && pm.maps[texture].textures[TM_BASE_TYPE].GetTexture() < 0)) {
+			continue;
+		}
+		if (bucket.i_last >= vertices.size()) {
+			return 0;
+		}
+
+		vk::AccelerationStructureGeometryTrianglesDataKHR triangles;
+		triangles.vertexFormat = vk::Format::eR32G32B32Sfloat;
+		triangles.vertexStride = sizeof(vec3d);
+		triangles.maxVertex = static_cast<uint32_t>(bucket.i_last);
+		triangles.indexType = (bucket.flags & VB_FLAG_LARGE_INDEX) ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+		triangles.indexData.deviceAddress = indexBase + bucket.index_offset;
+
+		vk::AccelerationStructureGeometryKHR geometry;
+		geometry.geometryType = vk::GeometryTypeKHR::eTriangles;
+		geometry.geometry = triangles;
+		geometry.flags = vk::GeometryFlagBitsKHR::eOpaque;
+		geometries.push_back(geometry);
+
+		const auto primitives = static_cast<uint32_t>(bucket.n_verts / 3);
+		primitiveCounts.push_back(primitives);
+		ranges.emplace_back(primitives, 0, 0, 0);
+	}
+	if (geometries.empty()) {
+		return 0;
+	}
+
+	vk::AccelerationStructureBuildGeometryInfoKHR buildInfo;
+	buildInfo.type = vk::AccelerationStructureTypeKHR::eBottomLevel;
+	buildInfo.flags = vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild;
+	buildInfo.mode = vk::BuildAccelerationStructureModeKHR::eBuild;
+	buildInfo.geometryCount = static_cast<uint32_t>(geometries.size());
+	buildInfo.pGeometries = geometries.data();
+	const auto sizes = m_device.getAccelerationStructureBuildSizesKHR(
+		vk::AccelerationStructureBuildTypeKHR::eDevice, buildInfo, primitiveCounts);
+
+	// Once a slot's fence signals, no older frame can access its vertex or BLAS
+	// allocations. Within this frame, each picked entry is used once, even when
+	// several posed instances share the same source model/submodel.
+	auto& frame = m_frameTlas[currentFrameIndex()];
+	const auto slot = frame.skinBlasCount++;
+	if (slot == frame.skinBlases.size()) {
+		frame.skinBlases.emplace_back();
+	}
+	auto& blas = frame.skinBlases[slot];
+	const auto vertexBytes = static_cast<vk::DeviceSize>(vertices.size()) * sizeof(vec3d);
+	if (vertexBytes > blas.vertexCapacity || sizes.accelerationStructureSize > blas.storageCapacity) {
+		releaseSkinBlas(blas);
+		if (!createRawBuffer(vertexBytes, vk::BufferUsageFlagBits::eShaderDeviceAddress |
+				vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR, MemoryUsage::CpuToGpu,
+				blas.vertices, blas.vertexMemory) ||
+			!createRawBuffer(sizes.accelerationStructureSize, vk::BufferUsageFlagBits::eShaderDeviceAddress |
+				vk::BufferUsageFlagBits::eAccelerationStructureStorageKHR, MemoryUsage::GpuOnly,
+				blas.storage, blas.storageMemory) ||
+			!m_memoryManager->mapMemory(blas.vertexMemory)) {
+			releaseSkinBlas(blas);
+			return 0;
+		}
+
+		try {
+			blas.accel = m_device.createAccelerationStructureKHRUnique({{}, blas.storage, 0,
+				sizes.accelerationStructureSize, vk::AccelerationStructureTypeKHR::eBottomLevel});
+		} catch (const vk::SystemError& e) {
+			nprintf(("vulkan", "VulkanRaytracingManager: failed to allocate posed BLAS: %s\n", e.what()));
+			releaseSkinBlas(blas);
+			return 0;
+		}
+		blas.vertexCapacity = vertexBytes;
+		blas.storageCapacity = sizes.accelerationStructureSize;
+	}
+
+	// Earlier builds in this very command buffer may still need the old scratch
+	// allocation. Retire it through the normal deferred destruction queue.
+	const auto scratchBytes = sizes.buildScratchSize + m_scratchAlignment;
+	if (scratchBytes > frame.skinScratchCapacity) {
+		vk::Buffer scratch;
+		VulkanAllocation memory;
+		if (!createRawBuffer(scratchBytes, vk::BufferUsageFlagBits::eStorageBuffer |
+				vk::BufferUsageFlagBits::eShaderDeviceAddress, MemoryUsage::GpuOnly, scratch, memory)) {
+			return 0;
+		}
+		if (frame.skinScratch) {
+			getDeletionQueue()->queueBuffer(frame.skinScratch, frame.skinScratchMemory);
+		}
+		frame.skinScratch = scratch;
+		frame.skinScratchMemory = memory;
+		frame.skinScratchCapacity = scratchBytes;
+	}
+
+	// Reproduce skinning.sdr: positive influences, normalized sum, and the
+	// owner palette for unweighted vertices. Single submodel debris renders
+	// rigidly against the owner's inverse bind (not the live owner's pose).
+	const auto& fallback = palette ? palette[submodelNum] : pm.skin_inverse_bind_transforms[submodelNum];
+	auto* output = static_cast<vec3d*>(blas.vertexMemory.mappedPtr);
+	for (size_t i = 0; i < vertices.size(); ++i) {
+		const auto& vertex = vertices[i];
+		vec3d sum = vmd_zero_vector;
+		float weightSum = 0.0f;
+		if (palette && sm.skin_vertices && vertex.source < sm.skin_vertex_count) {
+			const auto& influences = sm.skin_vertices[vertex.source];
+			for (size_t j = 0; j < 4; ++j) {
+				const auto weight = influences.weights[j];
+				if (weight > 0.0f) {
+					vec3d posed;
+					vm_vec_transform(&posed, &vertex.position, &palette[influences.bone_indices[j]]);
+					vm_vec_scale_add2(&sum, &posed, weight);
+					weightSum += weight;
+				}
+			}
+		}
+		if (weightSum > 0.0f) {
+			vm_vec_copy_scale(&output[i], &sum, 1.0f / weightSum);
+		} else {
+			vm_vec_transform(&output[i], &vertex.position, &fallback);
+		}
+		if (!std::isfinite(output[i].xyz.x) || !std::isfinite(output[i].xyz.y) || !std::isfinite(output[i].xyz.z)) {
+			return 0;
+		}
+	}
+	// Flushed host writes become visible at queue submission, before the build.
+	m_memoryManager->flushMemory(blas.vertexMemory, 0, vertexBytes);
+
+	const auto vertexAddress = m_device.getBufferAddress(vk::BufferDeviceAddressInfo{blas.vertices});
+	for (auto& geometry : geometries) {
+		geometry.geometry.triangles.vertexData.deviceAddress = vertexAddress;
+	}
+	const auto rawScratchAddress = m_device.getBufferAddress(vk::BufferDeviceAddressInfo{frame.skinScratch});
+	buildInfo.scratchData.deviceAddress = alignUp(rawScratchAddress, m_scratchAlignment);
+	buildInfo.dstAccelerationStructure = blas.accel.get();
+	const auto* buildRanges = ranges.data();
+
+	auto cmd = getStateTracker()->getCommandBuffer();
+	cmd.buildAccelerationStructuresKHR(1, &buildInfo, &buildRanges);
+
+	// Scratch is reused by this slot's next BLAS build. The TLAS build
+	// must also see all earlier BLAS writes before reading their addresses.
+	cmdMemoryBarrier(cmd,
+		vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+		vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+		vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+		vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eAccelerationStructureWriteKHR);
+
+	return m_device.getAccelerationStructureAddressKHR(vk::AccelerationStructureDeviceAddressInfoKHR{blas.accel.get()});
 }
 
 const VulkanRaytracingManager::BlasEntry* VulkanRaytracingManager::getOrBuildBlasEntry(int pm_id, int submodel_num)

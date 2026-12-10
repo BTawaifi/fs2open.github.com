@@ -85,12 +85,57 @@ void VulkanRaytracingManager::addSingleSubmodelInstance(SCP_vector<vk::Accelerat
 		return;
 	}
 
+	if (pm->flags & PM_FLAG_SKINNED) {
+		// The non-batched single-submodel raster path (debris) removes the bind
+		// offset of its owner and uses the object's transform, not a skin pose.
+		if (const auto address = buildSkinBlas(*pm, pmi, submodel_num, nullptr)) {
+			pushInstance(instances, address, orient, pos, mask);
+		}
+		return;
+	}
+
 	const BlasEntry* entry = getOrBuildBlasEntry(pm->id, submodel_num);
 	if (entry == nullptr) {
 		return;
 	}
 
 	pushInstance(instances, entry->address, orient, pos, mask);
+}
+
+void VulkanRaytracingManager::walkModel(SCP_vector<vk::AccelerationStructureInstanceKHR>& instances,
+	const polymodel* pm, const polymodel_instance* pmi, const matrix& orient, const vec3d& pos,
+	SubmodelWalkOptions options)
+{
+	transform_stack stack;
+	stack.push(&pos, &orient);
+	SCP_vector<matrix4> palette;
+	if (pm->flags & PM_FLAG_SKINNED) {
+		matrix4 identity;
+		vm_matrix4_set_identity(&identity);
+		const vec3d unitScale{{{1.f, 1.f, 1.f}}};
+		palette = model_build_skin_matrices(pm, pmi, identity, unitScale);
+		options.skinPalette = palette.data();
+		options.skinRootOrient = &orient;
+		options.skinRootPos = &pos;
+	}
+	int detail = 0;
+	// Follow cascade LOD selection for ordinary skinned world ships only.
+	// Leave the legacy RT policy for rigid casters and special views unchanged.
+	if ((pm->flags & PM_FLAG_SKINNED) && pm->n_detail_levels > 1
+		&& !options.skipDetailBoxCheck && pmi != nullptr
+		&& pmi->objnum >= 0 && pmi->objnum <= Highest_object_index) {
+		const auto& owner = Objects[pmi->objnum];
+		if (&owner != Viewer_obj && owner.type == OBJ_SHIP
+			&& owner.instance >= 0 && owner.instance < MAX_SHIPS
+			&& Ships[owner.instance].objnum == pmi->objnum
+			&& Ships[owner.instance].model_instance_num == pmi->id) {
+			// The common LOD selector expects unre-based world coordinates.
+			const auto depth = model_render_determine_depth(pmi->objnum, pm->id,
+				&owner.orient, &owner.pos, -1, &Eye_position);
+			detail = model_render_determine_detail(depth, pm->id, -1);
+		}
+	}
+	walkSubmodelTree(instances, stack, pm, pmi, pm->detail[detail], options);
 }
 
 void VulkanRaytracingManager::walkSubmodelTree(SCP_vector<vk::AccelerationStructureInstanceKHR>& instances,
@@ -151,8 +196,11 @@ void VulkanRaytracingManager::walkSubmodelTree(SCP_vector<vk::AccelerationStruct
 		return;
 	}
 
-	const BlasEntry* entry = getOrBuildBlasEntry(pm->id, submodel_num);
-	if (entry != nullptr) {
+	if (options.skinPalette) {
+		if (const auto address = buildSkinBlas(*pm, pmi, submodel_num, options.skinPalette)) {
+			pushInstance(instances, address, *options.skinRootOrient, *options.skinRootPos, options.mask);
+		}
+	} else if (const BlasEntry* entry = getOrBuildBlasEntry(pm->id, submodel_num)) {
 		pushInstance(instances, entry->address, world_orient, world_pos, options.mask);
 	}
 
@@ -202,9 +250,7 @@ void VulkanRaytracingManager::gatherShadowCasterInstances(SCP_vector<vk::Acceler
 			uint8_t instanceMask = (objp == Viewer_obj) ? TLAS_MASK_VIEWER_HULL : TLAS_MASK_ALL;
 
 			vec3d rel_pos = shadow_rt_relative(objp->pos);
-			transform_stack stack;
-			stack.push(&rel_pos, &objp->orient);
-			walkSubmodelTree(instances, stack, pm, pmi, pm->detail[0], {instanceMask});
+			walkModel(instances, pm, pmi, objp->orient, rel_pos, {instanceMask});
 			break;
 		}
 		case OBJ_ASTEROID: {
@@ -217,9 +263,7 @@ void VulkanRaytracingManager::gatherShadowCasterInstances(SCP_vector<vk::Acceler
 
 			// Asteroids have no polymodel_instance -- no submodel animation.
 			vec3d rel_pos = shadow_rt_relative(objp->pos);
-			transform_stack stack;
-			stack.push(&rel_pos, &objp->orient);
-			walkSubmodelTree(instances, stack, pm, nullptr, pm->detail[0]);
+			walkModel(instances, pm, nullptr, objp->orient, rel_pos);
 			break;
 		}
 		case OBJ_DEBRIS: {
@@ -255,9 +299,7 @@ void VulkanRaytracingManager::gatherShadowCasterInstances(SCP_vector<vk::Acceler
 			polymodel_instance* pmi = instance_num < 0 ? nullptr : model_get_instance(instance_num);
 
 			vec3d rel_pos = shadow_rt_relative(objp->pos);
-			transform_stack stack;
-			stack.push(&rel_pos, &objp->orient);
-			walkSubmodelTree(instances, stack, pm, pmi, pm->detail[0]);
+			walkModel(instances, pm, pmi, objp->orient, rel_pos);
 			break;
 		}
 		default:
@@ -293,9 +335,7 @@ void VulkanRaytracingManager::gatherCockpitShadowCasterInstance(SCP_vector<vk::A
 	vec3d cockpit_world_pos = shadow_rt_relative(objp->pos);
 	vm_vec_add2(&cockpit_world_pos, &cockpit_render_offset);
 
-	transform_stack stack;
-	stack.push(&cockpit_world_pos, &objp->orient);
-	walkSubmodelTree(instances, stack, cockpit_pm, cockpit_pmi, cockpit_pm->detail[0], {TLAS_MASK_ALL, /* skipDetailBoxCheck */ true});
+	walkModel(instances, cockpit_pm, cockpit_pmi, objp->orient, cockpit_world_pos, {TLAS_MASK_ALL, /* skipDetailBoxCheck */ true});
 }
 
 bool VulkanRaytracingManager::ensureInstanceCapacity(FrameTlasResources& frame, vk::DeviceSize requiredBytes)
@@ -435,6 +475,8 @@ void VulkanRaytracingManager::buildTlas()
 	// FrameTlasResources' declaration for why a single shared set would race
 	// across overlapping in-flight frames).
 	FrameTlasResources& frame = m_frameTlas[currentFrameIndex()];
+	frame.hasCurrentTlas = false;
+	frame.skinBlasCount = 0;
 
 	// Rebase the whole TLAS onto the camera so every coordinate near the viewer stays small;
 	// float32 has ~1 mm steps at 10 km, which made cockpit-scale shadows shimmer far from the
@@ -446,7 +488,7 @@ void VulkanRaytracingManager::buildTlas()
 	gatherCockpitShadowCasterInstance(instances);
 
 	if (instances.empty()) {
-		return; // keep whatever TLAS (if any) was built last time this slot was used
+		return; // Bind the permanent empty TLAS, not the previous occupants of this slot.
 	}
 
 	vk::DeviceSize requiredInstanceBytes = sizeof(vk::AccelerationStructureInstanceKHR) * instances.size();
@@ -496,6 +538,7 @@ void VulkanRaytracingManager::buildTlas()
 	// buildBlas()'s load-time waitIdle() path would.
 	vk::CommandBuffer cmd = getStateTracker()->getCommandBuffer();
 	cmd.buildAccelerationStructuresKHR(1, &buildInfo, &pRange);
+	frame.hasCurrentTlas = true;
 
 	// Acceleration structure write -> future shader reads (the fragment shaders
 	// that ray-query against the TLAS via GlobalBinding::Tlas).

@@ -194,6 +194,11 @@ void VulkanRenderer::setupFrame()
 
 	Assertion(m_descriptorManager, "Vulkan DescriptorManager not initialized in setupFrame!");
 	m_descriptorManager->beginFrame();
+	if (m_raytracingManager && m_raytracingManager->isEnabled()) {
+		// Draws recorded before this frame's scene build (or screens without
+		// one) must not bind the previous slot's live geometry.
+		m_descriptorManager->setCurrentShadowTlas(m_raytracingManager->getFallbackTlas());
+	}
 
 	Assertion(m_stateTracker, "Vulkan StateTracker not initialized in setupFrame!");
 	m_stateTracker->beginFrame(m_currentCommandBuffer);

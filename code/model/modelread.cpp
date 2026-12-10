@@ -1196,8 +1196,10 @@ void create_vertex_buffer(polymodel *pm, const model_read_deferred_tasks& deferr
 	// now actually fill the buffer with our info ...
 	for (i = 0; i < pm->n_models; i++) {
 		interp_pack_vertex_buffers(pm, i);
-		pm->submodel[i].skin_vertices.reset();
-		pm->submodel[i].skin_vertex_count = 0;
+		if (pm->submodel[i].rt_skin_vertices.empty()) {
+			pm->submodel[i].skin_vertices.reset();
+			pm->submodel[i].skin_vertex_count = 0;
+		}
 
 		// release temporary memory
 		if (Model_load_clear_CPU_buffers)

@@ -13,6 +13,7 @@ class polymodel;
 struct polymodel_instance;
 class transform_stack;
 struct matrix;
+struct matrix4;
 struct vec3d;
 
 namespace graphics::vulkan {
@@ -29,6 +30,10 @@ struct SubmodelWalkOptions {
 	// the cockpit model (its rasterized checks use a cockpit-relative eye position).
 	// Cockpit models are small and sit against the camera, so they skip the gate.
 	bool skipDetailBoxCheck = false;
+	// Weighted vertices are already in model space, not owner-submodel space.
+	const matrix4* skinPalette = nullptr;
+	const matrix* skinRootOrient = nullptr;
+	const vec3d* skinRootPos = nullptr;
 };
 
 /**
@@ -139,13 +144,13 @@ public:
 
 	/**
 	 * @brief The TLAS to bind into the Global descriptor set this frame:
-	 * the current frame slot's real TLAS if one has been built, otherwise the
+	 * the current frame slot's real TLAS if one has been built this frame, otherwise the
 	 * fallback. Uses the same frame slot buildTlas() just wrote/will write this
 	 * frame (see currentFrameIndex()).
 	 */
 	vk::AccelerationStructureKHR getTlasForShaderBinding() const {
 		const FrameTlasResources& frame = m_frameTlas[currentFrameIndex()];
-		return frame.tlas ? frame.tlas.get() : getFallbackTlas();
+		return isTlasBuiltThisFrame() && frame.hasCurrentTlas && frame.tlas ? frame.tlas.get() : getFallbackTlas();
 	}
 
 private:
@@ -227,6 +232,9 @@ private:
 	// the rasterized cockpit shadow pass (shadows_cockpit_casts_shadow()).
 	void gatherCockpitShadowCasterInstance(SCP_vector<vk::AccelerationStructureInstanceKHR>& instances);
 
+	void walkModel(SCP_vector<vk::AccelerationStructureInstanceKHR>& instances,
+		const polymodel* pm, const polymodel_instance* pmi,
+		const matrix& orient, const vec3d& pos, SubmodelWalkOptions options = {});
 	void walkSubmodelTree(SCP_vector<vk::AccelerationStructureInstanceKHR>& instances,
 		transform_stack& stack,
 		const polymodel* pm,
@@ -253,7 +261,23 @@ private:
 	// per-frame-slot fence wait (see VulkanRenderFrame::waitForFinish(), called
 	// from acquireNextSwapChainImage() before this slot is reused) to guarantee
 	// a slot's previous occupant has finished on the GPU before it's rewritten.
+	struct SkinBlas {
+		vk::UniqueAccelerationStructureKHR accel;
+		vk::Buffer storage;
+		VulkanAllocation storageMemory;
+		vk::DeviceSize storageCapacity = 0;
+		vk::Buffer vertices;
+		VulkanAllocation vertexMemory;
+		vk::DeviceSize vertexCapacity = 0;
+	};
 	struct FrameTlasResources {
+		SCP_vector<SkinBlas> skinBlases;
+		size_t skinBlasCount = 0;
+		vk::Buffer skinScratch;
+		VulkanAllocation skinScratchMemory;
+		vk::DeviceSize skinScratchCapacity = 0;
+		bool hasCurrentTlas = false;
+
 		vk::Buffer instanceBuffer;
 		VulkanAllocation instanceAllocation;
 		void* instanceMapped = nullptr;
@@ -268,6 +292,11 @@ private:
 		VulkanAllocation tlasScratchAllocation;
 		vk::DeviceSize tlasScratchCapacity = 0;
 	};
+
+	vk::DeviceAddress buildSkinBlas(const polymodel& pm, const polymodel_instance* pmi,
+		int submodelNum, const matrix4* palette);
+	void releaseSkinBlas(SkinBlas& blas);
+	void releaseSkinBuffer(vk::Buffer& buffer, VulkanAllocation& allocation);
 
 	// Grow-only: (re)allocates the buffer if `requiredBytes` exceeds current
 	// capacity. Returns false on allocation failure. A regrow stalls the

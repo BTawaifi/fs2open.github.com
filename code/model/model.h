@@ -523,9 +523,17 @@ public:
 	vertex_buffer buffer;
 	vertex_buffer trans_buffer;
 
-	// Temporary DEFPOINTS source influences from SKIN; released after vertex buffer packing.
+	// DEFPOINTS source influences from SKIN; released after packing unless retained for Vulkan RT.
 	std::shared_ptr<model_skin_vertex[]> skin_vertices;
 	uint skin_vertex_count = 0;
+
+	// Bind-space raster vertices and their DEFPOINTS indices, kept only when
+	// Vulkan ray queries are supported; CPU raster buffers can still be freed.
+	struct RtSkinVertex {
+		vec3d position;
+		uint source;
+	};
+	SCP_vector<RtSkinVertex> rt_skin_vertices;
 
 	std::shared_ptr<vertex[]> outline_buffer;
 	uint n_verts_outline;
