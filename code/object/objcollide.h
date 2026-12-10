@@ -17,6 +17,8 @@
 #include <any>
 
 class object;
+class polymodel;
+struct polymodel_instance;
 struct CFILE;
 struct mc_info;
 
@@ -36,7 +38,7 @@ struct collision_info_struct {
 	int		heavy_model_num;			// model of heavy object that is hit
 	int		heavy_submodel_num;			// submodel of heavy object that is hit
 	bool	edge_hit;				// if edge is hit, need to change collision normal
-	bool	submodel_move_hit;		// if collision is against a moving submodel
+	vec3d	moving_contact_velocity;	// material-point velocity sampled during detection, in world axes
 	bool	is_landing;			//SUSHI: Maybe treat current collision as a landing
 	bool 	player_involved;
 };
@@ -69,12 +71,15 @@ extern SCP_vector<int> Collision_sort_list;
 
 #define COLLISION_OF(a,b) (((a)<<8)|(b))
 
-void set_hit_struct_info(collision_info_struct *hit, mc_info *mc, bool submodel_move_hit);
+void set_hit_struct_info(collision_info_struct* hit, const mc_info* mc);
+bool set_moving_hit_struct_info(collision_info_struct* hit, const mc_info* mc, const polymodel* pm,
+	const polymodel_instance* pmi, float frame_time);
 
 void obj_add_collider(int obj_index);
 void obj_remove_collider(int obj_index);
 void obj_reset_colliders();
-void obj_sort_and_collide(SCP_vector<int>* Collision_list = nullptr);
+enum class CollisionPass { Live, WeaponRollback };
+void obj_sort_and_collide(SCP_vector<int>* Collision_list = nullptr, CollisionPass pass = CollisionPass::Live);
 
 // Retime all collision pairs, so that all object collisions will be rechecked immediately
 void obj_collide_obj_cache_stale(object* objp);

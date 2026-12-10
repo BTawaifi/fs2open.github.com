@@ -11,6 +11,7 @@
 #include "cmdline/cmdline.h"
 #include "globalincs/linklist.h"
 #include "io/timer.h"
+#include "model/model.h"
 #include "object/objcollide.h"
 #include "object/object.h"
 #include "object/objectdock.h"
@@ -21,6 +22,8 @@
 #include "tracing/Monitor.h"
 #include "utils/threading.h"
 
+#include <array>
+#include <cmath>
 #include <limits>
 
 
@@ -550,7 +553,7 @@ int collide_remove_weapons( )
 
 }
 
-void set_hit_struct_info(collision_info_struct *hit, mc_info *mc, bool submodel_move_hit)
+void set_hit_struct_info(collision_info_struct* hit, const mc_info* mc)
 {
 	hit->edge_hit = mc->edge_hit;
 	hit->hit_pos = mc->hit_point_world;
@@ -558,7 +561,49 @@ void set_hit_struct_info(collision_info_struct *hit, mc_info *mc, bool submodel_
 	hit->heavy_model_num = mc->model_num;
 	hit->heavy_submodel_num = mc->hit_submodel;
 
-	hit->submodel_move_hit = submodel_move_hit;
+	hit->moving_contact_velocity = vmd_zero_vector;
+}
+
+bool set_moving_hit_struct_info(collision_info_struct* hit, const mc_info* mc, const polymodel* pm,
+	const polymodel_instance* pmi, float frame_time)
+{
+	const int submodel = mc->hit_submodel;
+	if (pm == nullptr || pmi == nullptr || submodel < 0 || submodel >= pm->n_models ||
+			!std::isfinite(mc->hit_dist) || !is_valid_vec(&mc->hit_point)) {
+		return false;
+	}
+
+	// The moving MC_SUBMODEL query reports a material point in the hit submodel's local frame.
+	// Compute its heavy-relative world position and velocity before any collision callback can change the pose.
+	const matrix* orient = &hit->heavy->orient;
+	vec3d current_hit_pos;
+	model_instance_local_to_global_point(&current_hit_pos, &mc->hit_point, pm, pmi, submodel, orient, &vmd_zero_vector);
+	if (!is_valid_vec(&current_hit_pos)) {
+		return false;
+	}
+
+	set_hit_struct_info(hit, mc);
+	hit->hit_pos = current_hit_pos;
+
+	// Turrets historically do not contribute collision momentum.
+	if (pm->submodel[submodel].rotation_type == MOVEMENT_TYPE_TURRET ||
+			!std::isfinite(frame_time) || !(frame_time > 0.0f)) {
+		return true;
+	}
+
+	vec3d last_hit_pos;
+	// Hold the object basis and center fixed: its rotation/translation is handled by the caller.
+	model_instance_local_to_global_point(&last_hit_pos, &mc->hit_point, pm, pmi, submodel, orient, &vmd_zero_vector, true);
+	if (is_valid_vec(&last_hit_pos)) {
+		vec3d velocity;
+		vm_vec_sub(&velocity, &current_hit_pos, &last_hit_pos);
+		// Preserve the historic 20% movement inflation for fast-moving submodels.
+		vm_vec_scale2(&velocity, 1.2f, frame_time);
+		if (is_valid_vec(&velocity)) {
+			hit->moving_contact_velocity = velocity;
+		}
+	}
+	return true;
 }
 
 //Previously, this was done with 
@@ -568,6 +613,7 @@ void init_collision_info_struct(collision_info_struct *cis)
 {
 	memset(cis, -1, sizeof(collision_info_struct));
 	cis->is_landing = false;
+	cis->moving_contact_velocity = vmd_zero_vector;
 }
 
 void obj_add_collider(int obj_index)
@@ -640,12 +686,72 @@ void obj_collide_obj_cache_stale(object* objp)
 	Collision_cache_stale_objects.insert(objp);
 }
 
+extern float model_instance_collision_radius(const polymodel* pm, const polymodel_instance* pmi);
+
+// Collision-only radius for model proxies. Do not mutate object::radius: it is
+// also used by game logic, AI, and scripting outside collision detection.
+float obj_get_collision_radius_against(const object* obj, bool* animated_proxy, int other_type)
+{
+	if (animated_proxy != nullptr) {
+		*animated_proxy = false;
+	}
+	if (obj->type == OBJ_SHIP && obj->instance >= 0) {
+		const int model_instance = Ships[obj->instance].model_instance_num;
+		if (model_instance >= 0) {
+			const auto* pmi = model_get_instance(model_instance);
+			if (pmi != nullptr) {
+				const auto* pm = model_get(pmi->model_num);
+				if (pm != nullptr && (pm->flags & PM_FLAG_SKIN_COLLISION)) {
+					if (animated_proxy != nullptr) {
+						*animated_proxy = true;
+					}
+					float posed_radius = model_instance_collision_radius(pm, pmi);
+					if (other_type == OBJ_WEAPON) {
+						const auto& sip = Ship_info[Ships[obj->instance].ship_info_index];
+						if (sip.flags[Ship::Info_Flags::Auto_spread_shields]) {
+							// Ship creation pads the stock radius; the posed proxy needs its own padding.
+							posed_radius += std::max(0.0f, sip.auto_shield_spread);
+						}
+					}
+					return std::max(obj->radius, posed_radius);
+				}
+			}
+		}
+	}
+	return obj->radius;
+}
+
+float obj_get_collision_radius(const object* obj, bool* animated_proxy)
+{
+	return obj_get_collision_radius_against(obj, animated_proxy, OBJ_NONE);
+}
+
 //local helper functions only used in objcollide.cpp
 namespace
 {
 
-float obj_get_collider_endpoint(int obj_num, int axis, bool min)
+// The sweep must retain potential pairs even if an earlier collision callback
+// changes the pose of a third ship after X/Y have already filtered candidates.
+// Proxy authors can move a collider arbitrarily far, so a finite pass-start
+// bound is not sufficient. Only proxy-authoring ships receive unbounded
+// sweep endpoints; their actual bound is checked when visiting each pair.
+std::array<bool, MAX_OBJECTS> proxy_sweep_unbounded;
+
+bool obj_has_authored_collision_proxy(const object& obj)
 {
+	if (obj.type != OBJ_SHIP || obj.instance < 0) {
+		return false;
+	}
+	const int model_num = Ship_info[Ships[obj.instance].ship_info_index].model_num;
+	const auto* pm = model_num >= 0 ? model_get(model_num) : nullptr;
+	return pm && (pm->flags & PM_FLAG_SKIN_COLLISION);
+}
+
+float obj_get_collider_endpoint(int obj_num, int axis, bool min, float proxy_radius = -1.0f)
+{
+    if (proxy_sweep_unbounded[obj_num] && proxy_radius < 0.0f) {
+        return min ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+    }
     if ( Objects[obj_num].type == OBJ_BEAM ) {
         beam *b = &Beams[Objects[obj_num].instance];
 
@@ -682,13 +788,34 @@ float obj_get_collider_endpoint(int obj_num, int axis, bool min)
         }
     } else {
         vec3d *pos = &Objects[obj_num].pos;
+        const float radius = proxy_radius >= 0.0f ? proxy_radius : Objects[obj_num].radius;
 
         if ( min ) {
-            return pos->a1d[axis] - Objects[obj_num].radius;
+            return pos->a1d[axis] - radius;
         } else {
-            return pos->a1d[axis] + Objects[obj_num].radius;
+            return pos->a1d[axis] + radius;
         }
     }
+}
+
+bool obj_proxy_pair_reaches(const object* a, const object* b)
+{
+	const int index_a = OBJ_INDEX(a);
+	const int index_b = OBJ_INDEX(b);
+	const bool proxy_a = proxy_sweep_unbounded[index_a];
+	const bool proxy_b = proxy_sweep_unbounded[index_b];
+	if (!proxy_a && !proxy_b) {
+		return true;
+	}
+	const float radius_a = proxy_a ? obj_get_collision_radius_against(a, nullptr, b->type) : a->radius;
+	const float radius_b = proxy_b ? obj_get_collision_radius_against(b, nullptr, a->type) : b->radius;
+	for (int axis = 0; axis < 3; ++axis) {
+		if (obj_get_collider_endpoint(index_a, axis, true, radius_a) > obj_get_collider_endpoint(index_b, axis, false, radius_b)
+			|| obj_get_collider_endpoint(index_b, axis, true, radius_b) > obj_get_collider_endpoint(index_a, axis, false, radius_a)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 void obj_quicksort_colliders(SCP_vector<int> *list, int left, int right, int axis)
@@ -832,7 +959,7 @@ void post_process_threaded_collisions() {
 	spin_down_mp_collision();
 }
 
-void obj_collide_pair(object *A, object *B)
+static void obj_collide_pair(object *A, object *B, bool use_collision_workers)
 {
     TRACE_SCOPE(tracing::CollidePair);
 
@@ -1025,6 +1152,10 @@ void obj_collide_pair(object *A, object *B)
 
     if ( !check_collision ) return;
 
+    // Use the live pose after any earlier collision callback, not the pose
+    // before the sweep. Rejected proxy candidates don't touch the pair cache.
+    if (!obj_proxy_pair_reaches(A, B)) return;
+
     // Swap them if needed
     if ( swapped ) {
         std::swap(A,B);
@@ -1129,7 +1260,7 @@ void obj_collide_pair(object *A, object *B)
     new_pair.b = B;
     new_pair.next_check_time = collision_info->next_check_time;
 
-	if (threading::is_threading() && support_mp) {
+	if (use_collision_workers && support_mp) {
 		queue_mp_collision(ctype, new_pair);
 	}
 	else {
@@ -1142,7 +1273,7 @@ void obj_collide_pair(object *A, object *B)
 	}
 }
 
-void obj_find_overlap_colliders(SCP_vector<int> &overlap_list_out, SCP_vector<int> &list, int axis, bool collide)
+void obj_find_overlap_colliders(SCP_vector<int> &overlap_list_out, SCP_vector<int> &list, int axis, bool collide, bool use_collision_workers = false)
 {
     TRACE_SCOPE(tracing::FindOverlapColliders);
 
@@ -1165,7 +1296,7 @@ void obj_find_overlap_colliders(SCP_vector<int> &overlap_list_out, SCP_vector<in
                 }
 
                 if ( collide ) {
-                    obj_collide_pair(&Objects[in_index], &Objects[overlappers[j]]);
+                    obj_collide_pair(&Objects[in_index], &Objects[overlappers[j]], use_collision_workers);
                 }
             } else {
                 overlappers[j] = overlappers.back();
@@ -1243,16 +1374,13 @@ void collide_init() {
 static SCP_vector<int> sort_list_y;
 static SCP_vector<int> sort_list_z;
 
-void obj_sort_and_collide(SCP_vector<int>* Collision_list)
+void obj_sort_and_collide(SCP_vector<int>* Collision_list, CollisionPass pass)
 {
 	if (Cmdline_dis_collisions)
 		return;
 
 	if ( !(Game_detail_flags & DETAIL_FLAG_COLLISION) )
 		return;
-
-	if (threading::is_threading())
-		spin_up_mp_collision();
 
 	if (!Collision_cache_stale_objects.empty()) {
 		obj_collide_retime_stale_pairs();
@@ -1262,6 +1390,15 @@ void obj_sort_and_collide(SCP_vector<int>* Collision_list)
 	// nothing is defined.
 	if (Collision_list == nullptr) {
 		Collision_list = &Collision_sort_list;
+	}
+
+	// Authorship does not depend on whether the proxy currently reaches past
+	// the hull or has been blown off. Never sample a live proxy in rollback.
+	bool has_animated_proxy = false;
+	for (const int objnum : *Collision_list) {
+		const bool authored = pass == CollisionPass::Live && obj_has_authored_collision_proxy(Objects[objnum]);
+		proxy_sweep_unbounded[objnum] = authored;
+		has_animated_proxy |= authored;
 	}
 
 	sort_list_y.clear();
@@ -1283,9 +1420,16 @@ void obj_sort_and_collide(SCP_vector<int>* Collision_list)
 		TRACE_SCOPE(tracing::SortColliders);
 		obj_quicksort_colliders(&sort_list_z, 0, (int)(sort_list_z.size() - 1), 2);
 	}
-	obj_find_overlap_colliders(sort_list_y, sort_list_z, 2, true);
+	// Collision callbacks can change the live pose of an animated proxy.
+	// Keep the entire pass serial when one is present: a projectile or ship
+	// can be shared by a rigid pair and an animated pair in the same pass.
+	const bool use_collision_workers = threading::is_threading() && !has_animated_proxy;
+	if (use_collision_workers)
+		spin_up_mp_collision();
 
-	if (threading::is_threading())
+	obj_find_overlap_colliders(sort_list_y, sort_list_z, 2, true, use_collision_workers);
+
+	if (use_collision_workers)
 		post_process_threaded_collisions();
 }
 

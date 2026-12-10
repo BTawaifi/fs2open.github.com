@@ -835,8 +835,13 @@ void props_level_close()
 }
 
 // handles prop-ship/debris/asteroid/weapon collisions
-int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, collision_info_struct* prop_hit_info)
+int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, collision_info_struct* prop_hit_info,
+	bool* stock_moving_ship_hit)
 {
+	if (stock_moving_ship_hit != nullptr) {
+		*stock_moving_ship_hit = false;
+	}
+
 	mc_info	mc;
 
 	Assertion(prop_obj->type == OBJ_PROP, "Object is not a prop!");
@@ -962,12 +967,12 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 					mc.submodel_num = submodel;
 
 					if (model_collide(&mc)) {
-						if (mc.hit_dist < prop_hit_info->hit_time) {
+						if (mc.hit_dist < prop_hit_info->hit_time &&
+								set_moving_hit_struct_info(prop_hit_info, &mc, pm, pmi, flFrametime)) {
 							mc_ret_val = 1;
-
-							// set up debris_hit_info common
-							set_hit_struct_info(prop_hit_info, &mc, true);
-							model_instance_local_to_global_point(&prop_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
+							if (stock_moving_ship_hit != nullptr) {
+								*stock_moving_ship_hit = !(pm->flags & PM_FLAG_SKIN_COLLISION);
+							}
 
 							// set up debris_hit_info for rotating submodel
 							if (!prop_hit_info->edge_hit) {
@@ -1001,7 +1006,10 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 				if (mc.hit_dist < prop_hit_info->hit_time) {
 					mc_ret_val = 1;
 
-					set_hit_struct_info(prop_hit_info, &mc, false);
+					set_hit_struct_info(prop_hit_info, &mc);
+					if (stock_moving_ship_hit != nullptr) {
+						*stock_moving_ship_hit = false;
+					}
 
 					// get collision normal if not edge hit
 					if (!prop_hit_info->edge_hit) {
@@ -1039,7 +1047,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 			mc_ret_val = model_collide(&mc);
 
 			if (mc_ret_val) {
-				set_hit_struct_info(prop_hit_info, &mc, false);
+				set_hit_struct_info(prop_hit_info, &mc);
 
 				// set normal if not edge hit
 				if (!prop_hit_info->edge_hit) {
@@ -1076,7 +1084,7 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 			mc_ret_val = model_collide(&mc);
 
 			if (mc_ret_val) {
-				set_hit_struct_info(prop_hit_info, &mc, false);
+				set_hit_struct_info(prop_hit_info, &mc);
 
 				// set normal if not edge hit
 				if (!prop_hit_info->edge_hit) {
@@ -1094,9 +1102,8 @@ int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, col
 		WarpEffect* warp_effect = nullptr;
 		ship* shipp = &Ships[other_obj->instance];
 
-		// this is extremely confusing but mc.hit_point_world isn't actually in world coords
-		// everything above was calculated relative to the heavy's position
-		vec3d actual_world_hit_pos = mc.hit_point_world + heavy_obj->pos;
+		// Clip the winning contact in world space, not the last temporary model query.
+		const vec3d actual_world_hit_pos = prop_hit_info->hit_pos + heavy_obj->pos;
 		if ((shipp->is_arriving()) && (shipp->warpin_effect != nullptr))
 			warp_effect = shipp->warpin_effect.get();
 		else if ((shipp->flags[Ship::Ship_Flags::Depart_warp]) && (shipp->warpout_effect != nullptr))

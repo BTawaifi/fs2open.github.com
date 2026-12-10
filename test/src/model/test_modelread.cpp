@@ -10,6 +10,7 @@
 
 extern bool model_attach_skin_sections(polymodel* pm, SCP_vector<model_skin_section>& sections);
 extern bool model_parse_skin_chunk(CFILE* fp, int payload_length, SCP_vector<model_skin_section>& sections);
+extern float model_instance_collision_radius(const polymodel* pm, const polymodel_instance* pmi);
 
 extern modelread_status read_model_file_no_subsys(polymodel*, const char*, ErrorType, model_read_deferred_tasks&);
 
@@ -134,6 +135,34 @@ TEST_F(SubmodelLocalizeTest, zero_weight_skin_fallback_matches_rigid_submodel_tr
 	EXPECT_VECMAT_NEAR(skinned, rigid);
 }
 
+TEST(ModelCollisionRadiusTest, animated_collision_proxies_expand_without_gpu_skinning) {
+	polymodel pm;
+	pm.id = 42;
+	pm.rad = 5.0f;
+	pm.flags |= PM_FLAG_SKIN_COLLISION;
+	pm.n_models = 3;
+	pm.submodel = make_shared<bsp_info[]>(3);
+	pm.submodel[0].parent = -1;
+	pm.submodel[1].parent = 0;
+	pm.submodel[1].offset.xyz.x = 1.0f;
+	pm.submodel[1].rad = 2.0f;
+	pm.submodel[1].flags.set(Model::Submodel_flags::Collide_invisible);
+	pm.submodel[2].parent = 0;
+	pm.submodel[2].rad = 2.0f;
+
+	polymodel_instance pmi;
+	pmi.model_num = pm.id;
+	pmi.submodel = new submodel_instance[3];
+	pmi.submodel[1].canonical_offset.xyz.x = 10.0f;
+	pmi.submodel[2].canonical_offset.xyz.x = 100.0f;
+
+	EXPECT_FLOAT_EQ(model_instance_collision_radius(&pm, &pmi), 13.0f);
+	pm.flags &= ~PM_FLAG_SKIN_COLLISION;
+	EXPECT_FLOAT_EQ(model_instance_collision_radius(&pm, &pmi), 5.0f);
+
+	delete[] pmi.submodel;
+}
+
 class SkinSectionValidationTest : public testing::Test {
 protected:
 	void SetUp() override {
@@ -158,27 +187,33 @@ protected:
 	SCP_vector<model_skin_section> sections;
 };
 
-TEST_F(SkinSectionValidationTest, empty_chunk_does_not_enable_skinning) {
+TEST_F(SkinSectionValidationTest, empty_chunk_does_not_enable_skin_rendering_or_collision) {
 	sections.clear();
 	EXPECT_TRUE(model_attach_skin_sections(&pm, sections));
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 }
 
 TEST_F(SkinSectionValidationTest, accepts_exact_vertex_count_and_normalizes_weights) {
 	EXPECT_TRUE(model_attach_skin_sections(&pm, sections));
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, PM_FLAG_SKINNED);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), PM_FLAG_SKINNED);
 	EXPECT_EQ(pm.submodel[0].skin_vertex_count, 1u);
 	EXPECT_FLOAT_EQ(pm.submodel[0].skin_vertices[0].weights[0], 1.0f);
+}
+
+TEST_F(SkinSectionValidationTest, enables_dynamic_collision_only_for_authored_proxies) {
+	pm.submodel[1].flags.set(Model::Submodel_flags::Collide_invisible);
+	ASSERT_TRUE(model_attach_skin_sections(&pm, sections));
+	EXPECT_TRUE(pm.flags & PM_FLAG_SKIN_COLLISION);
 }
 
 TEST_F(SkinSectionValidationTest, rejects_short_and_oversized_sections) {
 	sections[0].vertices.clear();
 	EXPECT_FALSE(model_attach_skin_sections(&pm, sections));
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 
 	sections[0].vertices.resize(2);
 	EXPECT_FALSE(model_attach_skin_sections(&pm, sections));
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 }
 
 TEST_F(SkinSectionValidationTest, rejects_zero_non_finite_and_out_of_range_influences) {
@@ -197,7 +232,7 @@ TEST_F(SkinSectionValidationTest, rejects_a_duplicate_without_attaching_any_sect
 	const auto duplicate = sections.front();
 	sections.push_back(duplicate);
 	EXPECT_FALSE(model_attach_skin_sections(&pm, sections));
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 	EXPECT_EQ(pm.submodel[0].skin_vertices, nullptr);
 }
 
@@ -214,7 +249,7 @@ TEST_F(SkinSectionValidationTest, rejects_a_cycle_in_the_bind_hierarchy) {
 	pm.submodel[0].parent = 1;
 	pm.submodel[1].parent = 0;
 	EXPECT_FALSE(model_attach_skin_sections(&pm, sections));
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 	EXPECT_EQ(pm.submodel[0].skin_vertices, nullptr);
 }
 
@@ -465,7 +500,7 @@ TEST_F(SkinPofLoadTest, loads_normal_rigid_model) {
 	ASSERT_EQ(load(), modelread_status::SUCCESS_REAL);
 	ASSERT_NE(pm.submodel, nullptr);
 	EXPECT_NE(pm.submodel[0].bsp_data, nullptr);
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 }
 
 TEST_F(SkinPofLoadTest, attaches_valid_skin_before_the_base_chunks) {
@@ -505,7 +540,7 @@ TEST_F(SkinPofLoadTest, trailing_broken_skin_keeps_the_rigid_base_and_discards_p
 	ASSERT_EQ(load(), modelread_status::SUCCESS_REAL);
 	ASSERT_NE(pm.submodel, nullptr);
 	EXPECT_NE(pm.submodel[0].bsp_data, nullptr);
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 	EXPECT_EQ(pm.submodel[0].skin_vertices, nullptr);
 }
 
@@ -514,7 +549,7 @@ TEST_F(SkinPofLoadTest, bounded_malformed_skin_before_the_base_is_ignored) {
 	header();
 	submodel(0, -1);
 	ASSERT_EQ(load(), modelread_status::SUCCESS_REAL);
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 }
 
 // The Debug unit harness throws at the stock Warning before it can repair the cycle.
@@ -527,6 +562,6 @@ TEST_F(SkinPofLoadTest, repaired_parent_cycle_keeps_rigid_hierarchy_without_skin
 	ASSERT_EQ(load(), modelread_status::SUCCESS_REAL);
 	EXPECT_EQ(pm.submodel[0].parent, 1);
 	EXPECT_EQ(pm.submodel[1].parent, -1);
-	EXPECT_EQ(pm.flags & PM_FLAG_SKINNED, 0);
+	EXPECT_EQ(pm.flags & (PM_FLAG_SKINNED | PM_FLAG_SKIN_COLLISION), 0);
 }
 #endif

@@ -30,6 +30,7 @@
 #include "network/multimsgs.h"
 #include "network/multiutil.h"
 #include "object/objcollide.h"
+#include "object/stock_moving_ship_collision.h"
 #include "object/object.h"
 #include "parse/parselo.h"
 #include "particle/ParticleEffect.h"
@@ -1201,8 +1202,12 @@ void asteroid_process_pre( object *objp )
 	}
 }
 
-int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos, collision_info_struct *asteroid_hit_info, vec3d* hitnormal)
+static int asteroid_check_collision_impl(object *pasteroid, object *other_obj, vec3d *hitpos, collision_info_struct *asteroid_hit_info, vec3d* hitnormal, bool* stock_moving_ship_hit)
 {
+	if (stock_moving_ship_hit) {
+		*stock_moving_ship_hit = false;
+	}
+
 	if (!Asteroids_enabled) {
 		return 0;
 	}
@@ -1347,11 +1352,17 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 					mc.submodel_num = submodel;
 
 					if ( model_collide(&mc) ) {
-						if ( mc.hit_dist < asteroid_hit_info->hit_time ) {
+						if (mc.hit_dist < asteroid_hit_info->hit_time &&
+								set_moving_hit_struct_info(asteroid_hit_info, &mc, pm, pmi, flFrametime)) {
 							mc_ret_val = 1;
 
-							// set up asteroid_hit_info common
-							set_hit_struct_info(asteroid_hit_info, &mc, true);
+							if (stock_moving_ship_hit) {
+								*stock_moving_ship_hit = !(pm->flags & PM_FLAG_SKIN_COLLISION);
+								if (*stock_moving_ship_hit) {
+									// Stock asteroid contacts keep the original MC_SUBMODEL query coordinates.
+									asteroid_hit_info->hit_pos = mc.hit_point_world;
+								}
+							}
 
 							// set up asteroid_hit_info for rotating submodel
 							if (!asteroid_hit_info->edge_hit) {
@@ -1386,7 +1397,10 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 				if (mc.hit_dist < asteroid_hit_info->hit_time) {
 					mc_ret_val = 1;
 
-					set_hit_struct_info(asteroid_hit_info, &mc, false);
+					set_hit_struct_info(asteroid_hit_info, &mc);
+					if (stock_moving_ship_hit) {
+						*stock_moving_ship_hit = false;
+					}
 
 					// get collision normal if not edge hit
 					if (!asteroid_hit_info->edge_hit) {
@@ -1415,7 +1429,7 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 		mc_ret_val = model_collide(&mc);
 
 		if (mc_ret_val) {
-			set_hit_struct_info(asteroid_hit_info, &mc, false);
+			set_hit_struct_info(asteroid_hit_info, &mc);
 
 			// set normal if not edge hit
 			if ( !asteroid_hit_info->edge_hit ) {
@@ -1468,9 +1482,22 @@ int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos
 
 		return 1;
 	} else {
+		if (stock_moving_ship_hit) {
+			*stock_moving_ship_hit = false;
+		}
 		// no hit
 		return 0;
 	}
+}
+
+int asteroid_check_collision(object *pasteroid, object *other_obj, vec3d *hitpos, collision_info_struct *asteroid_hit_info, vec3d* hitnormal)
+{
+	return asteroid_check_collision_impl(pasteroid, other_obj, hitpos, asteroid_hit_info, hitnormal, nullptr);
+}
+
+int asteroid_check_collision_with_stock_ship_response(object *pasteroid, object *other_obj, vec3d *hitpos, collision_info_struct *asteroid_hit_info, bool& stock_moving_ship_hit)
+{
+	return asteroid_check_collision_impl(pasteroid, other_obj, hitpos, asteroid_hit_info, nullptr, &stock_moving_ship_hit);
 }
 
 void asteroid_render(object * obj, model_draw_list *scene)

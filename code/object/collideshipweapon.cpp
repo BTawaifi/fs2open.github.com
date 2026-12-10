@@ -261,6 +261,10 @@ static std::tuple<bool, bool, ship_weapon_collision_data> ship_weapon_check_coll
 	mc_hull.p0 = &weapon_start_pos;
 	mc_hull.p1 = &weapon_end_pos;
 	mc_hull.lod = sip->collision_lod;
+	// Multiplayer history rewinds object transforms but not model-instance proxies.
+	// Keep stock hull and shields instead of combining a past transform with a live proxy.
+	mc_hull.ignore_animated_collision_proxies = (Game_mode & GM_MULTIPLAYER)
+		&& multi_ship_record_get_rollback_wep_mode();
 
 	// (btw, these are leftover comments from below...)
 	//
@@ -813,7 +817,10 @@ int collide_ship_weapon( obj_pair * pair )
 	// If it does hit, don't check the pair until about 200 ms before collision.  
 	// If it does not hit and is within error tolerance, cull the pair.
 
-	if ( (sip->is_big_or_huge()) && (weapon_obj->phys_info.flags & PF_CONST_VEL) ) {
+	// Static radius/lifetime prediction cannot rule out a moving collision proxy.
+	const auto* pm = sip->model_num >= 0 ? model_get(sip->model_num) : nullptr;
+	const bool animated_collision = pm && (pm->flags & PM_FLAG_SKIN_COLLISION);
+	if (!animated_collision && sip->is_big_or_huge() && (weapon_obj->phys_info.flags & PF_CONST_VEL)) {
 		// Check when within ~1.1 radii.  
 		// This allows good transition between sphere checking (leaving the laser about 200 ms from radius) and checking
 		// within the sphere with little time between.  There may be some time for "small" big ships
@@ -831,7 +838,7 @@ int collide_ship_weapon( obj_pair * pair )
 	if (do_postproc)
 		ship_weapon_process_collision(pair, collision_data);
 
-	if ( check_if_never_hits )	{
+	if (check_if_never_hits && !animated_collision) {
 		// Since we didn't hit, check to see if we can disable all future collisions
 		// between these two.
 		return weapon_will_never_hit( weapon_obj, ship, pair );
@@ -869,7 +876,10 @@ collision_result collide_ship_weapon_check( obj_pair * pair )
 	// If it does hit, don't check the pair until about 200 ms before collision.
 	// If it does not hit and is within error tolerance, cull the pair.
 
-	if ( (sip->is_big_or_huge()) && (weapon_obj->phys_info.flags & PF_CONST_VEL) ) {
+	// Static radius/lifetime prediction cannot rule out a moving collision proxy.
+	const auto* pm = sip->model_num >= 0 ? model_get(sip->model_num) : nullptr;
+	const bool animated_collision = pm && (pm->flags & PM_FLAG_SKIN_COLLISION);
+	if (!animated_collision && sip->is_big_or_huge() && (weapon_obj->phys_info.flags & PF_CONST_VEL)) {
 		// Check when within ~1.1 radii.
 		// This allows good transition between sphere checking (leaving the laser about 200 ms from radius) and checking
 		// within the sphere with little time between.  There may be some time for "small" big ships
@@ -882,7 +892,7 @@ collision_result collide_ship_weapon_check( obj_pair * pair )
 	}
 
 	const auto& [do_postproc, check_if_never_hits, collision_data] = ship_weapon_check_collision( ship, weapon_obj );
-	bool never_hits = check_if_never_hits ? weapon_will_never_hit( weapon_obj, ship, pair ) : false;
+	const bool never_hits = check_if_never_hits && !animated_collision && weapon_will_never_hit(weapon_obj, ship, pair);
 
 	return {never_hits, do_postproc ? collision_data : std::any(), &ship_weapon_process_collision};
 }

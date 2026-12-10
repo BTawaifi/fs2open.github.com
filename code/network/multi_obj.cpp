@@ -720,7 +720,9 @@ void multi_ship_record_do_rollback()
 		multi_oo_fire_rollback_shots(frame_idx);
 
 		// perform collision detection for that frame.
-		obj_sort_and_collide(&Oo_info.rollback_collide_list);
+		// Rollback records object transforms, not articulated collision poses.
+		// Use the stock broad phase here, matching the ship-weapon proxy opt-out.
+		obj_sort_and_collide(&Oo_info.rollback_collide_list, CollisionPass::WeaponRollback);
 
 		multi_oo_remove_colliders();
 

@@ -14,6 +14,7 @@
 #include "hud/hud.h"
 #include "io/timer.h"
 #include "object/objcollide.h"
+#include "object/stock_moving_ship_collision.h"
 #include "object/object.h"
 #include "scripting/global_hooks.h"
 #include "scripting/scripting.h"
@@ -26,6 +27,7 @@
 
 
 void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_info);
+extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
 
 /**
  * Checks debris-ship collisions.  
@@ -56,14 +58,20 @@ int collide_debris_ship( obj_pair * pair )
 		return 0;
 
 	dist = vm_vec_dist( &debris_objp->pos, &ship_objp->pos );
-	if ( dist < debris_objp->radius + ship_objp->radius )	{
+	// Only the heavier body's mesh participates in the narrow phase. Preserve
+	// the lighter ship's stock sphere approximation.
+	const bool ship_is_heavy = !(debris_objp->phys_info.mass > ship_objp->phys_info.mass);
+	bool animated_proxy = false;
+	const float ship_collision_radius = ship_is_heavy
+		? obj_get_collision_radius(ship_objp, &animated_proxy) : ship_objp->radius;
+	if (dist < debris_objp->radius + ship_collision_radius) {
 		int hit;
 		vec3d	hitpos;
 		// create and initialize ship_ship_hit_info struct
 		collision_info_struct debris_hit_info;
 		init_collision_info_struct(&debris_hit_info);
 
-		if ( debris_objp->phys_info.mass > ship_objp->phys_info.mass ) {
+		if (!ship_is_heavy) {
 			debris_hit_info.heavy = debris_objp;
 			debris_hit_info.light = ship_objp;
 		} else {
@@ -71,7 +79,8 @@ int collide_debris_ship( obj_pair * pair )
 			debris_hit_info.light = debris_objp;
 		}
 
-		hit = debris_check_collision(debris_objp, ship_objp, &hitpos, &debris_hit_info );
+		bool stock_moving_ship_hit = false;
+		hit = debris_check_collision_with_stock_ship_response(debris_objp, ship_objp, &hitpos, &debris_hit_info, stock_moving_ship_hit);
 		if ( hit )
 		{
 			bool ship_override = false, debris_override = false;
@@ -105,6 +114,9 @@ int collide_debris_ship( obj_pair * pair )
 				float		debris_damage;
 
 				// do collision physics
+				if (stock_moving_ship_hit) {
+					refresh_stock_moving_ship_velocity(debris_hit_info);
+				}
 				calculate_ship_ship_collision_physics( &debris_hit_info );
 
 				if ( debris_hit_info.impulse < 0.5f )
@@ -197,6 +209,11 @@ int collide_debris_ship( obj_pair * pair )
 			return 0;
 		}
 	} else {	//	Bounding spheres don't intersect, set timestamp for next collision check.
+		if (animated_proxy) {
+			// The proxy can move before a stock body-speed ETA expires.
+			pair->next_check_time = timestamp(0);
+			return 0;
+		}
 		float	ship_max_speed, debris_speed;
 		float	time;
 
@@ -210,7 +227,7 @@ int collide_debris_ship( obj_pair * pair )
 
 		debris_speed = debris_objp->phys_info.speed;
 
-		time = 1000.0f * (dist - ship_objp->radius - debris_objp->radius - 10.0f) / (ship_max_speed + debris_speed);		// 10.0f is a safety factor
+		time = 1000.0f * (dist - ship_collision_radius - debris_objp->radius - 10.0f) / (ship_max_speed + debris_speed);		// 10.0f is a safety factor
 		time -= 200.0f;		// allow one frame slow frame at ~5 fps
 
 		if (time > 100) {
@@ -252,14 +269,20 @@ int collide_asteroid_ship( obj_pair * pair )
 
 	ship* shipp = &Ships[ship_objp->instance];
 
-	if ( dist < asteroid_objp->radius + ship_objp->radius )	{
+	// Only the heavier body's mesh participates in the narrow phase. Preserve
+	// the lighter ship's stock sphere approximation.
+	const bool ship_is_heavy = !(asteroid_objp->phys_info.mass > ship_objp->phys_info.mass);
+	bool animated_proxy = false;
+	const float ship_collision_radius = ship_is_heavy
+		? obj_get_collision_radius(ship_objp, &animated_proxy) : ship_objp->radius;
+	if (dist < asteroid_objp->radius + ship_collision_radius) {
 		int hit;
 		vec3d	hitpos;
 		// create and initialize ship_ship_hit_info struct
 		collision_info_struct asteroid_hit_info;
 		init_collision_info_struct(&asteroid_hit_info);
 
-		if ( asteroid_objp->phys_info.mass > ship_objp->phys_info.mass ) {
+		if (!ship_is_heavy) {
 			asteroid_hit_info.heavy = asteroid_objp;
 			asteroid_hit_info.light = ship_objp;
 		} else {
@@ -267,7 +290,8 @@ int collide_asteroid_ship( obj_pair * pair )
 			asteroid_hit_info.light = asteroid_objp;
 		}
 
-		hit = asteroid_check_collision(asteroid_objp, ship_objp, &hitpos, &asteroid_hit_info );
+		bool stock_moving_ship_hit = false;
+		hit = asteroid_check_collision_with_stock_ship_response(asteroid_objp, ship_objp, &hitpos, &asteroid_hit_info, stock_moving_ship_hit);
 		if ( hit )
 		{
 			bool ship_override = false, asteroid_override = false;
@@ -303,6 +327,9 @@ int collide_asteroid_ship( obj_pair * pair )
 				vec3d asteroid_vel = asteroid_objp->phys_info.vel;
 
 				// do collision physics
+				if (stock_moving_ship_hit) {
+					refresh_stock_moving_ship_velocity(asteroid_hit_info);
+				}
 				calculate_ship_ship_collision_physics( &asteroid_hit_info );
 
 				if ( asteroid_hit_info.impulse < 0.5f )
@@ -386,6 +413,10 @@ int collide_asteroid_ship( obj_pair * pair )
 
 		return 0;
 	} else {
+		if (animated_proxy) {
+			pair->next_check_time = timestamp(0);
+			return 0;
+		}
 		// estimate earliest time at which pair can hit
 		float asteroid_max_speed, ship_max_speed, time;
 
@@ -401,7 +432,7 @@ int collide_asteroid_ship( obj_pair * pair )
 		ship_max_speed = MAX(ship_max_speed, ship_objp->phys_info.vel.xyz.z);
 
 
-		time = 1000.0f * (dist - ship_objp->radius - asteroid_objp->radius - 10.0f) / (asteroid_max_speed + ship_max_speed);		// 10.0f is a safety factor
+		time = 1000.0f * (dist - ship_collision_radius - asteroid_objp->radius - 10.0f) / (asteroid_max_speed + ship_max_speed);		// 10.0f is a safety factor
 		time -= 200.0f;		// allow one frame slow frame at ~5 fps
 
 		if (time > 100) {

@@ -210,6 +210,9 @@ struct polymodel_instance
 
 	int objnum;								// id of the object using this pmi, or -1 if no object (e.g. skybox)
 
+	mutable int collision_radius_frame = -1;	// Framecount this instance's collision_radius was last computed on
+	mutable float collision_radius = 0.0f;
+
 	uint64_t generation = 0;	// lifetime identity; model_create_instance assigns a nonzero value
 };
 
@@ -801,6 +804,7 @@ typedef struct insignia {
 #define PM_FLAG_BATCHED					(1<<3)					// this model can be batch rendered
 #define PM_FLAG_HAS_INTRINSIC_MOTION	(1<<4)					// whether this model has an intrinsic rotation or translation submodel somewhere
 #define PM_FLAG_SKINNED					(1<<5)                    // active GPU skinning vertex layout
+#define PM_FLAG_SKIN_COLLISION           (1<<6)                    // validated SKIN asset uses animated rigid collision proxies
 
 // Goober5000
 class texture_info
@@ -1360,6 +1364,9 @@ typedef struct mc_info {
 	int     flags = 0;                  // Flags that the model_collide code looks at.  See MC_??? defines
 	float   radius = 0;                 // If MC_CHECK_THICK is set, checks a sphere moving with the radius.
 	int     lod = 0;                    // Which detail level of the submodel to check instead
+
+	// Rollback has no historical articulated proxy pose. Use the ordinary hull and shields.
+	bool ignore_animated_collision_proxies = false;
 
 	// Per-submodel collision_checked flags (indexed by submodel number).
 	// When non-empty, model_collide uses this to determine which submodels to skip.

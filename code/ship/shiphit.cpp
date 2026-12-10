@@ -11,6 +11,7 @@
 
 
 #include <algorithm>
+#include <cmath>
 
 #include "asteroid/asteroid.h"
 #include "debris/debris.h"
@@ -51,6 +52,7 @@
 #include "ship/ship.h"
 #include "ship/shipfx.h"
 #include "ship/shiphit.h"
+#include "ship/shiphit_sparks.h"
 #include "weapon/beam.h"
 #include "weapon/emp.h"
 #include "weapon/shockwave.h"
@@ -847,10 +849,16 @@ std::pair<std::optional<ConditionData>, float> do_subobj_hit_stuff(object *ship_
 
 
 #ifndef NDEBUG
-	float hitpos_dist = vm_vec_dist( hitpos, &ship_objp->pos );
-	if ( hitpos_dist > ship_objp->radius * 2.0f )	{
-		mprintf(( "BOGUS HITPOS PASSED TO DO_SUBOBJ_HIT_STUFF (%.1f > %.1f)!\nInvestigate ship %s (%s), a hit was registered on this ship outside this ship's radius.\n", hitpos_dist, ship_objp->radius * 2.0f, ship_p->ship_name, Ship_info[ship_p->ship_info_index].name ));
-		// Get John ASAP!!!!  Someone passed a local coordinate instead of world for hitpos probably.
+	const float hitpos_dist = vm_vec_dist(hitpos, &ship_objp->pos);
+	const float legacy_limit = ship_objp->radius * 2.0f;
+	if (hitpos_dist > legacy_limit) {
+		// Keep the legacy tolerance, but a valid authored proxy can reach farther.
+		extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
+		const float posed_radius = obj_get_collision_radius(ship_objp, nullptr);
+		const float warning_limit = std::isfinite(posed_radius) ? std::max(legacy_limit, posed_radius) : legacy_limit;
+		if (hitpos_dist > warning_limit) {
+			mprintf(("BOGUS HITPOS PASSED TO DO_SUBOBJ_HIT_STUFF (%.1f > %.1f)!\nInvestigate ship %s (%s), a hit was registered on this ship outside this ship's radius.\n", hitpos_dist, warning_limit, ship_p->ship_name, Ship_info[ship_p->ship_info_index].name));
+		}
 	}
 #endif
 
@@ -3135,7 +3143,7 @@ void ship_apply_tag(ship *shipp, int tag_level, float tag_time, object *target, 
 // hitpos is in world coordinates.
 // if quadrant is not -1, then that part of the shield takes damage properly.
 // (it might be possible to make `other_obj` const, but that would set off another const-cascade)
-void ship_apply_local_damage(object *ship_objp, object *other_obj, const vec3d *hitpos, float damage, int damage_type_idx, int quadrant, bool create_spark, int submodel_num, const vec3d *hit_normal, float hit_dot, const vec3d* local_hitpos, DamageSource source)
+static void ship_apply_local_damage_impl(object *ship_objp, object *other_obj, const vec3d *hitpos, float damage, int damage_type_idx, int quadrant, bool create_spark, int submodel_num, const vec3d *hit_normal, float hit_dot, const vec3d* local_hitpos, DamageSource source, int spark_submodel)
 {
 	Assert(ship_objp);	// Goober5000
 	Assert(other_obj);	// Goober5000
@@ -3266,11 +3274,34 @@ void ship_apply_local_damage(object *ship_objp, object *other_obj, const vec3d *
 			}
 
 			if (create_sparks) {
-				ship_hit_create_sparks(ship_objp, hitpos, submodel_num);
+				int attachment_submodel = submodel_num;
+				if (spark_submodel >= 0 && ship_p->model_instance_num >= 0) {
+					const auto* pmi = model_get_instance(ship_p->model_instance_num);
+					const auto* pm = pmi != nullptr ? model_get(pmi->model_num) : nullptr;
+					if (pm != nullptr && (pm->flags & PM_FLAG_SKIN_COLLISION) && spark_submodel < pm->n_models &&
+							pm->submodel[spark_submodel].parent >= 0 && !pmi->submodel[spark_submodel].blown_off) {
+						const auto& flags = pm->submodel[spark_submodel].flags;
+						if (flags[Model::Submodel_flags::Collide_invisible] &&
+								flags.none_of(Model::Submodel_flags::No_collisions, Model::Submodel_flags::Nocollide_this_only)) {
+							attachment_submodel = spark_submodel;
+						}
+					}
+				}
+				ship_hit_create_sparks(ship_objp, hitpos, attachment_submodel);
 			}
 		}
 		//fireball_create( hitpos, FIREBALL_SHIP_EXPLODE1, OBJ_INDEX(ship_objp), 0.25f );
 	}
+}
+
+void ship_apply_local_damage(object *ship_objp, object *other_obj, const vec3d *hitpos, float damage, int damage_type_idx, int quadrant, bool create_spark, int submodel_num, const vec3d *hit_normal, float hit_dot, const vec3d* local_hitpos, DamageSource source)
+{
+	ship_apply_local_damage_impl(ship_objp, other_obj, hitpos, damage, damage_type_idx, quadrant, create_spark, submodel_num, hit_normal, hit_dot, local_hitpos, source, -1);
+}
+
+void ship_apply_local_damage_with_spark_submodel(object* ship_obj, object* other_obj, const vec3d* hitpos, float damage, int damage_type_idx, int quadrant, int spark_submodel, const vec3d* hit_normal, DamageSource source)
+{
+	ship_apply_local_damage_impl(ship_obj, other_obj, hitpos, damage, damage_type_idx, quadrant, CREATE_SPARKS, -1, hit_normal, 1.f, nullptr, source, spark_submodel);
 }
 
 // This gets called to apply damage when a damaging force hits a ship, but at no 

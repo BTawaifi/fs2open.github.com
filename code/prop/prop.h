@@ -91,4 +91,5 @@ void change_prop_type(int n, int prop_type);
 
 prop_category* prop_get_category(int index);
 
-int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, collision_info_struct* prop_hit_info);
+int prop_check_collision(object* prop_obj, object* other_obj, vec3d* hitpos, collision_info_struct* prop_hit_info,
+	bool* stock_moving_ship_hit = nullptr);

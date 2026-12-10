@@ -23,6 +23,7 @@
 #include "network/multi.h"
 #include "network/multi_interpolate.h"
 #include "object/objcollide.h"
+#include "object/stock_moving_ship_collision.h"
 #include "object/object.h"
 #include "object/objectdock.h"
 #include "object/objectshield.h"
@@ -34,6 +35,7 @@
 #include "ship/ship.h"
 #include "ship/shipfx.h"
 #include "ship/shiphit.h"
+#include "ship/shiphit_sparks.h"
 
 
 #define COLLIDE_DEBUG
@@ -110,7 +112,12 @@ static int bay_emerge_or_depart(object *heavy_objp, object *light_objp)
 	return 0;
 }
 
-int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
+struct ship_ship_collision_result {
+	collision_info_struct hit;
+	bool stock_moving_ship_hit = false;
+};
+
+static int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info, bool& stock_moving_ship_hit)
 {
 	object *heavy_obj	= ship_ship_hit_info->heavy;
 	object *light_obj = ship_ship_hit_info->light;
@@ -295,12 +302,10 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 				mc.submodel_num = submodel;
 
 				if ( model_collide(&mc) ) {
-					if (mc.hit_dist < ship_ship_hit_info->hit_time ) {
+					if (mc.hit_dist < ship_ship_hit_info->hit_time &&
+							set_moving_hit_struct_info(ship_ship_hit_info, &mc, pm, pmi, flFrametime)) {
 						valid_hit_occured = 1;
-
-						// set up ship_ship_hit_info common
-						set_hit_struct_info(ship_ship_hit_info, &mc, true);
-						model_instance_local_to_global_point(&ship_ship_hit_info->hit_pos, &mc.hit_point, pm, pmi, mc.hit_submodel, &heavy_obj->orient, &zero);
+						stock_moving_ship_hit = !(pm->flags & PM_FLAG_SKIN_COLLISION);
 
 						// set up ship_ship_hit_info for rotating submodel
 						if (!ship_ship_hit_info->edge_hit) {
@@ -335,7 +340,8 @@ int ship_ship_check_collision(collision_info_struct *ship_ship_hit_info)
 			if (mc.hit_dist < ship_ship_hit_info->hit_time) {
 				valid_hit_occured = 1;
 
-				set_hit_struct_info(ship_ship_hit_info, &mc, false);
+				set_hit_struct_info(ship_ship_hit_info, &mc);
+				stock_moving_ship_hit = false;
 
 				// get collision normal if not edge hit
 				if (!ship_ship_hit_info->edge_hit) {
@@ -575,54 +581,8 @@ void calculate_ship_ship_collision_physics(collision_info_struct *ship_ship_hit_
 		vel_heavy_m = vel_from_rotvel_heavy_m;
 	}
 
-	// if collision from rotating submodel of heavy obj, add in vel from rotvel of submodel
-	vec3d local_vel_from_submodel;
-
-	if (ship_ship_hit_info->submodel_move_hit) {
-		polymodel *pm;
-		polymodel_instance *pmi = NULL;
-		int model_instance_num = -1;
-
-		if (heavy->type == OBJ_SHIP) {
-			pm = model_get(heavy_sip->model_num);
-			model_instance_num = Ships[heavy->instance].model_instance_num;
-			pmi = model_get_instance(model_instance_num);
-		} else if (heavy->type == OBJ_ASTEROID) {
-			pm = model_get(Asteroid_info[Asteroids[heavy->instance].asteroid_type].subtypes[Asteroids[heavy->instance].asteroid_subtype].model_number);
-			model_instance_num = Asteroids[heavy->instance].model_instance_num;
-			pmi = model_get_instance(model_instance_num);
-		} else if (heavy->type == OBJ_DEBRIS) {
-			pm = model_get(Debris[heavy->instance].model_num);
-		} else if (heavy->type == OBJ_PROP) {
-			prop* propp = prop_id_lookup(heavy->instance);
-			pm = model_get(Prop_info[propp->prop_info_index].model_num);
-			model_instance_num = propp->model_instance_num;
-			pmi = model_get_instance(model_instance_num);
-		} else {
-			// we should have caught this already
-			Int3();
-			pm = NULL;
-		}
-		
-		//Previously, a side effect of moving submodel collision excluded turrets from imparting momentum to colliders
-		if ( pmi != nullptr && pm->submodel[ship_ship_hit_info->heavy_submodel_num].rotation_type != MOVEMENT_TYPE_TURRET) {
-			//Find the global movement of the position that hit the ship
-			vec3d last_frame_col_pos, col_pos;
-			model_instance_local_to_global_point(&last_frame_col_pos, &ship_ship_hit_info->hit_pos, pm, pmi, ship_ship_hit_info->heavy_submodel_num, &heavy->orient, &heavy->pos, true);
-			model_instance_local_to_global_point(&col_pos, &ship_ship_hit_info->hit_pos, pm, pmi, ship_ship_hit_info->heavy_submodel_num, &heavy->orient, &heavy->pos);
-
-			//Calculate the movement speed from that
-			vm_vec_sub(&local_vel_from_submodel, &col_pos, &last_frame_col_pos);
-
-			//By artificially inflating moving submodel collision speed by 20%, the chance to accidentally tunnel through fast (~100m/s) moving submodels is drastically reduced with only very little noticeable in-game change
-			vm_vec_scale2(&local_vel_from_submodel, 1.2f, flFrametime);
-		} else {
-			vm_vec_zero(&local_vel_from_submodel);
-		}
-	} else {
-		// didn't collide with submodel
-		vm_vec_zero(&local_vel_from_submodel);
-	}
+	// The winning moving hit snapshots its material velocity before collision callbacks.
+	const vec3d& local_vel_from_submodel = ship_ship_hit_info->moving_contact_velocity;
 
 	vm_vec_unrotate(&world_rotvel_light_m, &lighter->phys_info.rotvel, &lighter->orient);		// light's world rotvel before collision
 	vm_vec_cross(&vel_from_rotvel_light_m, &world_rotvel_light_m, &ship_ship_hit_info->r_light);	// light's velocity from rotvel before collision
@@ -1127,8 +1087,33 @@ static void maybe_push_little_ship_from_fast_big_ship(object *big_obj, object *s
 	}
 }
 
+void refresh_stock_moving_ship_velocity(collision_info_struct& hit)
+{
+	Assert(hit.heavy->type == OBJ_SHIP);
+	// Stock moving ship contacts evaluate the saved hit coordinate against the
+	// live pose after overrides. Authored SKIN proxies keep the detection snapshot.
+	auto& velocity = hit.moving_contact_velocity;
+	velocity = vmd_zero_vector;
+	const auto& shipp = Ships[hit.heavy->instance];
+	const auto* pmi = shipp.model_instance_num >= 0 ? model_get_instance(shipp.model_instance_num) : nullptr;
+	const auto submodel = hit.heavy_submodel_num;
+	if (pmi != nullptr && pmi->model_num == hit.heavy_model_num && flFrametime > 0.0f) {
+		const auto* pm = model_get(pmi->model_num);
+		if (submodel >= 0 && submodel < pm->n_models && pm->submodel[submodel].rotation_type != MOVEMENT_TYPE_TURRET) {
+			vec3d previous, current;
+			model_instance_local_to_global_point(&previous, &hit.hit_pos, pm, pmi,
+				submodel, &hit.heavy->orient, &hit.heavy->pos, true);
+			model_instance_local_to_global_point(&current, &hit.hit_pos, pm, pmi,
+				submodel, &hit.heavy->orient, &hit.heavy->pos);
+			vm_vec_sub(&velocity, &current, &previous);
+			vm_vec_scale2(&velocity, 1.2f, flFrametime);
+		}
+	}
+}
+
 void collide_ship_ship_process(obj_pair * pair, const std::any& collision_data) {
-	auto ship_ship_hit_info = std::any_cast<collision_info_struct>(collision_data);
+	auto result = std::any_cast<ship_ship_collision_result>(collision_data);
+	auto& ship_ship_hit_info = result.hit;
 
 	object *A = pair->a;
 	object *B = pair->b;
@@ -1202,6 +1187,9 @@ void collide_ship_ship_process(obj_pair * pair, const std::any& collision_data) 
 		}
 
 		// do physics
+		if (result.stock_moving_ship_hit) {
+			refresh_stock_moving_ship_velocity(ship_ship_hit_info);
+		}
 		calculate_ship_ship_collision_physics(&ship_ship_hit_info);
 
 		// Provide some separation for the case of same team
@@ -1489,7 +1477,11 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 	if (planet_collision)
 		return { false, planet_collision_data, &mcp_1 };
 
-	if ( dist < A->radius + B->radius )	{
+	extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
+	bool animated_a, animated_b;
+	const float radius_a = obj_get_collision_radius(A, &animated_a);
+	const float radius_b = obj_get_collision_radius(B, &animated_b);
+	if ( dist < radius_a + radius_b ) {
 		int		hit;
 
 		object	*HeavyOne, *LightOne;
@@ -1512,23 +1504,31 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 			}
 		}
 
-		collision_info_struct ship_ship_hit_info;
+		ship_ship_collision_result result;
+		auto& ship_ship_hit_info = result.hit;
 		init_collision_info_struct(&ship_ship_hit_info);
 
 		ship_ship_hit_info.heavy = HeavyOne;		// heavy object, generally slower moving
 		ship_ship_hit_info.light = LightOne;		// light object, generally faster moving
 		ship_ship_hit_info.player_involved = player_involved;
 
-		hit = ship_ship_check_collision(&ship_ship_hit_info);
+		hit = ship_ship_check_collision(&ship_ship_hit_info, result.stock_moving_ship_hit);
 
 		pair->next_check_time = timestamp(0);
 
 		if ( hit )
 		{
-			return { false, ship_ship_hit_info, &collide_ship_ship_process };
+			return { false, result, &collide_ship_ship_process };
 		}					
     }
     else {
+		// An animated proxy can enter reach without either ship moving. These
+		// pairs already recheck next frame, so their static ETA is unused.
+		if (animated_a || animated_b) {
+			pair->next_check_time = timestamp(0);
+			return { false, std::any(), &collide_ship_ship_process };
+		}
+
         // estimate earliest time at which pair can hit
 
         // cap ships warping in/out can exceed ship's expected velocity
@@ -1566,7 +1566,7 @@ collision_result collide_ship_ship_check( obj_pair * pair )
 		shipB_max_speed = MAX(shipB_max_speed, vm_vec_mag(&B->phys_info.vel));
 		shipB_max_speed = MAX(shipB_max_speed, 10.0f);
 
-		time = 1000.0f * (dist - A->radius - B->radius) / (shipA_max_speed + shipB_max_speed);
+		time = 1000.0f * (dist - radius_a - radius_b) / (shipA_max_speed + shipB_max_speed);
 		time -= 200.0f;		// allow one frame slow frame at ~5 fps
 
 		if (time > 0) {
@@ -1625,11 +1625,17 @@ int collide_prop_ship(obj_pair* pair)
 	ship* shipp = &Ships[ship_objp->instance];
 	dist = vm_vec_dist(&prop_objp->pos, &ship_objp->pos);
 
-	if (dist < prop_objp->radius + ship_objp->radius) {
+	extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
+	bool animated_ship = false;
+	// Only a heavy ship contributes its polygon model. A light ship remains a core sphere.
+	const bool ship_is_heavy = !(prop_objp->radius > ship_objp->radius);
+	const float ship_collision_radius = ship_is_heavy ? obj_get_collision_radius(ship_objp, &animated_ship) : ship_objp->radius;
+	// The articulated extent is a cull bound, not a change of physical roles below.
+	if (dist < prop_objp->radius + ship_collision_radius) {
 		int		hit;
 
 		object* heavy_obj, * light_obj;
-		if (prop_objp->radius > ship_objp->radius) {
+		if (!ship_is_heavy) {
 			heavy_obj = prop_objp;
 			light_obj = ship_objp;
 		}
@@ -1648,7 +1654,8 @@ int collide_prop_ship(obj_pair* pair)
 		prop_ship_hit_info.light = light_obj;		// light object, generally faster moving
 
 		vec3d world_hit_pos;
-		hit = prop_check_collision(prop_objp, ship_objp, &world_hit_pos, &prop_ship_hit_info);
+		bool stock_moving_ship_hit;
+		hit = prop_check_collision(prop_objp, ship_objp, &world_hit_pos, &prop_ship_hit_info, &stock_moving_ship_hit);
 
 		pair->next_check_time = timestamp(0);
 
@@ -1698,6 +1705,10 @@ int collide_prop_ship(obj_pair* pair)
 				if (prop_ship_hit_info.edge_hit) {
 					vm_vec_copy_normalize(&prop_ship_hit_info.collision_normal, &prop_ship_hit_info.r_light);
 					vm_vec_negate(&prop_ship_hit_info.collision_normal);
+				}
+
+				if (stock_moving_ship_hit) {
+					refresh_stock_moving_ship_velocity(prop_ship_hit_info);
 				}
 
 				// do physics
@@ -1808,9 +1819,11 @@ int collide_prop_ship(obj_pair* pair)
 					}
 				}
 
-				// don't draw sparks (using sphere hitpos)
 				damage = (100.0f * damage / ship_objp->phys_info.mass);
-				ship_apply_local_damage(ship_objp, prop_objp, &world_hit_pos, damage, -1, MISS_SHIELDS, CREATE_SPARKS, -1, &prop_ship_hit_info.collision_normal, 1.f, nullptr, DamageSource::Collision);
+				// The polygon hit can anchor sparks on a moving proxy without changing damage routing.
+				const int spark_submodel = animated_ship ? prop_ship_hit_info.heavy_submodel_num : -1;
+				ship_apply_local_damage_with_spark_submodel(ship_objp, prop_objp, &world_hit_pos, damage, -1, MISS_SHIELDS,
+					spark_submodel, &prop_ship_hit_info.collision_normal, DamageSource::Collision);
 
 				hud_shield_quadrant_hit(ship_objp, -1);
 			}
@@ -1819,6 +1832,12 @@ int collide_prop_ship(obj_pair* pair)
 		}
 	}
 	else {
+		// A proxy can move independently of its ship's speed estimate.
+		if (animated_ship) {
+			pair->next_check_time = timestamp(0);
+			return 0;
+		}
+
 		// estimate earliest time at which pair can hit
 
 		// cap ships warping in/out can exceed ship's expected velocity
@@ -1845,7 +1864,7 @@ int collide_prop_ship(obj_pair* pair)
 		ship_max_speed = MAX(ship_max_speed, vm_vec_mag(&ship_objp->phys_info.vel));
 		ship_max_speed = MAX(ship_max_speed, 10.0f);
 
-		time = 1000.0f * (dist - ship_objp->radius - prop_objp->radius) / (ship_max_speed);
+		time = 1000.0f * (dist - ship_collision_radius - prop_objp->radius) / (ship_max_speed);
 		time -= 200.0f;		// allow one frame slow frame at ~5 fps
 
 		if (time > 0) {

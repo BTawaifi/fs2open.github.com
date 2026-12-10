@@ -49,6 +49,7 @@
 #include "ship/ship.h"
 #include "ship/shipfx.h"
 #include "ship/shiphit.h"
+#include "ship/shiphit_sparks.h"
 #include "weapon/beam.h"
 #include "weapon/weapon.h"
 #include "globalincs/globals.h"
@@ -3833,6 +3834,8 @@ int beam_collide_debris(obj_pair *pair)
 	return 0;
 }
 
+extern float obj_get_collision_radius(const object* obj, bool* animated_proxy);
+
 // early-out function for when adding object collision pairs, return 1 if the pair should be ignored
 int beam_collide_early_out(object *a, object *b)
 {
@@ -3864,9 +3867,25 @@ int beam_collide_early_out(object *a, object *b)
 		return 1;
 	}
 
-	if((vm_vec_dist(&bm->last_start, &b->pos)-b->radius) > bwi->b_info.range){
-		return 1;
-	}//if the object is too far away, don't bother trying to colide with it-Bobboau
+	// Only retry stock rejects. The collision-only radius includes posed ship
+	// proxies without changing the ship's gameplay radius or beam width.
+	float target_radius = b->radius;
+	bool posed_radius_checked = false;
+	const auto expand_target_radius = [&]() {
+		if (posed_radius_checked || b->type != OBJ_SHIP) {
+			return false;
+		}
+		posed_radius_checked = true;
+		target_radius = obj_get_collision_radius(b, nullptr);
+		return target_radius > b->radius;
+	};
+
+	const float target_distance = vm_vec_dist(&bm->last_start, &b->pos);
+	if (target_distance - target_radius > bwi->b_info.range) {
+		if (!expand_target_radius() || target_distance - target_radius > bwi->b_info.range) {
+			return 1;
+		}
+	}
 
 	// baseline bails
 	switch(b->type){
@@ -3913,9 +3932,12 @@ int beam_collide_early_out(object *a, object *b)
 	}
 
 	float beam_radius = bm->beam_collide_width * bm->current_width_factor * 0.5f;
-	// do a cylinder-sphere collision test
-	if (!fvi_cylinder_sphere_may_collide(&bm->last_start, &bm->last_shot,
-		beam_radius, &b->pos, b->radius * 1.2f)) {
+	// Keep the existing cylinder and its target-radius slack, including on retry.
+	const auto cylinder_may_collide = [&]() {
+		return fvi_cylinder_sphere_may_collide(&bm->last_start, &bm->last_shot,
+			beam_radius, &b->pos, target_radius * 1.2f);
+	};
+	if (!cylinder_may_collide() && (!expand_target_radius() || !cylinder_may_collide())) {
 		return 1;
 	}
 	
@@ -4283,7 +4305,8 @@ void beam_handle_collisions(beam *b)
 				//only apply damage if the collision is not an exit collision.  this prevents twice the damage from being done, although it probably be more realistic since two holes are being punched in the ship instead of one.
 				if (!b->f_collisions[idx].is_exit_collision) {
 					real_damage = beam_get_ship_damage(b, &Objects[target], &b->f_collisions[idx].cinfo.hit_point_world) * damage_time_mod;
-					ship_apply_local_damage(&Objects[target], &Objects[b->objnum], &b->f_collisions[idx].cinfo.hit_point_world, real_damage, wi->damage_type_idx, b->f_collisions[idx].quadrant);
+					ship_apply_local_damage_with_spark_submodel(&Objects[target], &Objects[b->objnum], &b->f_collisions[idx].cinfo.hit_point_world,
+						real_damage, wi->damage_type_idx, b->f_collisions[idx].quadrant, b->f_collisions[idx].cinfo.hit_submodel);
 				}
 				// if this is the first hit on the player ship. whack him
 				if(apply_beam_physics)

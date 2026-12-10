@@ -12,7 +12,10 @@
 
 #define MODEL_LIB
 
+#include <cmath>
+
 #include "cmdline/cmdline.h"
+
 #include "graphics/tmapper.h"
 #include "math/fvi.h"
 #include "math/vecmat.h"
@@ -924,7 +927,7 @@ void mc_check_shield()
 
 // This function recursively checks a submodel and its children
 // for a collision with a vector.
-void mc_check_subobj( int mn )
+static void mc_check_subobj(int mn, bool use_model_bounds = true)
 {
 	vec3d tempv;
 	vec3d hitpt;		// used in bounding box check
@@ -938,6 +941,11 @@ void mc_check_subobj( int mn )
 	sm = &Mc_pm->submodel[mn];
 	if (sm->flags[Model::Submodel_flags::No_collisions]) return; // don't do collisions
 	if (sm->flags[Model::Submodel_flags::Nocollide_this_only]) goto NoHit; // Don't collide for this model, but keep checking others
+	// Keep ordinary child geometry, but never use a present-day proxy in a historical pass.
+	if (Mc->ignore_animated_collision_proxies && (Mc->flags & MC_CHECK_MODEL)
+		&& (Mc_pm->flags & PM_FLAG_SKIN_COLLISION) && sm->flags[Model::Submodel_flags::Collide_invisible]) {
+		goto NoHit;
+	}
 
 	if (Mc->flags & MC_RESPECT_DETAIL_BOX_SPHERE) {
 		vec3d local;
@@ -964,8 +972,11 @@ void mc_check_subobj( int mn )
 	}
 
 	if (Mc_pm->detail[0] == mn)	{
-		// Quickly bail if we aren't inside the full model bbox
-		if (!mc_ray_boundingbox( &Mc_pm->mins, &Mc_pm->maxs, &Mc_p0, &Mc_direction, NULL))	{
+		// An authored animated proxy may move outside the rest-pose model box.
+		// Retain the per-submodel boxes below, and keep the original shield path.
+		const bool animated_hull = Mc_pmi && (Mc_pm->flags & PM_FLAG_SKIN_COLLISION)
+			&& !(Mc->flags & MC_CHECK_SHIELD) && !Mc->ignore_animated_collision_proxies;
+		if (use_model_bounds && !animated_hull && !mc_ray_boundingbox(&Mc_pm->mins, &Mc_pm->maxs, &Mc_p0, &Mc_direction, nullptr)) {
 			return;
 		}
 
@@ -1080,12 +1091,39 @@ NoHit:
 
 }
 
+float model_instance_collision_radius(const polymodel* pm, const polymodel_instance* pmi)
+{
+	float radius = pm->rad;
+	if (pmi == nullptr || !(pm->flags & PM_FLAG_SKIN_COLLISION)) {
+		return radius;
+	}
+
+	// This may run on multiple collision workers, or from a same-frame script after
+	// a pose change. Never write shared model-instance state or return a stale pose.
+
+	for (int i = 0; i < pm->n_models; ++i) {
+		const auto& submodel = pm->submodel[i];
+		if (pmi->submodel[i].blown_off || submodel.flags[Model::Submodel_flags::No_collisions]
+			|| submodel.flags[Model::Submodel_flags::Nocollide_this_only]
+			|| !submodel.flags[Model::Submodel_flags::Collide_invisible]) {
+			continue;
+		}
+
+		vec3d center;
+		model_instance_local_to_global_point(&center, &vmd_zero_vector, pm, pmi, i);
+		radius = std::max(radius, vm_vec_mag(&center) + submodel.rad);
+		model_instance_local_to_global_point(&center, &vmd_zero_vector, pm, pmi, i, nullptr, nullptr, true);
+		radius = std::max(radius, vm_vec_mag(&center) + submodel.rad);
+	}
+	return radius;
+}
+
 MONITOR(NumFVI)
 
 // See model.h for usage.   I don't want to put the
 // usage here because you need to see the #defines and structures
 // this uses while reading the help.   
-int model_collide(mc_info *mc_info_obj)
+static int model_collide_impl(mc_info* mc_info_obj, bool posed_submodel)
 {
 	Mc = mc_info_obj;
 
@@ -1126,16 +1164,48 @@ int model_collide(mc_info *mc_info_obj)
 
 	float model_radius;		// How big is the model we're checking against
 	int first_submodel;		// Which submodel gets returned as hit if MC_ONLY_SPHERE specified
-
-	if ( (Mc->flags & MC_SUBMODEL) || (Mc->flags & MC_SUBMODEL_INSTANCE) )	{
+	const bool selected_submodel = (Mc->flags & (MC_SUBMODEL | MC_SUBMODEL_INSTANCE)) != 0;
+	if (selected_submodel) {
 		first_submodel = Mc->submodel_num;
+		if (first_submodel < 0 || first_submodel >= Mc_pm->n_models) {
+			return 0;
+		}
 		model_radius = Mc_pm->submodel[first_submodel].rad;
 	} else {
 		first_submodel = Mc_pm->detail[0];
-		model_radius = Mc_pm->rad;
+		model_radius = Mc->ignore_animated_collision_proxies
+			? Mc_pm->rad
+			: model_instance_collision_radius(Mc_pm, Mc_pmi);
 	}
 
-	if ( Mc->flags & MC_CHECK_SPHERELINE ) {
+	if (posed_submodel) {
+		// A named object ray starts at the selected submodel's current world pose,
+		// as if the normal whole-model recursion had already reached it.
+		if (Mc_pmi && (!Mc_pmi->submodel || Mc_pmi->model_num != Mc_pm->id)) {
+			return 0;
+		}
+		int node = first_submodel;
+		for (int depth = 0; node != -1; ++depth) {
+			if (node < 0 || node >= Mc_pm->n_models || depth >= Mc_pm->n_models) {
+				return 0; // malformed parent chain
+			}
+			const auto& sm = Mc_pm->submodel[node];
+			if (sm.flags[Model::Submodel_flags::No_collisions] ||
+				(Mc_pmi && (Mc_pmi->submodel[node].blown_off || Mc->collision_checked[node]))) {
+				return 0;
+			}
+			node = sm.parent;
+		}
+		if (Mc_pmi) {
+			model_instance_local_to_global_point_orient(&Mc_base, &Mc_orient, &vmd_zero_vector,
+				&vmd_identity_matrix, Mc_pm, Mc_pmi, first_submodel, Mc->orient, Mc->pos);
+		} else {
+			model_local_to_global_point(&Mc_base, &vmd_zero_vector, Mc_pm, first_submodel, Mc->orient, Mc->pos);
+			// Static ancestors have no rotation; the original object basis is correct.
+		}
+		// No aggregate rest-pose sphere can safely bound a translated descendant.
+		// Every visited submodel still has its own local box and BSP checks.
+	} else if ( Mc->flags & MC_CHECK_SPHERELINE ) {
 		if ( Mc->radius <= 0.0f ) {
 			Warning(LOCATION, "Attempting to collide with a sphere, but the sphere's radius is <= 0.0f!\n\n(model file is %s; submodel is %d, mc_flags are %d)", Mc_pm->filename, first_submodel, Mc->flags);
 			return 0;
@@ -1179,7 +1249,7 @@ int model_collide(mc_info *mc_info_obj)
 	// Check only one subobject; or check submodel and any children
 	if ( (Mc->flags & MC_SUBMODEL) || (Mc->flags & MC_SUBMODEL_INSTANCE) ) {
 		// note: within this function, MC_SUBMODEL will return after one check; but MC_SUBMODEL_INSTANCE will not
-		mc_check_subobj(Mc->submodel_num);
+		mc_check_subobj(first_submodel, !posed_submodel);
 	}
 	// Check all the the highest detail model polygons and subobjects for intersections
 	else {
@@ -1196,8 +1266,8 @@ int model_collide(mc_info *mc_info_obj)
 
 	//If we found a hit, then rotate it into world coordinates	
 	if ( Mc->num_hits )	{
-		if ( Mc->flags & MC_SUBMODEL )	{
-			// If we're just checking one submodel, don't use normal instancing to find world points
+		if (!posed_submodel && (Mc->flags & MC_SUBMODEL)) {
+			// Legacy detached/object-local callers supply the selected submodel pose directly.
 			vm_vec_unrotate(&Mc->hit_point_world, &Mc->hit_point, Mc->orient);
 			vm_vec_add2(&Mc->hit_point_world, Mc->pos);
 		} else {
@@ -1211,7 +1281,7 @@ int model_collide(mc_info *mc_info_obj)
 		// do the same for the list of hitpoints, if necessary
 		if (Mc->flags & MC_COLLIDE_ALL) {
 			for (size_t i = 0; i < Mc->hit_points_all.size(); i++) {
-				if (Mc->flags & MC_SUBMODEL) {
+				if (!posed_submodel && (Mc->flags & MC_SUBMODEL)) {
 					vm_vec_unrotate(&Mc->hit_points_all[i], &Mc->hit_points_all[i], Mc->orient);
 					vm_vec_add2(&Mc->hit_points_all[i], Mc->pos);
 				} else {
@@ -1228,4 +1298,16 @@ int model_collide(mc_info *mc_info_obj)
 	}
 
 	return Mc->num_hits;
+}
+
+int model_collide(mc_info* mc_info_obj)
+{
+	return model_collide_impl(mc_info_obj, false);
+}
+
+// Scripted named model queries use object-space transforms; legacy one-submodel
+// callers and detached debris still pass an already localized object pose.
+int model_collide_posed_submodel_ray(mc_info* mc_info_obj)
+{
+	return model_collide_impl(mc_info_obj, true);
 }
